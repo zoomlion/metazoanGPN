@@ -37,14 +37,15 @@ hf_cache/
 .cache/
 *.arrow
 
-# --- benchmark artifacts: ignore all, keep only the summary figures ---
+# --- benchmark artifacts: ignore all, keep only the per-clade summary figures ---
 /benchmark/data/
 /benchmark/logs/
 /benchmark/results/*
-!/benchmark/results/figures
-/benchmark/results/figures/*
-!/benchmark/results/figures/*.png
-!/benchmark/results/figures/*.pdf
+!/benchmark/results/*/
+/benchmark/results/*/*
+!/benchmark/results/*/figures/
+!/benchmark/results/*/figures/*.png
+!/benchmark/results/*/figures/*.pdf
 
 # --- large-binary safety net ---
 # NB: trees (*.nwk/*.mod) are intentionally NOT listed: they are small and
@@ -56,7 +57,9 @@ hf_cache/
 *.ckpt
 *.safetensors
 *.pt
+*.pth
 *.bin
+checkpoint-*/
 *.bw
 *.bigwig
 *.tar.gz
@@ -65,6 +68,20 @@ hf_cache/
 *.fa.gz
 *.fna
 *.maf
+*.zip
+*.tar
+*.tgz
+*.7z
+*.h5
+*.hdf5
+*.onnx
+*.pkl
+*.pickle
+*.bam
+*.cram
+*.vcf
+*.vcf.gz
+*.bcf
 
 # --- editor / OS ---
 .DS_Store

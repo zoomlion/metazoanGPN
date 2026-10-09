@@ -27,7 +27,7 @@ training profiles, and benchmark harness around it.
 │   ├── clades/<clade>.yaml       # per-clade inputs (element zip + tree)
 │   ├── profiles/*.yaml.tmpl      # training profile templates (placeholders)
 │   └── _generated/               # rendered configs (git-ignored)
-├── benchmark/                    # human VEP benchmark pipeline
+├── benchmark/                    # per-clade human VEP benchmark pipeline
 ├── config.local.example.yaml     # copy to config.local.yaml and edit
 ├── requirements.in / .lock       # Python dependencies (source of truth)
 ├── run_3gpu.sh                   # thin wrapper over scripts/train_clade.sh
@@ -45,11 +45,15 @@ git submodule update --init --recursive
 # 2. Configure this machine (data/output roots, venv, GPUs)
 cp config.local.example.yaml config.local.yaml   # edit paths
 
-# 3. Build the environment (rebuild per machine; never copy .venv)
+# 3. Enable the local git guards (rejects staged files > 50 MB)
+git config core.hooksPath .githooks
+
+# 4. Build the environment (rebuild per machine; never copy .venv)
 scripts/setup_env.sh
 
-# 4. Verify
+# 5. Verify
 .venv/bin/python -c "import torch, gpn; print(torch.__version__, torch.cuda.is_available())"
+scripts/check.sh   # python + shell syntax
 ```
 
 `.venv/` is **not** relocatable and is never committed — always rebuild it with
@@ -67,8 +71,12 @@ ${data_root}/raw/<clade>/<tree>.mod|.nwk               # input tree
 ${data_root}/prepared-msa/<clade>/<N>.zarr             # MSA zarr + <N>/all.zarr
 ${data_root}/prepared-dataset/<clade>/                 # train/validation parquet
 ${data_root}/prepared-phylo-dist/<clade>/              # pairwise/in_clade
-${output_root}/gpn-star-25m-<clade>/                   # checkpoints
+${output_root}/gpn-star-25m-<clade>/                   # checkpoints + logs
 ```
+
+Large checkpoints (weights, optimizer state) are never committed and are not
+suitable for GitHub; host them externally when they must leave the machine
+(e.g. Hugging Face Hub or internal object storage).
 
 Which element zip and which tree are used is declared per clade in
 `configs/clades/<clade>.yaml` (paths are templates over `${DATA_ROOT}`), so

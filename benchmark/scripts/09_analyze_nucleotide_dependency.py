@@ -10,14 +10,15 @@ Window length is configurable: the default uses the full span of each held-out
 CNE element (note: the model was trained on 128 bp windows, so longer windows
 are an extrapolation).
 
-Outputs: results/nuc_dep/<chrom>_<start>_<end>.parquet and a single
-results/figures/nuc_dep_local.pdf/png with heatmaps and conservation tracks.
+Outputs: results/<clade>/nuc_dep/<chrom>_<start>_<end>.parquet and a single
+results/<clade>/figures/nuc_dep_local.pdf/png with heatmaps and conservation tracks.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -34,6 +35,7 @@ BENCH = Path(__file__).resolve().parents[1]
 ROOT = BENCH.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from common import N_SPECIES  # noqa: E402
+from paths import data_root, output_root  # noqa: E402
 from gpn.data import Tokenizer  # noqa: E402
 from gpn.star.data import GenomeMSA  # noqa: E402
 from gpn.star.model import GPNStarForMaskedLM  # noqa: E402
@@ -41,6 +43,7 @@ from gpn.star.model import GPNStarForMaskedLM  # noqa: E402
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 N_LOCI = 3
 SEED = 0
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 MAX_WINDOW = 1536
 NUC = list("ACGT")
 
@@ -135,15 +138,20 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.manual_seed(SEED)
-    model = GPNStarForMaskedLM.from_pretrained(str(ROOT / "outputs/gpn-star-cne-25m")).to(DEVICE).eval()
-    msa_reader = GenomeMSA(str(ROOT / "prepared-msa/Gnathostomata/20/all.zarr"), n_species=N_SPECIES)
+    model = GPNStarForMaskedLM.from_pretrained(
+        str(output_root() / f"gpn-star-25m-{CLADE}")
+    ).to(DEVICE).eval()
+    msa_reader = GenomeMSA(
+        str(data_root() / "prepared-msa" / CLADE / f"{N_SPECIES}/all.zarr"),
+        n_species=N_SPECIES,
+    )
 
-    intervals = pd.read_parquet(BENCH / "data/interim/cne_intervals.parquet")
+    intervals = pd.read_parquet(BENCH / "data/interim" / CLADE / "cne_intervals.parquet")
     loci = select_loci(intervals)
 
-    out_dir = BENCH / "results/nuc_dep"
+    out_dir = BENCH / "results" / CLADE / "nuc_dep"
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig_dir = BENCH / "results/figures"
+    fig_dir = BENCH / "results" / CLADE / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
@@ -219,7 +227,7 @@ def main() -> None:
         track_ax.tick_params(labelsize=9)
 
     fig.suptitle(
-        "GPN-Star 25M CNE — local nucleotide dependency (Jacobian), window = full element span\n"
+        f"GPN-Star 25M {CLADE} CNE — local nucleotide dependency (Jacobian), window = full element span\n"
         "color: per-locus PowerNorm (γ=0.5), vmax = 99.5th percentile; white diagonal = zeroed self-effect; "
         "windows >128 bp are outside the training length",
         fontsize=15,

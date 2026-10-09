@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Reject staged files larger than GPN_MAX_COMMIT_MB (default 50 MB).
+#
+# GitHub warns above 50 MB and hard-blocks pushes above 100 MB; large model
+# checkpoints / datasets belong on external storage (see README, "Data and
+# outputs"). Install once per clone:  git config core.hooksPath .githooks
+# Bypass intentionally:              git commit --no-verify
+set -euo pipefail
+
+MAX_MB="${GPN_MAX_COMMIT_MB:-50}"
+limit=$((MAX_MB * 1024 * 1024))
+
+failed=0
+while IFS= read -r -d '' path; do
+  [ -f "$path" ] || continue
+  size=$(wc -c < "$path")
+  if [ "$size" -gt "$limit" ]; then
+    printf 'pre-commit: %s is %d MB (> %d MB limit)\n' \
+      "$path" "$((size / 1048576))" "$MAX_MB" >&2
+    failed=1
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
+
+if [ "$failed" -ne 0 ]; then
+  echo "pre-commit: refusing to commit large files; host them externally (see README) or use --no-verify if intentional." >&2
+  exit 1
+fi
+exit 0

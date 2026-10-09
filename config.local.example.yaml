@@ -18,4 +18,5 @@ output_root: ./outputs
 venv: ./.venv
 
 # Physical GPUs to use for multi-GPU training (comma separated, no spaces).
+# Examples: "0,1,2" or "1,2,3"; benchmark scoring honours the same list.
 gpus: "1,2,3"

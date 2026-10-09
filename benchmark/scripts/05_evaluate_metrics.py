@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 BENCH = Path(__file__).resolve().parents[1]
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 RAW = BENCH / "data/raw/songlab"
-INTERIM = BENCH / "data/interim/variants_in_cne"
-SCORES = BENCH / "results/scores"
-METRICS = BENCH / "results/metrics"
+INTERIM = BENCH / "data/interim" / CLADE / "variants_in_cne"
+SCORES = BENCH / "results" / CLADE / "scores"
+METRICS = BENCH / "results" / CLADE / "metrics"
 
 PREDICTORS = {
     "ours": ("ours_llr", -1.0),

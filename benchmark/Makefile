@@ -1,11 +1,17 @@
 # Ordered entry points for the benchmark pipeline.
 #
-#   make -C benchmark            # show help
-#   make -C benchmark all        # 01..08 (numeric order; see scripts/ prefix)
+#   make -C benchmark                     # show help (CLADE defaults to Gnathostomata)
+#   make -C benchmark CLADE=<clade> all   # 01..06 + sanity + figure in execution order
 #   make -C benchmark score DATASET=gnomad_balanced
+#
+# All artifacts are namespaced per clade (data/interim/<clade>,
+# data/processed/<clade>, results/<clade>); select the clade with CLADE=<name>
+# (exported to the scripts as GPN_CLADE).
 #
 # Override the interpreter if needed: make -C benchmark PY=/path/to/python intervals
 PY ?= ../.venv/bin/python
+CLADE ?= Gnathostomata
+export GPN_CLADE := $(CLADE)
 DATASET ?=
 DATASET_ARG = $(if $(DATASET),--dataset $(DATASET),)
 
@@ -23,9 +29,12 @@ help:
 	@echo "  sanity     self-consistency and negative controls"
 	@echo "  figure     assemble the benchmark summary figure"
 	@echo "  nucdep     local nucleotide-dependency (Jacobian) analysis"
-	@echo "  all        01..05 + sanity + figure"
+	@echo "  all        01..06 + sanity + figure"
+	@echo ""
+	@echo "CLADE=<clade>  clade to benchmark (default: Gnathostomata);"
+	@echo "               outputs go under data/*/<clade> and results/<clade>/."
 
-all: intervals fetch filter score evaluate sanity figure
+all: intervals fetch filter score evaluate compare sanity figure
 
 intervals:
 	$(PY) scripts/01_make_cne_intervals.py

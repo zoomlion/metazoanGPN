@@ -4,7 +4,7 @@ Reproduces the element-level train/validation split used by build_windows.py
 (same RNG, same seed, same iteration order) so downstream benchmarks can report
 held-out-only metrics.
 
-Outputs (benchmark/data/interim/):
+Outputs (benchmark/data/interim/<clade>/, clade via GPN_CLADE):
   cne_intervals.parquet  chrom, start, end, split
   cne_positions.parquet  chrom, pos0, ref, split, valid   (one row per stored reference base)
 """
@@ -29,7 +29,7 @@ CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 DATA_ROOT = data_root()
 ZIP = DATA_ROOT / "raw" / CLADE / f"{CLADE}_element_cne.fas.zip"
 STORE = DATA_ROOT / "prepared-msa" / CLADE / f"{N_SPECIES}.zarr"
-OUT = BENCH / "data/interim"
+OUT = BENCH / "data/interim" / CLADE
 WINDOW = 128
 VAL_FRAC = 0.05
 SEED = 42

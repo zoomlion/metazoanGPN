@@ -10,3 +10,9 @@
 *.png binary
 *.pdf binary
 *.npz binary
+*.parquet binary
+*.npy binary
+*.pt binary
+*.pth binary
+*.safetensors binary
+*.bin binary

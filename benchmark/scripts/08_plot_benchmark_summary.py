@@ -12,6 +12,7 @@ Panels:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import matplotlib
@@ -22,11 +23,12 @@ import numpy as np
 import pandas as pd
 
 BENCH = Path(__file__).resolve().parents[1]
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 RAW = BENCH / "data/raw/songlab"
-INTERIM = BENCH / "data/interim/variants_in_cne"
-SCORES = BENCH / "results/scores"
-METRICS = BENCH / "results/metrics"
-FIG = BENCH / "results/figures"
+INTERIM = BENCH / "data/interim" / CLADE / "variants_in_cne"
+SCORES = BENCH / "results" / CLADE / "scores"
+METRICS = BENCH / "results" / CLADE / "metrics"
+FIG = BENCH / "results" / CLADE / "figures"
 
 PREDICTORS = [
     ("ours", "ours 25M CNE", -1.0, "#d62728"),
@@ -179,7 +181,7 @@ def main() -> None:
     panel_scatter(fig.add_subplot(grid[1, 1]), frame)
     panel_b1(fig.add_subplot(grid[1, 2]))
 
-    fig.suptitle("GPN-Star 25M Gnathostomata-CNE — benchmark summary", fontsize=15)
+    fig.suptitle(f"GPN-Star 25M {CLADE}-CNE — benchmark summary", fontsize=15)
     fig.savefig(FIG / "benchmark_summary.pdf", bbox_inches="tight")
     fig.savefig(FIG / "benchmark_summary.png", dpi=300, bbox_inches="tight")
     plt.close(fig)

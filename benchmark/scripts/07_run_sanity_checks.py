@@ -7,12 +7,13 @@
    conservation at the masked positions.
 
 All checks use held-out (validation) CNE elements only. Raw per-window and
-per-position records are written to results/metrics for plotting.
+per-position records are written to results/<clade>/metrics for plotting.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ BENCH = Path(__file__).resolve().parents[1]
 ROOT = BENCH.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from common import N_SPECIES  # noqa: E402
+from paths import data_root, output_root  # noqa: E402
 from gpn.star.data import GenomeMSA  # noqa: E402
 from gpn.star.model import GPNStarForMaskedLM  # noqa: E402
 
@@ -36,6 +38,7 @@ N_WINDOWS = 400
 POSITIONS_PER_WINDOW = 5
 BATCH = 16
 SEED = 0
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 
 
 def auroc(y: np.ndarray, s: np.ndarray) -> float:
@@ -79,10 +82,15 @@ def masked_window_losses(model: torch.nn.Module, source: torch.Tensor, mask: tor
 def main() -> None:
     torch.manual_seed(SEED)
     rng = np.random.default_rng(SEED)
-    model = GPNStarForMaskedLM.from_pretrained(str(ROOT / "outputs/gpn-star-cne-25m")).to(DEVICE).eval()
-    msa = GenomeMSA(str(ROOT / "prepared-msa/Gnathostomata/20/all.zarr"), n_species=N_SPECIES)
+    model = GPNStarForMaskedLM.from_pretrained(
+        str(output_root() / f"gpn-star-25m-{CLADE}")
+    ).to(DEVICE).eval()
+    msa = GenomeMSA(
+        str(data_root() / "prepared-msa" / CLADE / f"{N_SPECIES}/all.zarr"),
+        n_species=N_SPECIES,
+    )
 
-    intervals = pd.read_parquet(BENCH / "data/interim/cne_intervals.parquet")
+    intervals = pd.read_parquet(BENCH / "data/interim" / CLADE / "cne_intervals.parquet")
     val = intervals[intervals.split == "validation"]
     val = val[val.end - val.start >= WINDOW].sample(min(len(val), N_WINDOWS), random_state=SEED)
     windows = []
@@ -163,7 +171,7 @@ def main() -> None:
         ),
     }
 
-    metrics = BENCH / "results/metrics"
+    metrics = BENCH / "results" / CLADE / "metrics"
     metrics.mkdir(parents=True, exist_ok=True)
     (metrics / "b1_sanity.json").write_text(json.dumps(report, indent=2) + "\n")
     pd.DataFrame({"native_loss": native, "shuffled_loss": shuffled}).to_csv(

@@ -1,4 +1,9 @@
-"""Score every VEP input table with the CNE GPN-Star model (multi-GPU CLI)."""
+"""Score every VEP input table with the clade's GPN-Star model (multi-GPU CLI).
+
+The clade is selected with GPN_CLADE (default Gnathostomata); model path defaults
+to ``${output_root}/gpn-star-25m-<clade>`` and can be overridden with
+``--model-path``.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +18,9 @@ ROOT = BENCH.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import paths  # noqa: E402
 
-VEP_IN = BENCH / "data/processed/vep_inputs"
-SCORES = BENCH / "results/scores"
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
+VEP_IN = BENCH / "data/processed" / CLADE / "vep_inputs"
+SCORES = BENCH / "results" / CLADE / "scores"
 DEFAULT_DATASETS = [
     "gnomad_balanced",
     "omim_traitgym",
@@ -25,8 +31,7 @@ DEFAULT_DATASETS = [
 ]
 
 
-def run(dataset: str, gpus: int) -> None:
-    clade = os.environ.get("GPN_CLADE", "Gnathostomata")
+def run(dataset: str, gpus: int, model_path: Path) -> None:
     source = VEP_IN / f"{dataset}.parquet"
     target = SCORES / f"{dataset}__ours.parquet"
     if not source.exists():
@@ -43,11 +48,11 @@ def run(dataset: str, gpus: int) -> None:
         "--input-path",
         str(source),
         "--msa-path",
-        str(paths.data_root() / "prepared-msa" / clade),
+        str(paths.data_root() / "prepared-msa" / CLADE),
         "--window-size",
         "128",
         "--model-path",
-        str(paths.output_root() / f"gpn-star-25m-{clade}"),
+        str(model_path),
         "--output-path",
         str(target),
         "--per-device-eval-batch-size",
@@ -66,10 +71,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datasets", nargs="*", default=DEFAULT_DATASETS)
     parser.add_argument("--gpus", type=int, default=None)
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=None,
+        help="model directory (default: ${output_root}/gpn-star-25m-<clade>)",
+    )
     args = parser.parse_args()
     gpus = args.gpus if args.gpus is not None else paths.nproc()
+    model_path = args.model_path or (paths.output_root() / f"gpn-star-25m-{CLADE}")
+    print(f"== clade={CLADE}  model={model_path}")
     for dataset in args.datasets:
-        run(dataset, gpus)
+        run(dataset, gpus, model_path)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """Filter each benchmark variant set to CNE-covered, ref-matched positions.
 
-Outputs:
-  data/interim/variants_in_cne/<name>.parquet  chrom,pos0,pos,ref,alt,y,label_raw,split,row_id
-  data/processed/vep_inputs/<name>.parquet     chrom,pos,ref,alt   (CLI input, 1-based)
+Outputs (namespaced by the clade selected via GPN_CLADE):
+  data/interim/<clade>/variants_in_cne/<name>.parquet  chrom,pos0,pos,ref,alt,y,label_raw,split,row_id
+  data/processed/<clade>/vep_inputs/<name>.parquet     chrom,pos,ref,alt   (CLI input, 1-based)
 
 `row_id` is the original row index in the raw predictions parquet, so official
 score files (one `score` column aligned by row) can be joined later.
@@ -10,14 +10,16 @@ score files (one `score` column aligned by row) can be joined later.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
 
 BENCH = Path(__file__).resolve().parents[1]
+CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 RAW = BENCH / "data/raw/songlab"
-INTERIM = BENCH / "data/interim"
-VEP_IN = BENCH / "data/processed/vep_inputs"
+INTERIM = BENCH / "data/interim" / CLADE
+VEP_IN = BENCH / "data/processed" / CLADE / "vep_inputs"
 
 DATASETS: dict[str, dict] = {
     "gnomad_balanced": {"path": RAW / "gnomad_balanced/test.parquet"},

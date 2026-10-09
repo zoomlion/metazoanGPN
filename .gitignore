@@ -1,34 +1,73 @@
-# Environments
+# --- environments ---
 .venv/
 venv/
 env/
 
-# Python
+# --- python ---
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.ipynb_checkpoints/
 
-# Local machine configuration (copy config.local.example.yaml)
+# --- local machine configuration ---
 config.local.yaml
-configs/_generated/
+/configs/_generated/
 
-# Data inputs / build products / outputs (never commit)
-data/
-data-root/
-prepared-msa/
-prepared-dataset/
-prepared-phylo-dist/
-prepared-*.json
-outputs/
+# --- data inputs / build products / outputs (anchored at repo root) ---
+/data/
+/data-root/
+/outputs/
+/prepared-msa/
+/prepared-dataset/
+/prepared-phylo-dist/
+/prepared-*.json
 
-# Benchmark artifacts
-benchmark/data/
-benchmark/results/
-benchmark/logs/
+# --- training byproducts (when output_dir is not under outputs/) ---
+runs/
+wandb/
+lightning_logs/
+*.tfevents.*
+*.log
 
-# Misc
-.env
+# --- Hugging Face cache (only if cache_dir points inside the repo) ---
+hf_cache/
+.cache/
+*.arrow
+
+# --- benchmark artifacts: ignore all, keep only the summary figures ---
+/benchmark/data/
+/benchmark/logs/
+/benchmark/results/*
+!/benchmark/results/figures
+/benchmark/results/figures/*
+!/benchmark/results/figures/*.png
+!/benchmark/results/figures/*.pdf
+
+# --- large-binary safety net ---
+# NB: trees (*.nwk/*.mod) are intentionally NOT listed: they are small and
+# tracked under configs/trees/.
+*.zarr
+*.parquet
+*.npy
+*.npz
+*.ckpt
+*.safetensors
+*.pt
+*.bin
+*.bw
+*.bigwig
+*.tar.gz
+*.fas
+*.fas.gz
+*.fa.gz
+*.fna
+*.maf
+
+# --- editor / OS ---
 .DS_Store
+.vscode/
+.idea/
+*.swp

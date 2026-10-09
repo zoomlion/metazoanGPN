@@ -1,11 +1,13 @@
 # GPN-Star CNE benchmark
 
-Benchmarks for the custom **GPN-Star 25M Gnathostomata-CNE model** (`outputs/gpn-star-cne-25m`).
+Benchmarks for the custom **GPN-Star 25M Gnathostomata-CNE model**
+(`${output_root}/gpn-star-25m-Gnathostomata`, see `config.local.yaml`).
 
 ## Scope
 
 The model only covers **human GRCh38 CNE positions present in the MSA store**
-(`prepared-msa/Gnathostomata/20.zarr`, ~4.75 Mbp, 0.15% of the genome). All
+(`${data_root}/prepared-msa/Gnathostomata/20.zarr`, ~4.75 Mbp, 0.15% of the
+genome). All
 benchmarks therefore restrict variants to positions covered by that store, and
 all primary metrics use **held-out (validation) CNE elements**; results over all
 CNE elements are reported as a secondary, potentially optimistic view.
@@ -28,20 +30,48 @@ benchmark/
 ├── data/raw/       downloaded originals (verified, never edited)
 ├── data/interim/   derived tables (CNE intervals/positions, CNE-filtered variants)
 ├── data/processed/ VEP input tables
-├── scripts/        00..06 pipeline (run in order)
+├── scripts/        pipeline stages (run in order; see below)
 ├── results/        scores/, metrics/, figures/
-└── logs/
+├── logs/
+└── Makefile        ordered targets around the scripts
 ```
 
 ## Pipeline
 
+Scripts are numbered `01..09` in execution order (so `ls` reveals the order);
+the Makefile adds semantic targets on top:
+
+| order | script | role |
+|---|---|---|
+| 1 | `01_make_cne_intervals.py` | export CNE intervals/positions from the MSA zarr |
+| 2 | `02_fetch_benchmark_data.py` | download + verify benchmark datasets |
+| 3 | `03_filter_variants_to_cne.py` | keep variants inside stored CNE coverage |
+| 4 | `04_run_vep_scoring.py` | score variants with the trained model (multi-GPU) |
+| 5 | `05_evaluate_metrics.py` | AUROC / AUPRC and baseline comparisons |
+| 6 | `06_compare_with_official.py` | head-to-head with official GPN-Star scores |
+| 7 | `07_run_sanity_checks.py` | self-consistency / negative controls |
+| 8 | `08_plot_benchmark_summary.py` | assemble the summary figure |
+| 9 | `09_analyze_nucleotide_dependency.py` | local Jacobian / nucleotide coupling |
+
 ```bash
-.venv/bin/python benchmark/scripts/00_make_cne_intervals.py
-.venv/bin/python benchmark/scripts/01_fetch_benchmarks.py
-.venv/bin/python benchmark/scripts/02_intersect_variants.py
-.venv/bin/python benchmark/scripts/03_run_vep.py --dataset <name>
-.venv/bin/python benchmark/scripts/04_eval_metrics.py --dataset <name>
-.venv/bin/python benchmark/scripts/06_sanity_checks.py
+make -C benchmark intervals
+make -C benchmark fetch
+make -C benchmark filter
+make -C benchmark score                 # DATASET=<name> for a single set
+make -C benchmark evaluate
+make -C benchmark sanity
+make -C benchmark figure
+```
+
+Equivalent direct invocations:
+
+```bash
+.venv/bin/python benchmark/scripts/01_make_cne_intervals.py
+.venv/bin/python benchmark/scripts/02_fetch_benchmark_data.py
+.venv/bin/python benchmark/scripts/03_filter_variants_to_cne.py
+.venv/bin/python benchmark/scripts/04_run_vep_scoring.py --dataset <name>
+.venv/bin/python benchmark/scripts/05_evaluate_metrics.py --dataset <name>
+.venv/bin/python benchmark/scripts/07_run_sanity_checks.py
 ```
 
 ## Results

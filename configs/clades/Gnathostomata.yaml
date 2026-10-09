@@ -7,6 +7,8 @@
 # contain every species of the alignment (reference first) with branch lengths.
 
 name: Gnathostomata
+# Large alignment inputs live under data_root (git-ignored).
 element_zip: ${DATA_ROOT}/raw/Gnathostomata/Gnathostomata_element_cne.fas.zip
-tree: ${DATA_ROOT}/raw/Gnathostomata/local.mod
+# Small trees are tracked in the repo (see configs/trees/README.md).
+tree: ${PROJECT_ROOT}/configs/trees/${CLADE}.mod
 clade_thres: 0.2

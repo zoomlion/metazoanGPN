@@ -6,7 +6,7 @@ Benchmarks for the custom **GPN-Star 25M Gnathostomata-CNE model**
 ## Scope
 
 The model only covers **human GRCh38 CNE positions present in the MSA store**
-(`${data_root}/prepared-msa/Gnathostomata/20.zarr`, ~4.75 Mbp, 0.15% of the
+(`${data_root}/prepared-msa/Gnathostomata/20.zarr`, ~4.86 Mbp, 0.15% of the
 genome). All
 benchmarks therefore restrict variants to positions covered by that store, and
 all primary metrics use **held-out (validation) CNE elements**; results over all
@@ -27,19 +27,22 @@ CNE elements are reported as a secondary, potentially optimistic view.
 
 ```
 benchmark/
-├── data/raw/       downloaded originals (verified, never edited)
-├── data/interim/   derived tables (CNE intervals/positions, CNE-filtered variants)
-├── data/processed/ VEP input tables
-├── scripts/        pipeline stages (run in order; see below)
-├── results/        scores/, metrics/, figures/
+├── data/raw/                  downloaded originals (shared, verified, never edited)
+├── data/interim/<clade>/      CNE intervals/positions, CNE-filtered variants
+├── data/processed/<clade>/    VEP input tables
+├── scripts/                   pipeline stages (run in order; see below)
+├── results/<clade>/           scores/, metrics/, nuc_dep/, figures/
 ├── logs/
-└── Makefile        ordered targets around the scripts
+└── Makefile                   ordered targets around the scripts
 ```
 
 ## Pipeline
 
 Scripts are numbered `01..09` in execution order (so `ls` reveals the order);
-the Makefile adds semantic targets on top:
+the Makefile adds semantic targets on top. Every stage reads and writes
+clade-namespaced paths (`data/*/<clade>/`, `results/<clade>/`); pick the clade
+with `CLADE=<name>` (default `Gnathostomata`, exported to the scripts as
+`GPN_CLADE`).
 
 | order | script | role |
 |---|---|---|
@@ -59,32 +62,42 @@ make -C benchmark fetch
 make -C benchmark filter
 make -C benchmark score                 # DATASET=<name> for a single set
 make -C benchmark evaluate
+make -C benchmark compare
 make -C benchmark sanity
 make -C benchmark figure
+make -C benchmark nucdep                # optional (heavier)
 ```
 
-Equivalent direct invocations:
+`make -C benchmark CLADE=<clade> all` runs 01..06 + sanity + figure for the
+selected clade. Equivalent direct invocations:
 
 ```bash
+export GPN_CLADE=Gnathostomata
 .venv/bin/python benchmark/scripts/01_make_cne_intervals.py
 .venv/bin/python benchmark/scripts/02_fetch_benchmark_data.py
 .venv/bin/python benchmark/scripts/03_filter_variants_to_cne.py
 .venv/bin/python benchmark/scripts/04_run_vep_scoring.py --dataset <name>
 .venv/bin/python benchmark/scripts/05_evaluate_metrics.py --dataset <name>
+.venv/bin/python benchmark/scripts/06_compare_with_official.py
 .venv/bin/python benchmark/scripts/07_run_sanity_checks.py
+.venv/bin/python benchmark/scripts/08_plot_benchmark_summary.py
+.venv/bin/python benchmark/scripts/09_analyze_nucleotide_dependency.py
 ```
 
 ## Results
 
-![Benchmark summary](results/figures/benchmark_summary.png)
+Numbers below are for `CLADE=Gnathostomata`; artifacts live under
+`results/Gnathostomata/`.
 
-PDF: [benchmark_summary.pdf](results/figures/benchmark_summary.pdf)
+![Benchmark summary](results/Gnathostomata/figures/benchmark_summary.png)
+
+PDF: [benchmark_summary.pdf](results/Gnathostomata/figures/benchmark_summary.pdf)
 
 ### B2 — gnomAD rare vs common inside CNEs (n = 14,083, held-out 662)
 
 | predictor | held-out AUROC | all-CNE AUROC | held-out AUPRC |
 |---|---|---|---|
-| **ours (25M CNE)** | **0.704** [0.660, 0.749] | **0.709** [0.700, 0.718] | 0.811 |
+| **ours (25M CNE)** | **0.720** [0.677, 0.761] | **0.718** [0.709, 0.727] | 0.831 |
 | official GPN-Star V100 200M | 0.760 [0.717, 0.801] | 0.764 [0.755, 0.772] | 0.851 |
 | phyloP100 | 0.669 [0.626, 0.712] | 0.661 [0.651, 0.671] | 0.804 |
 | phastCons100 | 0.603 [0.564, 0.642] | 0.602 [0.593, 0.611] | 0.741 |
@@ -93,20 +106,20 @@ Score sign: LLR predictors enter as `-score`. Held-out and all-CNE numbers are
 nearly identical, i.e. no sign of leakage from training elements.
 
 Agreement with the official V100 scores on the same variants:
-Spearman 0.778 (held-out), 0.760 (all-CNE).
+Spearman 0.800 (held-out), 0.789 (all-CNE).
 
 ### B1 — self-consistency (held-out, 400 windows)
 
 | check | value | control |
 |---|---|---|
-| native vs per-species shuffled masked loss | 0.389 vs 1.407, AUROC **1.00** | 0.5 |
-| single-position masked recovery | **86.3%** (n = 2,000) | 25% |
-| conservation vs predictability Spearman | 0.21 | 0 |
+| native vs per-species shuffled masked loss | 0.356 vs 1.459, AUROC **0.997** | 0.5 |
+| single-position masked recovery | **87.3%** (n = 2,000) | 25% |
+| conservation vs predictability Spearman | 0.57 | 0 |
 
 ### B3 — OMIM / UKB noncoding inside CNEs
 
 Only 28 / 34 variants fall inside CNE coverage (0 / 3 held-out), too few for
-AUROC. Agreement with official scores: Spearman 0.81 (OMIM, n = 28) and 0.44
+AUROC. Agreement with official scores: Spearman 0.80 (OMIM, n = 28) and 0.46
 (UKB, n = 34); reported as anecdotal evidence only.
 
 ### B5 — negative controls (coding sets)
@@ -139,11 +152,11 @@ trained on 128 bp windows, so windows longer than 128 bp are an extrapolation;
 windows are capped at the model limit of 1536 bp.
 
 Loci are picked automatically from held-out elements (different chromosomes and
-spans); matrices and metadata are stored under `results/nuc_dep/`.
+spans); matrices and metadata are stored under `results/<clade>/nuc_dep/`.
 
-![Local nucleotide dependency](results/figures/nuc_dep_local.png)
+![Local nucleotide dependency](results/Gnathostomata/figures/nuc_dep_local.png)
 
-PDF: [nuc_dep_local.pdf](results/figures/nuc_dep_local.pdf)
+PDF: [nuc_dep_local.pdf](results/Gnathostomata/figures/nuc_dep_local.pdf)
 
 Strong off-diagonal blocks/rows mark positions whose substitution reorganizes
 predictions at distant sites (e.g. the bright hub lines on chr19 and chr6),

@@ -1,0 +1,21 @@
+# Copy this file to `config.local.yaml` (git-ignored) and edit for this machine.
+# Every key is optional; unset keys fall back to repo-relative defaults.
+# Precedence: environment variable > this file > default.
+
+# Where input alignments / trees and all prepared artifacts live.
+# Layout expected by scripts/prepare_clade.sh:
+#   raw/<clade>/<clade>_element_cne.fas.zip
+#   raw/<clade>/<tree>.mod|.nwk
+#   prepared-msa/<clade>/<N>.zarr
+#   prepared-dataset/<clade>/
+#   prepared-phylo-dist/<clade>/
+data_root: ./data-root
+
+# Where training checkpoints are written.
+output_root: ./outputs
+
+# Python virtual environment (rebuild per machine with scripts/setup_env.sh).
+venv: ./.venv
+
+# Physical GPUs to use for multi-GPU training (comma separated, no spaces).
+gpus: "1,2,3"

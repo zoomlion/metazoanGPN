@@ -1,0 +1,34 @@
+# Environments
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local machine configuration (copy config.local.example.yaml)
+config.local.yaml
+configs/_generated/
+
+# Data inputs / build products / outputs (never commit)
+data/
+data-root/
+prepared-msa/
+prepared-dataset/
+prepared-phylo-dist/
+prepared-*.json
+outputs/
+
+# Benchmark artifacts
+benchmark/data/
+benchmark/results/
+benchmark/logs/
+
+# Misc
+.env
+.DS_Store

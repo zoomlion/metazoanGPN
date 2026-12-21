@@ -53,8 +53,8 @@ Root: `/data01/zhengjiangmin/Source/Genomes/All_Genomes/`
 
 | Item | Path | Status (2026-12-21) |
 |---|---|---|
-| **CNEX installation** | `/public/home/zhengjiangmin/Software/CNEX/` | Executable `cnex`, binaries in `bin/{assemble,mertable,validate}` built **2026-10-22** |
-| **Git remote / HEAD** | `https://github.com/zoomlion/CNEX.git` | `d3b499e` (`2026-10-22 14:16:18 +0800`, `chore(git): ignore parasail untracked build artifacts`); untracked `src/03.assembler.cpp.orig` |
+| **CNEX installation** | `/public/home/zhengjiangmin/Software/CNEX/` | Executable `cnex`, binaries in `bin/{assemble,mertable,validate}` rebuilt **2026-12-21** with GCC 14.2.0 (`deseq2`) + `zlib-ng` (multi-threaded `mertable -t`) |
+| **Git remote / HEAD** | `https://github.com/zoomlion/CNEX.git` | `005cd86` (updated in place from `d3b499e` on **2026-12-21**; includes P0–P4 acceleration suite) |
 | **Example PBS pipeline** | `/public/home/zhengjiangmin/project/lifeSpan/scripts/01_cnex/pbs/` | Calls `$CNEX pipeline ... --mers <clade>.mertable --type genome -t 8 -j 8 --trim` (**rebuild `.mertable` from each clade's own CNE MSA; do not reuse across clades**) |
 | **Example CNEX outputs** | `/public/home/zhengjiangmin/project/lifeSpan/results/01_cnex/` | `mammals/` (Dec 5, 2026) |
 | **Other CNEX expansion dir** | `/data01/wangkun/projects/macroevolution/modeX_cnex_expansion_20261122/` | Nov 23, 2026 |

@@ -33,8 +33,8 @@ mkdir -p "$OUT" logs
 
 # ---- 1. Rebuild Amniota-specific mertable from Amniota's own CNE MSA
 if [ ! -s "$MERS" ]; then
-  echo "[$(date)] --- step 1: build Amniota.mertable from $SRC_CNE"
-  "$MERTABLE_BIN" "$SRC_CNE" -k 13 -c 4 --min-entropy 1.2 -o "$MERS"
+  echo "[$(date)] --- step 1: build Amniota.mertable from $SRC_CNE (threads=32)"
+  "$MERTABLE_BIN" "$SRC_CNE" -k 13 -c 4 --min-entropy 1.2 -t 32 -o "$MERS"
   ls -lh "$MERS"
 fi
 

@@ -111,6 +111,14 @@ def main() -> None:
     parser.add_argument("--split-species", default="Homo_sapiens")
     parser.add_argument("--single-strand", action="store_true",
                         help="write '+' strand only (halves disk/I/O; pair with on-the-fly revcomp)")
+    parser.add_argument("--min-col-species", type=int, default=0,
+                        help="trim/drop columns with fewer than max(this, ceil(min_col_frac * n_present)) non-gap bases (0 disables)")
+    parser.add_argument("--min-col-frac", type=float, default=0.0,
+                        help="fraction of present species required per column when --min-col-species > 0")
+    parser.add_argument("--drop-sparse-cols", action="store_true",
+                        help="drop all sparse columns (use for non-coding CNEs only; do NOT use on coding exons)")
+    parser.add_argument("--max-gap-frac", type=float, default=1.0,
+                        help="drop windows whose gap fraction across all N species exceeds this (e.g. 0.70)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--force", action="store_true")
@@ -168,11 +176,61 @@ def main() -> None:
         buf.clear()
 
     n_seen = 0
+    n_win_dropped_gap = 0
+    n_cols_dropped = 0
+    sum_win_gap = 0.0
+    n_win_kept = 0
     for element in iter_alignment_elements(str(args.elements), spec, args.limit):
         if element.span < window:
             continue
+        block = np.zeros((element.span, n_species), dtype=np.uint8)
+        for sp, _, _, _, _, seq in element.rows:
+            col = sp_index.get(sp)
+            if col is None:
+                continue
+            oriented = orient_sequence(seq, orient)
+            raw = np.frombuffer(oriented.encode("ascii", "replace"), dtype=np.uint8)
+            block[:, col] = LUT[raw]
+        n_present = int((block != 0).any(axis=0).sum())
+
+        if args.min_col_species > 0:
+            col_cov = (block != 0).sum(axis=1)
+            thr = max(args.min_col_species, int(np.ceil(args.min_col_frac * n_present)))
+            valid_cols = np.where(col_cov >= thr)[0]
+            if valid_cols.size < window:
+                n_cols_dropped += element.span - int(valid_cols.size)
+                continue
+            if args.drop_sparse_cols:
+                n_cols_dropped += element.span - int(valid_cols.size)
+                block = block[valid_cols]
+            else:
+                lo, hi = int(valid_cols[0]), int(valid_cols[-1]) + 1
+                n_cols_dropped += element.span - (hi - lo)
+                block = block[lo:hi]
+        eff_span = block.shape[0]
+        if eff_span < window:
+            continue
+
+        offsets = np.arange(0, eff_span - window + 1, step)
+        # (n_win, n_species, window) -> (n_win, window, n_species)
+        wins = np.lib.stride_tricks.sliding_window_view(block, window, axis=0)[offsets]
+        wins = np.transpose(wins, (0, 2, 1))
+        if args.max_gap_frac < 1.0:
+            win_gaps = (wins == 0).mean(axis=(1, 2))
+            keep_mask = win_gaps <= args.max_gap_frac
+            n_win_dropped_gap += int((~keep_mask).sum())
+            if not keep_mask.any():
+                continue
+            wins = wins[keep_mask]
+            offsets = offsets[keep_mask]
+            win_gaps = win_gaps[keep_mask]
+        else:
+            win_gaps = (wins == 0).mean(axis=(1, 2))
+        sum_win_gap += float(win_gaps.sum())
+        n_win_kept += int(len(win_gaps))
+
         if spec.layout == "packed":
-            chrom, start0 = packer.put(element.span)
+            chrom, start0 = packer.put(eff_span)
         else:
             if not element.has_ref:
                 raise SystemExit("alignment layout requires ref skeleton")
@@ -188,22 +246,6 @@ def main() -> None:
         else:
             split = "validation" if rng.random() < args.validation_frac else "train"
         elem_counts[split] += 1
-
-        flip = element.has_ref and element.strand == "-"
-        orient = "-" if flip else "+"
-        block = np.zeros((element.span, n_species), dtype=np.uint8)
-        for sp, _, _, _, _, seq in element.rows:
-            col = sp_index.get(sp)
-            if col is None:
-                continue
-            oriented = orient_sequence(seq, orient)
-            raw = np.frombuffer(oriented.encode("ascii", "replace"), dtype=np.uint8)
-            block[:, col] = LUT[raw]
-
-        offsets = np.arange(0, element.span - window + 1, step)
-        # (n_win, n_species, window) -> (n_win, window, n_species)
-        wins = np.lib.stride_tricks.sliding_window_view(block, window, axis=0)[offsets]
-        wins = np.transpose(wins, (0, 2, 1))
         if args.single_strand:
             writers[split].write(wins)
             for off in offsets.tolist():
@@ -240,12 +282,21 @@ def main() -> None:
             "n_species": n_species,
         }
 
+    mean_gap = round(sum_win_gap / max(n_win_kept, 1), 4)
     manifest = {
         "clade": args.clade,
         "source": str(args.elements),
         "single_strand": args.single_strand,
         "validation_frac": args.validation_frac,
         "holdout_chroms": args.holdout_chroms,
+        "min_col_species": args.min_col_species,
+        "min_col_frac": args.min_col_frac,
+        "drop_sparse_cols": args.drop_sparse_cols,
+        "max_gap_frac": args.max_gap_frac,
+        "cols_dropped": n_cols_dropped,
+        "windows_dropped_gap": n_win_dropped_gap,
+        "mean_gap_frac": mean_gap,
+        "mean_species_per_col": round((1.0 - mean_gap) * n_species, 2),
         "seed": args.seed,
         "elapsed_sec": round(time.time() - t0, 2),
         "splits": splits_summary,

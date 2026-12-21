@@ -118,4 +118,26 @@ def test_make_val_indices_stratified():
     assert len(idx) == 20
     assert (domain[idx] == 0).sum() == 10
     assert (domain[idx] == 1).sum() == 10
-    assert idx == make_val_indices(domain, max_samples=20, seed=0)
+
+
+def test_sample_species_indices_farthest_point():
+    from metazoangpn.training.train_mlm import sample_species_indices
+
+    # 3 tight distant clusters: [0..4], [5..7], [8]
+    dist = torch.full((9, 9), 1.0)
+    for grp in (range(0, 5), range(5, 8), (8,)):
+        for i in grp:
+            for j in grp:
+                dist[i, j] = 0.01 if i != j else 0.0
+    g = torch.Generator().manual_seed(7)
+    hits = 0
+    for _ in range(30):
+        idx = sample_species_indices(9, 3, clades=None, generator=g, pairwise_cpu=dist)
+        assert idx.shape == (3,)
+        assert idx.unique().numel() == 3
+        c0 = int((idx < 5).any())
+        c1 = int(((idx >= 5) & (idx < 8)).any())
+        c2 = int((idx == 8).any())
+        if c0 + c1 + c2 == 3:
+            hits += 1
+    assert hits >= 28

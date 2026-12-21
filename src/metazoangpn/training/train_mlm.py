@@ -55,8 +55,15 @@ def sample_species_indices(
     max_species: int,
     clades: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
+    pairwise_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sample ``max_species`` distinct species indices, balancing clades first.
+    """Sample ``max_species`` distinct species indices.
+
+    When ``clades`` is provided, balances one representative per clade first.
+    Otherwise, when ``pairwise_cpu`` is provided, uses randomized farthest-point
+    sampling (probability proportional to squared distance to the chosen set)
+    so phylogenetic diversity is covered automatically without external clade
+    labels.  Falls back to uniform sampling if neither is given.
 
     Returns a sorted 1-D ``long`` tensor on CPU so callers can slice
     ``tokens[:, :, idx]``, ``pairwise[idx][:, idx]`` and ``clades[:, idx]``.
@@ -78,6 +85,24 @@ def sample_species_indices(
             pick = int(members[torch.randint(0, members.numel(), (1,), generator=generator).item()].item())
             chosen.append(pick)
             used[pick] = True
+    elif pairwise_cpu is not None:
+        first = int(torch.randint(0, n_species, (1,), generator=generator).item())
+        chosen.append(first)
+        used[first] = True
+        min_d = pairwise_cpu[:, first].clone().clamp(min=0.0)
+        min_d[used] = 0.0
+        while len(chosen) < max_species:
+            weights = min_d.pow(2)
+            total = float(weights.sum().item())
+            if total <= 1e-12:
+                pool = torch.nonzero(~used, as_tuple=False).flatten()
+                pick = int(pool[torch.randint(0, pool.numel(), (1,), generator=generator).item()].item())
+            else:
+                pick = int(torch.multinomial(weights / total, 1, generator=generator).item())
+            chosen.append(pick)
+            used[pick] = True
+            min_d = torch.minimum(min_d, pairwise_cpu[:, pick].clamp(min=0.0))
+            min_d[used] = 0.0
 
     remaining = max_species - len(chosen)
     if remaining > 0:
@@ -284,9 +309,10 @@ def main() -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
 
-    pairwise = torch.tensor(
-        np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=device
-    )
+    pairwise_cpu = torch.tensor(np.load(args.phylo / "pairwise.npy"), dtype=torch.float32)
+    if not torch.isfinite(pairwise_cpu).all():
+        raise ValueError(f"Non-finite values in {args.phylo / 'pairwise.npy'}")
+    pairwise = pairwise_cpu.to(device)
     n_species = pairwise.shape[0]
     if args.dist_scale is None:
         args.dist_scale = float(pairwise.max().clamp(min=1e-6).item())
@@ -462,7 +488,9 @@ def main() -> None:
             domain = batch["domain"].to(device, non_blocking=True) if "domain" in batch else None
 
             if use_subsample:
-                idx_cpu = sample_species_indices(n_species, args.max_species, clades, generator=sub_gen)
+                idx_cpu = sample_species_indices(
+                    n_species, args.max_species, clades, generator=sub_gen, pairwise_cpu=pairwise_cpu
+                )
                 idx = idx_cpu.to(device, non_blocking=True)
                 tokens = tokens.index_select(2, idx)
                 pw_step = pairwise.index_select(0, idx).index_select(1, idx)

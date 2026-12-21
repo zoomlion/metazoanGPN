@@ -188,8 +188,13 @@ def extract_cds(genome_path: Path, genes: dict[str, dict], wanted: set[str]) -> 
 # ---------------------------------------------------------------- grouping
 
 
-def load_groups(path: Path, reference: str = "Homo_sapiens") -> dict[str, dict[str, str]]:
-    """Read an orthogroup TSV (group, species, transcript) into human-anchored groups."""
+def load_groups(path: Path, reference: str | None = None) -> dict[str, dict[str, str]]:
+    """Read an orthogroup TSV (group, species, transcript).
+
+    When ``reference`` is given, only groups containing that species are kept
+    and keyed by its transcript ID.  When ``reference`` is ``None`` (default),
+    all orthogroups are kept (reference-free), keyed by the group ID.
+    """
     by_group: dict[str, dict[str, str]] = defaultdict(dict)
     with path.open() as handle:
         next(handle, None)
@@ -199,12 +204,14 @@ def load_groups(path: Path, reference: str = "Homo_sapiens") -> dict[str, dict[s
                 continue
             group, sp, ident = parts[:3]
             by_group[group][sp] = ident
+    if reference is None:
+        return dict(by_group)
     groups: dict[str, dict[str, str]] = {}
     for members in by_group.values():
-        human = members.get(reference)
-        if not human:
+        ref_id = members.get(reference)
+        if not ref_id:
             continue
-        groups[human] = {sp: ident for sp, ident in members.items() if sp != reference}
+        groups[ref_id] = {sp: ident for sp, ident in members.items() if sp != reference}
     return groups
 
 
@@ -248,8 +255,9 @@ def symbol_groups(
 
 
 def run_famsa(rows: list[tuple[str, str]], work: Path, tag: str, famsa_bin: str = "famsa") -> dict[str, str]:
-    src = work / f"aln_{tag}.fa"
-    dst = work / f"aln_{tag}.out.fa"
+    safe_tag = tag.replace("|", "_").replace("/", "_")
+    src = work / f"aln_{safe_tag}.fa"
+    dst = work / f"aln_{safe_tag}.out.fa"
     src.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
     try:
         proc = subprocess.run(
@@ -348,7 +356,16 @@ def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
         local["dropped_alignment"] += 1
         return None, local, 0
 
-    ref_row = aligned.get("Homo_sapiens")
+    # Prefer Homo_sapiens as the QC representative when present; otherwise pick the
+    # species whose protein length is closest to the group median (reference-free).
+    ref_sp = "Homo_sapiens" if "Homo_sapiens" in aligned else None
+    if ref_sp is None:
+        lens = sorted((sum(1 for c in s if c != "-"), sp) for sp, s in aligned.items())
+        if not lens:
+            local["dropped_alignment"] += 1
+            return None, local, 0
+        ref_sp = lens[len(lens) // 2][1]
+    ref_row = aligned.get(ref_sp)
     if ref_row is None:
         local["dropped_alignment"] += 1
         return None, local, 0
@@ -409,6 +426,8 @@ def main() -> None:
                         help="scratch dir for alignment temp files (defaults to /dev/shm if present)")
     parser.add_argument("--groups", type=Path, default=None,
                         help="orthogroup TSV; defaults to gene-symbol matching")
+    parser.add_argument("--reference", default=None,
+                        help="optional anchor species to filter groups by (default: none / reference-free)")
     args = parser.parse_args()
 
     args.work.mkdir(parents=True, exist_ok=True)
@@ -432,19 +451,24 @@ def main() -> None:
         cache.write_bytes(pickle.dumps(genes))
 
     peps = {sp: parse_pep(pep_dir / f"{sp}.pep") for sp in genes}
-    table = load_groups(args.groups) if args.groups else symbol_groups(genes, peps)
+    table = load_groups(args.groups, reference=args.reference) if args.groups else symbol_groups(genes, peps)
 
-    groups = [(h, m) for h, m in table.items() if len(m) + 1 >= args.min_species]
+    if args.reference is None and args.groups is not None:
+        groups = [(g, m) for g, m in table.items() if len(m) >= args.min_species]
+    else:
+        groups = [(h, m) for h, m in table.items() if len(m) + 1 >= args.min_species]
     groups.sort(key=lambda g: (-len(g[1]), g[0]))
     if args.limit:
         groups = groups[: args.limit]
-    print(f"orthologue groups with >= {args.min_species} species: {len(groups)}", flush=True)
+    print(f"orthologue groups with >= {args.min_species} species: {len(groups)} (ref={args.reference or 'NONE'})", flush=True)
 
     jobs = []
     for sp in species:
         if sp not in genes:
             continue
-        if sp == "Homo_sapiens":
+        if args.reference is None and args.groups is not None:
+            wanted = {m[sp] for _, m in groups if sp in m}
+        elif sp == (args.reference or "Homo_sapiens"):
             wanted = {h for h, _ in groups}
         else:
             wanted = {m[sp] for _, m in groups if sp in m}
@@ -464,11 +488,12 @@ def main() -> None:
             print(f"  extracted CDS {sp}: {len(cdss[sp])}", flush=True)
 
     tasks = []
-    for human, mapping in groups:
+    for gkey, mapping in groups:
         cds_map: dict[str, str] = {}
         prot_map: dict[str, str] = {}
         meta: dict[str, tuple] = {}
-        for sp, ident in {"Homo_sapiens": human, **mapping}.items():
+        items = mapping.items() if (args.reference is None and args.groups is not None) else {args.reference or "Homo_sapiens": gkey, **mapping}.items()
+        for sp, ident in items:
             cds = cdss.get(sp, {}).get(ident)
             if not cds:
                 continue
@@ -485,7 +510,7 @@ def main() -> None:
             )
         if len(cds_map) < args.min_species:
             continue
-        tasks.append((human, cds_map, prot_map, meta))
+        tasks.append((gkey, cds_map, prot_map, meta))
 
     stats = {
         "groups": len(groups),

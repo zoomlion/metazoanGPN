@@ -27,6 +27,7 @@ config.local.yaml
 /prepared-*.json
 
 # --- training byproducts (when output_dir is not under outputs/) ---
+/logs/
 runs/
 wandb/
 lightning_logs/

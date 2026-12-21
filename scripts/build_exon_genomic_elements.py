@@ -23,8 +23,11 @@ Example
 from __future__ import annotations
 
 import argparse
+import gc
 import gzip
 import json
+import multiprocessing as mp
+import os
 import pickle
 import subprocess
 import tempfile
@@ -42,7 +45,9 @@ def revcomp(seq: str) -> str:
 
 
 def famsa_align(rows: list[tuple[str, str]], work: Path) -> dict[str, str]:
-    tmpdir = Path(tempfile.mkdtemp(prefix="flank_", dir=str(work)))
+    pid = os.getpid()
+    tmpdir = work / f"flank_w{pid}"
+    tmpdir.mkdir(parents=True, exist_ok=True)
     src, dst = tmpdir / "in.fa", tmpdir / "out.fa"
     src.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
     proc = subprocess.run(["famsa", "-t", "1", str(src), str(dst)],
@@ -61,9 +66,6 @@ def famsa_align(rows: list[tuple[str, str]], work: Path) -> dict[str, str]:
             chunks.append(line.strip())
     if name is not None:
         out[name] = "".join(chunks)
-    for path in (src, dst):
-        path.unlink(missing_ok=True)
-    tmpdir.rmdir()
     return out
 
 
@@ -199,20 +201,35 @@ def main() -> None:
         if not rows:
             return
         rows_headers = header_index
-        human = rows.get("Homo_sapiens")
-        if human is None:
+        # Prefer Homo_sapiens as exon-boundary guide when present; else use any
+        # species in the block with a matched GFF entry (reference-free).
+        anchor_sp = "Homo_sapiens" if "Homo_sapiens" in rows else next(iter(rows), None)
+        if anchor_sp is None:
             unmatched += 1
             return
-        h = rows_headers.get("Homo_sapiens")
+        h = rows_headers.get(anchor_sp)
         if h is None:
             unmatched += 1
             return
         _, chrom, strand, start, end = h
-        h_ident = index["Homo_sapiens"].get((chrom, start, end))
+        h_ident = index.get(anchor_sp, {}).get((chrom, start, end))
         if h_ident is None:
-            unmatched += 1
-            return
-        h_entry = genes["Homo_sapiens"][h_ident]
+            # Try another species in the block as anchor
+            found_alt = None
+            for cand_sp in rows:
+                ch = rows_headers.get(cand_sp)
+                if ch is None:
+                    continue
+                cid = index.get(cand_sp, {}).get((ch[1], ch[3], ch[4]))
+                if cid is not None:
+                    found_alt = (cand_sp, cid)
+                    break
+            if found_alt is None:
+                unmatched += 1
+                return
+            anchor_sp, h_ident = found_alt
+        anchor_seq = rows[anchor_sp]
+        h_entry = genes[anchor_sp][h_ident]
         h_starts, h_ends, _ = exon_offsets(h_entry)
 
         species_rows = {}
@@ -227,11 +244,11 @@ def main() -> None:
             species_rows[sp] = (seq, genes[sp][ident], c, st)
 
         for exon_i, (c0, c1) in enumerate(zip(h_starts, h_ends)):
-            bounds = core_bounds(human, c0, c1)
+            bounds = core_bounds(anchor_seq, c0, c1)
             if bounds is None or bounds[1] - bounds[0] < 3:
                 continue
             col0, col1 = bounds
-            elem_key = f"{h_ident}|{exon_i}"
+            elem_key = f"{anchor_sp}:{h_ident}|{exon_i}"
             core, left, right, meta = {}, {}, {}, {}
             for sp, (seq, entry, c, st) in species_rows.items():
                 s_starts, s_ends, s_geo = exon_offsets(entry)
@@ -310,13 +327,23 @@ def main() -> None:
             flank[sp] = future.result()
             print(f"  flanks {sp}: {len(flank[sp])}", flush=True)
 
-    # assemble tasks
+    # Free large GFF structures before spawning flank-alignment workers.
+    del genes, index, requests
+    gc.collect()
+
+    aln_work = Path("/dev/shm/gpn_flank_aln") if Path("/dev/shm").is_dir() else work
+    aln_work.mkdir(parents=True, exist_ok=True)
+
+    # Assemble tasks while popping flanks so peak RAM stays minimal.
     tasks = []
     for core, meta, exon_i, elem_key in plans:
         left, right, kept = {}, {}, {}
         for sp in core:
-            lseq = flank.get(sp, {}).get(f"{elem_key}|{sp}|L")
-            rseq = flank.get(sp, {}).get(f"{elem_key}|{sp}|R")
+            sp_flank = flank.get(sp)
+            if sp_flank is None:
+                continue
+            lseq = sp_flank.pop(f"{elem_key}|{sp}|L", None)
+            rseq = sp_flank.pop(f"{elem_key}|{sp}|R", None)
             if not lseq or not rseq or len(lseq) != args.extend or len(rseq) != args.extend:
                 continue
             if meta[sp][1] == "-":
@@ -324,30 +351,35 @@ def main() -> None:
             left[sp], right[sp], kept[sp] = lseq, rseq, core[sp]
         if len(kept) < args.min_species:
             continue
-        tasks.append(((kept, left, right, meta), work))
+        tasks.append(((kept, left, right, meta), aln_work))
+    n_plans = len(plans)
+    del plans, flank
+    gc.collect()
 
-    print(f"tasks: {len(tasks)}", flush=True)
+    print(f"tasks: {len(tasks)} (workers={args.workers}, tmp={aln_work})", flush=True)
     stats = {"written": 0, "dropped": 0, "dropped_align": 0,
              "species": defaultdict(int), "lengths": []}
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text("")
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for blocks_out, info in pool.map(build_element, tasks, chunksize=16):
+    ctx = mp.get_context("spawn")
+    with args.out.open("w") as handle, ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        done = 0
+        for blocks_out, info in pool.map(build_element, tasks, chunksize=32):
+            done += 1
             for key in ("written", "dropped", "dropped_align"):
                 stats[key] += info.get(key, 0)
-            if blocks_out is None:
-                continue
-            stats["species"][len(blocks_out)] += 1
-            stats["lengths"].append(len(blocks_out[0][1]))
-            with args.out.open("a") as handle:
+            if blocks_out is not None:
+                stats["species"][len(blocks_out)] += 1
+                stats["lengths"].append(len(blocks_out[0][1]))
                 handle.write("###\n")
                 for header, seq in blocks_out:
                     handle.write(f">{header}\n{seq}\n")
+            if done % 10000 == 0:
+                print(f"  aligned {done}/{len(tasks)} (written={stats['written']})", flush=True)
 
     lengths = np.array(stats["lengths"]) if stats["lengths"] else np.array([0])
     report = {
         "gene_blocks": n_blocks,
-        "planned_exons": len(plans),
+        "planned_exons": n_plans,
         "tasks": len(tasks),
         "written": stats["written"],
         "dropped": stats["dropped"],

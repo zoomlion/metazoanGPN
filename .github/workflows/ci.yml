@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install --no-cache-dir ruff
+      - name: Check critical Python errors (syntax, undefined names)
+        run: ruff check --select E9,F63,F7,F82 src scripts tests
+      - name: Byte-compile Python sources
+        run: python -m compileall -q src scripts
+      - name: Check shell script syntax
+        run: |
+          for f in scripts/pbs/*.sh scripts/pbs/*.pbs; do
+            [ -f "$f" ] && bash -n "$f"
+          done
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install CPU PyTorch and project dependencies
+        run: |
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -e . pytest
+      - name: Run unit and smoke tests
+        env:
+          PYTHONPATH: src
+        run: pytest tests/ -v

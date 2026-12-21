@@ -183,6 +183,8 @@ def main() -> None:
     for element in iter_alignment_elements(str(args.elements), spec, args.limit):
         if element.span < window:
             continue
+        flip = element.has_ref and element.strand == "-"
+        orient = "-" if flip else "+"
         block = np.zeros((element.span, n_species), dtype=np.uint8)
         for sp, _, _, _, _, seq in element.rows:
             col = sp_index.get(sp)

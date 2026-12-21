@@ -15,7 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, DistributedSampler, Subset
 
 from metazoangpn.models.axial import AxialMSA, GAP, VOCAB
 from metazoangpn.training.mask import make_masks
@@ -220,7 +220,12 @@ def evaluate(
 # ---------------------------------------------------------------- training
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--store", type=Path, required=True)
+    parser.add_argument("--store", type=Path, required=True,
+                        help="window store (or CNE stream when --exon-store is set)")
+    parser.add_argument("--exon-store", type=Path, default=None,
+                        help="optional Exon store for dual-stream sampling (no mixed .npy needed)")
+    parser.add_argument("--exon-frac", type=float, default=0.5,
+                        help="fraction of each batch taken from --exon-store (default: 0.5)")
     parser.add_argument("--phylo", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=40000)
@@ -301,33 +306,75 @@ def main() -> None:
             sizes = clades.sum(1).tolist()
             print(f"clades: {clades.shape[0]} groups, sizes {sorted(sizes, reverse=True)}", flush=True)
 
-    dataset = WindowDataset(args.store, "train")
+    dual_stream = args.exon_store is not None
+    if dual_stream:
+        if args.batch < 2:
+            raise SystemExit("--exon-store requires --batch >= 2")
+        dataset = WindowDataset(args.store, "train", default_domain=0)
+        exon_dataset = WindowDataset(args.exon_store, "train", default_domain=1)
+        n_exon = max(1, min(args.batch - 1, round(args.batch * args.exon_frac)))
+        n_cne = args.batch - n_exon
+        total_windows = len(dataset) + len(exon_dataset)
+    else:
+        dataset = WindowDataset(args.store, "train")
+        exon_dataset = None
+        n_cne, n_exon = args.batch, 0
+        total_windows = len(dataset)
+
     eff_batch = args.batch * args.grad_accum * world_size
     if args.epochs > 0:
-        args.steps = max(1, math.ceil(args.epochs * len(dataset) / eff_batch))
+        args.steps = max(1, math.ceil(args.epochs * total_windows / eff_batch))
     else:
-        args.epochs = round(args.steps * eff_batch / max(1, len(dataset)), 3)
+        args.epochs = round(args.steps * eff_batch / max(1, total_windows), 3)
 
     val_loader = None
-    if rank == 0 and args.val_every > 0 and (args.store / "validation.npy").exists():
-        val_ds = WindowDataset(args.store, "validation")
-        val_idx = make_val_indices(val_ds.domain, args.val_batches * args.batch, seed=0)
-        val_loader = DataLoader(
-            Subset(val_ds, val_idx), batch_size=args.batch, shuffle=False, num_workers=2,
-            pin_memory=True, drop_last=False,
-        )
+    if rank == 0 and args.val_every > 0:
+        if dual_stream and (args.store / "validation.npy").exists() and (args.exon_store / "validation.npy").exists():
+            val_cne_ds = WindowDataset(args.store, "validation", default_domain=0)
+            val_exon_ds = WindowDataset(args.exon_store, "validation", default_domain=1)
+            val_ds = ConcatDataset([val_cne_ds, val_exon_ds])
+            val_domain = np.concatenate([val_cne_ds.domain, val_exon_ds.domain])
+            val_idx = make_val_indices(val_domain, args.val_batches * args.batch, seed=0)
+            val_loader = DataLoader(
+                Subset(val_ds, val_idx), batch_size=args.batch, shuffle=False, num_workers=2,
+                pin_memory=True, drop_last=False,
+            )
+        elif (args.store / "validation.npy").exists():
+            val_ds = WindowDataset(args.store, "validation")
+            val_idx = make_val_indices(val_ds.domain, args.val_batches * args.batch, seed=0)
+            val_loader = DataLoader(
+                Subset(val_ds, val_idx), batch_size=args.batch, shuffle=False, num_workers=2,
+                pin_memory=True, drop_last=False,
+            )
 
-    sampler = DistributedSampler(dataset, shuffle=True, drop_last=True)
-    loader = DataLoader(
-        dataset, batch_size=args.batch, sampler=sampler, num_workers=4,
-        pin_memory=True, drop_last=True, persistent_workers=True,
-    )
+    if dual_stream:
+        sampler = DistributedSampler(dataset, shuffle=True, drop_last=True)
+        loader = DataLoader(
+            dataset, batch_size=n_cne, sampler=sampler, num_workers=2,
+            pin_memory=True, drop_last=True, persistent_workers=True,
+        )
+        exon_sampler = DistributedSampler(exon_dataset, shuffle=True, drop_last=True)
+        exon_loader = DataLoader(
+            exon_dataset, batch_size=n_exon, sampler=exon_sampler, num_workers=2,
+            pin_memory=True, drop_last=True, persistent_workers=True,
+        )
+    else:
+        sampler = DistributedSampler(dataset, shuffle=True, drop_last=True)
+        loader = DataLoader(
+            dataset, batch_size=args.batch, sampler=sampler, num_workers=4,
+            pin_memory=True, drop_last=True, persistent_workers=True,
+        )
+        exon_sampler = exon_loader = None
 
     if rank == 0:
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / "config.json").write_text(json.dumps(vars(args), indent=2, default=str))
+        stream_msg = (
+            f"dual-stream cne={len(dataset):,} ({n_cne}/b) + exon={len(exon_dataset):,} ({n_exon}/b)"
+            if dual_stream else f"{len(dataset):,} windows"
+        )
         print(
-            f"train: {len(dataset):,} windows, {n_species} species"
+            f"train: {stream_msg}, {n_species} species"
             + (f" (subsampled {args.max_species}/step)" if 0 < args.max_species < n_species else "")
             + f", eff_batch={eff_batch}, steps={args.steps} ({args.epochs:.2f} ep)"
             + f", dist_scale={dist_scale:.4f}",
@@ -362,11 +409,15 @@ def main() -> None:
     step = 0
     t0 = time.time()
     it = iter(loader)
+    exon_it = iter(exon_loader) if dual_stream else None
+    cne_epoch = exon_epoch = 0
     windows_seen = 0
     while step < args.steps:
         if args.phase2_step and step == args.phase2_step:
             if rank == 0:
                 print(f"step {step}: switching to phase2 store {args.phase2_store}", flush=True)
+            dual_stream = False
+            exon_it = exon_loader = exon_sampler = None
             del loader, it
             import gc
             gc.collect()
@@ -390,9 +441,22 @@ def main() -> None:
             try:
                 batch = next(it)
             except StopIteration:
-                sampler.set_epoch(windows_seen // max(1, len(dataset)) + 1)
+                cne_epoch += 1
+                sampler.set_epoch(cne_epoch)
                 it = iter(loader)
                 batch = next(it)
+            if dual_stream:
+                try:
+                    ebatch = next(exon_it)
+                except StopIteration:
+                    exon_epoch += 1
+                    exon_sampler.set_epoch(exon_epoch)
+                    exon_it = iter(exon_loader)
+                    ebatch = next(exon_it)
+                batch = {
+                    "tokens": torch.cat([batch["tokens"], ebatch["tokens"]], dim=0),
+                    "domain": torch.cat([batch["domain"], ebatch["domain"]], dim=0),
+                }
             windows_seen += eff_batch // args.grad_accum
             tokens = batch["tokens"].to(device, non_blocking=True)
             domain = batch["domain"].to(device, non_blocking=True) if "domain" in batch else None
@@ -462,7 +526,7 @@ def main() -> None:
             extra = ""
             if args.balanced_loss:
                 extra = f" L_cne {l_cne_mean:.4f} L_exon {l_exon_mean:.4f}"
-            ep_now = (step + 1) * eff_batch / max(1, len(dataset))
+            ep_now = (step + 1) * eff_batch / max(1, total_windows)
             print(
                 f"step {step} ep {ep_now:.2f} loss {step_loss:.4f}{extra} "
                 f"lr {lr_at(step):.2e} {time.time()-t0:.0f}s",

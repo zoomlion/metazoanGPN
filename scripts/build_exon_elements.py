@@ -247,6 +247,37 @@ def symbol_groups(
 # ---------------------------------------------------------------- alignment
 
 
+def run_famsa(rows: list[tuple[str, str]], work: Path, tag: str, famsa_bin: str = "famsa") -> dict[str, str]:
+    src = work / f"aln_{tag}.fa"
+    dst = work / f"aln_{tag}.out.fa"
+    src.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
+    try:
+        proc = subprocess.run(
+            [famsa_bin, "-t", "1", str(src), str(dst)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr[-1000:])
+        text = dst.read_text()
+    finally:
+        src.unlink(missing_ok=True)
+        dst.unlink(missing_ok=True)
+    aligned: dict[str, str] = {}
+    name = None
+    chunks: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(">"):
+            if name is not None:
+                aligned[name] = "".join(chunks)
+            name = line[1:].split()[0]
+            chunks = []
+        else:
+            chunks.append(line.strip())
+    if name is not None:
+        aligned[name] = "".join(chunks)
+    return aligned
+
+
 def mafft(rows: list[tuple[str, str]], work: Path, tag: str) -> dict[str, str]:
     path = work / f"aln_{tag}.fa"
     path.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
@@ -292,7 +323,7 @@ def backtranslate(aligned: str, cds: str) -> str | None:
 
 
 def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
-    task, work, min_ident, min_cov = payload
+    task, work, min_ident, min_cov, aligner, famsa_bin = payload
     human, cds_map, prot_map, meta = task
     local = {"dropped_translation": 0, "dropped_alignment": 0}
 
@@ -309,7 +340,10 @@ def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
         return None, local, 0
 
     try:
-        aligned = mafft(rows, work, human)
+        if aligner == "famsa":
+            aligned = run_famsa(rows, work, human, famsa_bin=famsa_bin)
+        else:
+            aligned = mafft(rows, work, human)
     except Exception:
         local["dropped_alignment"] += 1
         return None, local, 0
@@ -368,6 +402,11 @@ def main() -> None:
     parser.add_argument("--min-ident", type=float, default=0.4)
     parser.add_argument("--min-cov", type=float, default=0.6)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--aligner", choices=("famsa", "mafft"), default="famsa",
+                        help="protein MSA tool (famsa is ~10-20x faster than mafft --auto)")
+    parser.add_argument("--famsa-bin", default="famsa")
+    parser.add_argument("--tmp-dir", type=Path, default=None,
+                        help="scratch dir for alignment temp files (defaults to /dev/shm if present)")
     parser.add_argument("--groups", type=Path, default=None,
                         help="orthogroup TSV; defaults to gene-symbol matching")
     args = parser.parse_args()
@@ -457,22 +496,28 @@ def main() -> None:
         "species_hist": defaultdict(int),
         "lengths": [],
     }
-    payloads = [(t, args.work, args.min_ident, args.min_cov) for t in tasks]
+    aln_work = args.tmp_dir if args.tmp_dir is not None else (
+        Path("/dev/shm/gpn_exon_aln") if Path("/dev/shm").is_dir() else args.work
+    )
+    aln_work.mkdir(parents=True, exist_ok=True)
+    print(f"aligning {len(tasks)} groups with {args.aligner} (workers={args.workers}, tmp={aln_work})", flush=True)
+    payloads = [(t, aln_work, args.min_ident, args.min_cov, args.aligner, args.famsa_bin) for t in tasks]
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text("")
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with args.out.open("w") as out_handle, ProcessPoolExecutor(max_workers=args.workers) as pool:
+        done = 0
         for blocks, local, n in pool.map(align_group, payloads, chunksize=8):
+            done += 1
             stats["dropped_translation"] += local["dropped_translation"]
             stats["dropped_alignment"] += local["dropped_alignment"]
-            if blocks is None:
-                continue
-            stats["written"] += 1
-            stats["species_hist"][n] += 1
-            stats["lengths"].append(len(blocks[0][1]))
-            with args.out.open("a") as handle:
-                handle.write("###\n")
+            if blocks is not None:
+                stats["written"] += 1
+                stats["species_hist"][n] += 1
+                stats["lengths"].append(len(blocks[0][1]))
+                out_handle.write("###\n")
                 for header, seq in blocks:
-                    handle.write(f">{header}\n{seq}\n")
+                    out_handle.write(f">{header}\n{seq}\n")
+            if done % 1000 == 0:
+                print(f"  aligned {done}/{len(tasks)} (written={stats['written']})", flush=True)
 
     lengths = np.array(stats["lengths"]) if stats["lengths"] else np.array([0])
     report = {

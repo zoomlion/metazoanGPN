@@ -112,9 +112,17 @@ if [ -s "$SPEC" ] && [ -d "$PHYLO" ]; then
     "data-root/raw/${C}_exon64/elements.fas" \
     "data-root/prepared-msa/${C}_exon64/${N}.zarr" \
     --spec "$EXON_SPEC" --force
+  mkdir -p "data-root/prepared-msa/${C}_exon64/${N}"
+  ln -sfn "../${N}.zarr" "data-root/prepared-msa/${C}_exon64/${N}/all.zarr"
 
   mkdir -p "data-root/prepared-phylo-dist/${C}_exon64"
   cp -f "$PHYLO"/* "data-root/prepared-phylo-dist/${C}_exon64/"
+
+  echo "--- build dataset windows"
+  $PY -m metazoangpn.data.build_windows \
+    "data-root/raw/${C}_exon64/elements.fas" \
+    "data-root/prepared-dataset/${C}_exon64" \
+    --spec "$EXON_SPEC" --force
 
   echo "--- export windows"
   $PY -m metazoangpn.data.export_windows \

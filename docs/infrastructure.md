@@ -55,7 +55,7 @@ Root: `/data01/zhengjiangmin/Source/Genomes/All_Genomes/`
 |---|---|---|
 | **CNEX installation** | `/public/home/zhengjiangmin/Software/CNEX/` | Executable `cnex`, binaries in `bin/{assemble,mertable,validate}` built **2026-10-22** |
 | **Git remote / HEAD** | `https://github.com/zoomlion/CNEX.git` | `d3b499e` (`2026-10-22 14:16:18 +0800`, `chore(git): ignore parasail untracked build artifacts`); untracked `src/03.assembler.cpp.orig` |
-| **Example PBS pipeline** | `/public/home/zhengjiangmin/project/lifeSpan/scripts/01_cnex/pbs/` | Calls `$CNEX pipeline ... --mers data/raw/cne/Gnathostomata.mertable --type genome -t 8 -j 8 --trim` |
+| **Example PBS pipeline** | `/public/home/zhengjiangmin/project/lifeSpan/scripts/01_cnex/pbs/` | Calls `$CNEX pipeline ... --mers <clade>.mertable --type genome -t 8 -j 8 --trim` (**rebuild `.mertable` from each clade's own CNE MSA; do not reuse across clades**) |
 | **Example CNEX outputs** | `/public/home/zhengjiangmin/project/lifeSpan/results/01_cnex/` | `mammals/` (Dec 5, 2026) |
 | **Other CNEX expansion dir** | `/data01/wangkun/projects/macroevolution/modeX_cnex_expansion_20261122/` | Nov 23, 2026 |
 

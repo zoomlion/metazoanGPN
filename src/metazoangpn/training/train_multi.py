@@ -23,7 +23,7 @@ from metazoangpn.data.panels import (
     load_panel_manifest,
     make_panel_sampler,
 )
-from metazoangpn.models.axial import AxialMSA, VOCAB
+from metazoangpn.models.axial import AxialMSA, DEFAULT_DIST_SCALE, VOCAB
 from metazoangpn.training.mask import make_masks
 
 
@@ -96,9 +96,7 @@ def main() -> None:
     manifest = load_panel_manifest(args.panels, PROJECT_ROOT)
     panels = manifest["train"]
     if args.dist_scale is None:
-        args.dist_scale = max(
-            float(np.load(panel.phylo / "pairwise.npy").max()) for panel in panels
-        )
+        args.dist_scale = DEFAULT_DIST_SCALE
     print(f"rank {rank}: panels={[p.name for p in panels]} dist_scale={args.dist_scale}", flush=True)
 
     dataset = MultiPanelDataset(panels, "train")

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB
+from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale
 
 
 def load_state(path: Path, model: torch.nn.Module) -> None:
@@ -48,6 +48,7 @@ def main() -> None:
     if pairwise.shape[0] != len(species):
         raise SystemExit("pairwise size != species order")
     half = args.window // 2
+    dist_scale = resolve_dist_scale(args.model, args.dist_scale)
     model = AxialMSA(
         len(species), args.window, dim=args.dim, heads=args.heads,
         layers=args.layers, ffn=args.ffn,
@@ -81,7 +82,7 @@ def main() -> None:
             inp = batch_tokens.clone()
             inp[:, half, s] = MASK_ID
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(inp, pairwise, present, dist_scale=args.dist_scale)
+                logits = model(inp, pairwise, present, dist_scale=dist_scale)
             pred = logits[:, half, s][:, 1:5].argmax(dim=-1) + 1
             correct += int((pred[valid] == truth[valid]).sum())
             total += int(valid.sum())

@@ -8,11 +8,35 @@ distance matrix D plus a learned self-pair bias.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 GAP, MASK_ID, VOCAB = 0, 5, 6
+
+# Global physical distance scale (substitutions per site) so pairwise distances
+# keep identical evolutionary meaning across clades of wildly different depths
+# (e.g. Primates max ~0.15 vs Vertebrata max ~2.5).
+DEFAULT_DIST_SCALE: float = 1.0
+
+
+def resolve_dist_scale(model_path: Path | None, explicit: float | None) -> float | None:
+    """Resolve distance scale: explicit CLI flag > sibling config.json > None."""
+    if explicit is not None:
+        return float(explicit)
+    if model_path is not None:
+        cfg_path = Path(model_path).parent / "config.json"
+        if cfg_path.is_file():
+            try:
+                val = json.loads(cfg_path.read_text()).get("dist_scale")
+                if val is not None:
+                    return float(val)
+            except Exception:
+                pass
+    return None
 
 
 # ---------------------------------------------------------------- model

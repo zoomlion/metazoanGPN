@@ -17,7 +17,7 @@ import pandas as pd
 import torch
 
 from gpn.data import ReverseComplementer, Tokenizer  # noqa: E402
-from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB  # noqa: E402
+from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale  # noqa: E402
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
@@ -106,6 +106,7 @@ def main() -> None:
         np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
     )
 
+    dist_scale = resolve_dist_scale(args.model, args.dist_scale)
     model = AxialMSA(
         len(species), args.window, dim=args.dim, heads=args.heads,
         layers=args.layers, ffn=args.ffn,
@@ -167,8 +168,8 @@ def main() -> None:
         inp = tokens.clone()
         inp[:, half, query] = MASK_ID
         with torch.no_grad():
-            logits_f = model(inp, pairwise, present, dist_scale=args.dist_scale)
-            logits_r = model(revcomp_tokens(inp), pairwise, present, dist_scale=args.dist_scale)
+            logits_f = model(inp, pairwise, present, dist_scale=dist_scale)
+            logits_r = model(revcomp_tokens(inp), pairwise, present, dist_scale=dist_scale)
         ref_ids = torch.tensor([vocab_index.get(r, GAP) for r in refs], device=args.device)
         alt_ids = torch.tensor([vocab_index.get(a, GAP) for a in alts], device=args.device)
         rev_ref = torch.tensor(

@@ -17,7 +17,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from torch.utils.data import ConcatDataset, DataLoader, Dataset, DistributedSampler, Subset
 
-from metazoangpn.models.axial import AxialMSA, GAP, VOCAB
+from metazoangpn.models.axial import AxialMSA, DEFAULT_DIST_SCALE, GAP, VOCAB
 from metazoangpn.training.mask import make_masks
 
 
@@ -315,7 +315,7 @@ def main() -> None:
     pairwise = pairwise_cpu.to(device)
     n_species = pairwise.shape[0]
     if args.dist_scale is None:
-        args.dist_scale = float(pairwise.max().clamp(min=1e-6).item())
+        args.dist_scale = DEFAULT_DIST_SCALE
     dist_scale = float(args.dist_scale)
 
     neighbors = None

@@ -141,3 +141,39 @@ def test_sample_species_indices_farthest_point():
         if c0 + c1 + c2 == 3:
             hits += 1
     assert hits >= 28
+
+
+def test_dist_scale_physical_invariance_and_resolve(tmp_path):
+    import json
+    from metazoangpn.models.axial import ColumnAttention, DEFAULT_DIST_SCALE, resolve_dist_scale
+
+    assert DEFAULT_DIST_SCALE == 1.0
+    torch.manual_seed(0)
+    attn = ColumnAttention(16, 4).eval()
+    x = torch.randn(1, 4, 3, 16)
+    present = torch.ones(1, 3, dtype=torch.bool)
+    # Same evolutionary distance (0.1) between species 0 and 1, embedded in a shallow
+    # clade (max=0.15) vs a deep clade (max=2.5). With a fixed global dist_scale,
+    # the bias logit between species 0 and 1 must be identical.
+    d_shallow = torch.tensor([[[0.0, 0.1, 0.15], [0.1, 0.0, 0.15], [0.15, 0.15, 0.0]]])
+    d_deep = torch.tensor([[[0.0, 0.1, 2.50], [0.1, 0.0, 2.50], [2.50, 2.50, 0.0]]])
+    with torch.no_grad():
+        for d_mat in (d_shallow, d_deep):
+            d_norm = d_mat / DEFAULT_DIST_SCALE
+            feats = torch.stack([d_norm, d_norm**2, torch.log1p(d_norm * 10.0)], dim=-1)
+            bias = attn.bias_mlp(feats)
+            if d_mat is d_shallow:
+                b01_shallow = bias[0, 0, 1]
+            else:
+                b01_deep = bias[0, 0, 1]
+    assert torch.allclose(b01_shallow, b01_deep)
+    assert attn(x, d_shallow, present, dist_scale=DEFAULT_DIST_SCALE).shape == x.shape
+
+    ckpt_dir = tmp_path / "run"
+    ckpt_dir.mkdir()
+    ckpt = ckpt_dir / "model.pt"
+    ckpt.write_text("")
+    assert resolve_dist_scale(ckpt, None) is None
+    (ckpt_dir / "config.json").write_text(json.dumps({"dist_scale": 1.8356}))
+    assert resolve_dist_scale(ckpt, None) == 1.8356
+    assert resolve_dist_scale(ckpt, 1.0) == 1.0

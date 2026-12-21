@@ -106,3 +106,16 @@ def test_evaluate_cpu_deterministic():
     r2 = evaluate(model, loader, dist, 1.0, torch.device("cpu"), args, None, None)
     assert all(torch.isfinite(torch.tensor(v)) for v in r1)
     assert r1 == r2
+
+
+def test_make_val_indices_stratified():
+    import numpy as np
+    from metazoangpn.training.train_mlm import make_val_indices
+
+    # mimics make_mixed_store.py: all CNE (0) followed by all exon (1)
+    domain = np.array([0] * 100 + [1] * 40)
+    idx = make_val_indices(domain, max_samples=20, seed=0)
+    assert len(idx) == 20
+    assert (domain[idx] == 0).sum() == 10
+    assert (domain[idx] == 1).sum() == 10
+    assert idx == make_val_indices(domain, max_samples=20, seed=0)

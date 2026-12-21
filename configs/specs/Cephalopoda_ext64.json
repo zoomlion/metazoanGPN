@@ -1,0 +1,52 @@
+{
+  "name": "Cephalopoda_ext64",
+  "species": [
+    "Doryteuthis_pealeii",
+    "Amphioctopus_burryi",
+    "Architeuthis_dux",
+    "Euprymna_scolopes",
+    "Hapalochlaena_maculosa",
+    "Octopus_americanus",
+    "Octopus_bimaculoides",
+    "Octopus_maya",
+    "Octopus_mimus",
+    "Octopus_rubescens",
+    "Octopus_sinensis",
+    "Octopus_vulgaris",
+    "Sepia_pharaonis"
+  ],
+  "anchor": "Doryteuthis_pealeii",
+  "layout": "packed",
+  "pseudo_chrom_len": 1048576,
+  "clade_thres": 0.2,
+  "tree_source": "timetree",
+  "rate": 0.002,
+  "timestamp": "2026-12-17",
+  "stats": {
+    "source": "data-root/raw/Cephalopoda_ext64/element_cne.fas",
+    "blocks_scanned": 3000,
+    "blocks_with_ref": 0,
+    "scaffolds_seen": 0,
+    "species_detected": 13,
+    "species_total": 13,
+    "anchor": "Doryteuthis_pealeii",
+    "anchor_block_coverage": 0.8423333333333334,
+    "anchor_gap_fraction": 0.14388819903534,
+    "min_species_block_coverage": 0.069,
+    "species_block_coverage": {
+      "Doryteuthis_pealeii": 0.8423333333333334,
+      "Amphioctopus_burryi": 0.069,
+      "Architeuthis_dux": 0.714,
+      "Euprymna_scolopes": 0.6456666666666667,
+      "Hapalochlaena_maculosa": 0.48333333333333334,
+      "Octopus_americanus": 0.32566666666666666,
+      "Octopus_bimaculoides": 0.764,
+      "Octopus_maya": 0.574,
+      "Octopus_mimus": 0.182,
+      "Octopus_rubescens": 0.6013333333333334,
+      "Octopus_sinensis": 0.621,
+      "Octopus_vulgaris": 0.7593333333333333,
+      "Sepia_pharaonis": 0.7036666666666667
+    }
+  }
+}

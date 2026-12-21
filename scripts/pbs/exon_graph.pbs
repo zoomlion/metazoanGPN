@@ -1,0 +1,44 @@
+#!/bin/bash
+#PBS -N gpn_exon_graph
+#PBS -q batch
+#PBS -l nodes=1:ppn=32
+#PBS -l mem=64gb
+#PBS -l walltime=08:00:00
+#PBS -r y
+#PBS -j oe
+#PBS -o /public/home/zhengjiangmin/project/GPN/logs/pbs_exon_graph.log
+
+set -euo pipefail
+cd /public/home/zhengjiangmin/project/GPN
+export PYTHONPATH=src
+export PATH="$HOME/.pixi/bin:$PATH"
+PY=.pixi/envs/default/bin/python
+
+WORK="${TMPDIR:-/tmp}/exon_graph"
+rm -rf "$WORK"; mkdir -p "$WORK"
+cp data-root/work/exon_work/genes.pkl "$WORK/"
+
+DATA=/data01/zhengjiangmin/project/CNEfinding/CNET_pbs/Amniota/data
+SPECIES=data-root/prepared-phylo-dist/Amniota_ext64_new/species.txt
+
+echo "=== [1/2] gene-level alignment with RBH orthogroups $(date)"
+$PY scripts/build_exon_elements.py \
+  --data "$DATA" \
+  --species "$SPECIES" \
+  --work "$WORK" \
+  --groups data-root/work/ortho/orthogroups.tsv \
+  --out data-root/raw/Amniota_exon_graph/elements_exon.fas \
+  --workers 32
+cp "$WORK/exon_qa.json" data-root/work/exon_work/exon_qa_graph.json || true
+
+echo "=== [2/2] genomic per-exon elements (overlap matching) $(date)"
+$PY scripts/build_exon_genomic_elements.py \
+  --data "$DATA" \
+  --elements data-root/raw/Amniota_exon_graph/elements_exon.fas \
+  --species "$SPECIES" \
+  --work "$WORK" \
+  --out data-root/raw/Amniota_exon64/elements.fas \
+  --workers 32
+cp "$WORK/exon64_qa.json" data-root/work/exon_work/exon64_qa_graph.json || true
+
+echo "=== done $(date)"

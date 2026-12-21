@@ -1,0 +1,35 @@
+#!/bin/bash
+#PBS -N gpn_prep_Hymenoptera
+#PBS -q batch
+#PBS -l nodes=1:ppn=16
+#PBS -l walltime=48:00:00
+#PBS -r y
+#PBS -j oe
+#PBS -o /public/home/zhengjiangmin/project/GPN/logs/pbs_prep_Hymenoptera.log
+
+set -euo pipefail
+cd /public/home/zhengjiangmin/project/GPN
+export PYTHONPATH=src
+export PATH="$HOME/.pixi/bin:$PATH"
+PY=.pixi/envs/default/bin/python
+c=Hymenoptera
+tree="/data01/zhengjiangmin/project/CNEfinding/CNET_pbs/${c}/results/curve/10/local.mod"
+
+echo "=== $c start $(date)"
+$PY -m metazoangpn.data.extend_cne \
+  "data-root/raw/${c}/element_cne.fas" \
+  "data-root/raw/${c}_ext64/element_cne.fas" \
+  --clade "$c" --spec "configs/specs/${c}.json" \
+  --extend 64 --min-span 256 --extract-workers 8 --workers 8 --force
+$PY -m metazoangpn.data.detect_spec "${c}_ext64" \
+  --path "data-root/raw/${c}_ext64/element_cne.fas" --blocks 3000 --force
+scripts/prepare_clade.sh "${c}_ext64" \
+  --element "data-root/raw/${c}_ext64/element_cne.fas" \
+  --spec "configs/specs/${c}_ext64.json" \
+  --tree "$tree" --tree-source treefile
+$PY -m metazoangpn.data.export_windows \
+  --clade "${c}_ext64" --spec "configs/specs/${c}_ext64.json" \
+  --msa-root "data-root/prepared-msa/${c}_ext64" \
+  --dataset "data-root/prepared-dataset/${c}_ext64" \
+  --out "data-root/windows/${c}_ext64"
+echo "=== $c done $(date)"

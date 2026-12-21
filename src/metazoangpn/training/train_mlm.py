@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -14,7 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset, DistributedSampler
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 
 from metazoangpn.models.axial import AxialMSA, GAP, VOCAB
 from metazoangpn.training.mask import make_masks
@@ -96,7 +97,7 @@ def compute_domain_loss(
 ) -> tuple[torch.Tensor, float, float]:
     """Weighted MLM cross-entropy, optionally balanced 0.5/0.5 across CNE and exon."""
     loss_unreduced = F.cross_entropy(
-        logits.reshape(-1, VOCAB), labels.reshape(-1),
+        logits.float().reshape(-1, VOCAB), labels.reshape(-1),
         reduction="none", ignore_index=-100,
     ).reshape_as(labels)
     l_cne = l_exon = float("nan")
@@ -126,6 +127,31 @@ def compute_domain_loss(
         denom = weight.sum().clamp(min=1.0)
         loss = (loss_unreduced * weight).sum() / denom
     return loss, l_cne, l_exon
+
+
+def make_val_indices(domain: np.ndarray, max_samples: int, seed: int = 0) -> list[int]:
+    """Deterministic stratified validation indices (balances CNE and exon).
+
+    Mixed stores created by ``make_mixed_store.py`` are concatenated (all CNE
+    then all exon), so taking the first ``N`` rows would silently drop exon.
+    """
+    rng = np.random.default_rng(seed)
+    cne_idx = np.nonzero(domain == 0)[0]
+    exon_idx = np.nonzero(domain == 1)[0]
+    if len(cne_idx) > 0 and len(exon_idx) > 0:
+        half = max(1, max_samples // 2)
+        pick_c = rng.choice(cne_idx, size=min(half, len(cne_idx)), replace=False)
+        pick_e = rng.choice(exon_idx, size=min(max_samples - len(pick_c), len(exon_idx)), replace=False)
+        if len(pick_c) + len(pick_e) < max_samples and len(cne_idx) > len(pick_c):
+            rest = np.setdiff1d(cne_idx, pick_c, assume_unique=True)
+            extra = rng.choice(rest, size=min(max_samples - len(pick_c) - len(pick_e), len(rest)), replace=False)
+            pick_c = np.concatenate([pick_c, extra])
+        chosen = np.concatenate([pick_c, pick_e])
+        rng.shuffle(chosen)
+        return chosen.tolist()
+    all_idx = np.arange(len(domain))
+    chosen = rng.choice(all_idx, size=min(max_samples, len(all_idx)), replace=False)
+    return chosen.tolist()
 
 
 @torch.no_grad()
@@ -285,8 +311,9 @@ def main() -> None:
     val_loader = None
     if rank == 0 and args.val_every > 0 and (args.store / "validation.npy").exists():
         val_ds = WindowDataset(args.store, "validation")
+        val_idx = make_val_indices(val_ds.domain, args.val_batches * args.batch, seed=0)
         val_loader = DataLoader(
-            val_ds, batch_size=args.batch, shuffle=False, num_workers=2,
+            Subset(val_ds, val_idx), batch_size=args.batch, shuffle=False, num_workers=2,
             pin_memory=True, drop_last=False,
         )
 
@@ -359,7 +386,7 @@ def main() -> None:
         step_loss = 0.0
         l_cne_vals: list[float] = []
         l_exon_vals: list[float] = []
-        for _ in range(args.grad_accum):
+        for accum_idx in range(args.grad_accum):
             try:
                 batch = next(it)
             except StopIteration:
@@ -393,12 +420,14 @@ def main() -> None:
                 col_weight=args.col_weight, col_exp=args.col_exp,
                 col_floor=args.col_floor, col_cov_k=args.col_cov_k,
             )
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(inputs, pw_step, present, dist_scale=dist_scale)
-            loss, l_cne, l_exon = compute_domain_loss(
-                logits, labels, weight, domain, args.balanced_loss
-            )
-            (loss / args.grad_accum).backward()
+            sync_ctx = model.no_sync() if accum_idx < args.grad_accum - 1 else nullcontext()
+            with sync_ctx:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits = model(inputs, pw_step, present, dist_scale=dist_scale)
+                loss, l_cne, l_exon = compute_domain_loss(
+                    logits, labels, weight, domain, args.balanced_loss
+                )
+                (loss / args.grad_accum).backward()
             step_loss += loss.item() / args.grad_accum
             if not math.isnan(l_cne):
                 l_cne_vals.append(l_cne)

@@ -1,0 +1,32 @@
+#!/bin/bash
+#PBS -N gpn_ortho
+#PBS -q batch
+#PBS -l nodes=1:ppn=32
+#PBS -l mem=96gb
+#PBS -l walltime=06:00:00
+#PBS -r y
+#PBS -j oe
+#PBS -o /public/home/zhengjiangmin/project/GPN/logs/pbs_ortho.log
+
+set -euo pipefail
+cd /public/home/zhengjiangmin/project/GPN
+export PATH="$HOME/.pixi/bin:$PATH"
+PY=.pixi/envs/default/bin/python
+W=data-root/work/ortho
+
+echo "=== orthogroup all-vs-all start $(date) host=$(hostname)"
+ulimit -v || true
+
+mmseqs search "$W/allDB" "$W/allDB" "$W/res" "$W/tmp" \
+  --threads 32 -s 2 --max-seqs 30 --min-seq-id 0.4 -c 0.6 --cov-mode 1
+
+mmseqs convertalis "$W/allDB" "$W/allDB" "$W/res" "$W/hits.m8" \
+  --format-output "query,target,pident,qcov,tcov,bits,evalue" --threads 16
+
+"$PY" scripts/build_orthogroups_graph.py \
+  --hits "$W/hits.m8" \
+  --out "$W/orthogroups.tsv" \
+  --report "$W/orthogroups_report.json" \
+  --pep /data01/zhengjiangmin/project/CNEfinding/CNET_pbs/Amniota/data/Pep \
+  --species data-root/prepared-phylo-dist/Amniota_ext64_new/species.txt
+echo "=== done $(date)"

@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build the CNE-side assets for one clade, end to end.
+#
+#   qsub -v CLADE=Mammalia [-v SRC_FASTA=/path/to/element_cne.fas] \
+#        scripts/pbs/prep_clade_cne.pbs
+#
+# Steps: detect the species spec -> extend 64 bp flanks -> re-detect -> prepare
+# MSA / phylogeny -> export 128 bp windows (step 64, both strands).
+#
+#PBS -N gpn_prep_cne
+#PBS -q batch
+#PBS -l nodes=1:ppn=16
+#PBS -l mem=64gb
+#PBS -l walltime=24:00:00
+#PBS -r y
+#PBS -j oe
+#PBS -o /public/home/zhengjiangmin/project/GPN/logs/pbs_prep_clade_cne.log
+
+set -euo pipefail
+cd /public/home/zhengjiangmin/project/GPN
+export PYTHONPATH=src
+export PATH="$HOME/.pixi/bin:$PATH"
+PY=.pixi/envs/default/bin/python
+
+C="${CLADE:?set CLADE (e.g. Mammalia)}"
+SRC="${SRC_FASTA:-/data01/wangkun/projects/macroevolution/all_cnes/filtered_results/${C}/element_cne.fas}"
+TREE="/data01/zhengjiangmin/project/CNEfinding/CNET_pbs/${C}/results/curve/10/local.mod"
+RAW="data-root/raw/${C}"
+EXT="data-root/raw/${C}_ext64"
+
+echo "=== ${C} CNE prep start $(date) host=$(hostname)"
+[ -s "$SRC" ] || { echo "missing source fasta: $SRC"; exit 1; }
+mkdir -p "$RAW"
+if [ ! -s "$RAW/element_cne.fas" ]; then
+  cp -v "$SRC" "$RAW/element_cne.fas"
+fi
+
+echo "--- detect spec (raw)"
+$PY -m metazoangpn.data.detect_spec "$C" \
+  --path "$RAW/element_cne.fas" --blocks 3000 --force
+
+echo "--- extend 64 bp flanks"
+$PY -m metazoangpn.data.extend_cne \
+  "$RAW/element_cne.fas" "$EXT/element_cne.fas" \
+  --clade "$C" --spec "configs/specs/${C}.json" \
+  --extend 64 --min-span 256 --extract-workers 8 --workers 8 --force
+
+echo "--- detect spec (ext64)"
+$PY -m metazoangpn.data.detect_spec "${C}_ext64" \
+  --path "$EXT/element_cne.fas" --blocks 3000 --force
+
+echo "--- prepare MSA + phylogeny"
+scripts/prepare_clade.sh "${C}_ext64" \
+  --element "$EXT/element_cne.fas" \
+  --spec "configs/specs/${C}_ext64.json" \
+  --tree "$TREE" --tree-source treefile
+
+echo "--- export windows"
+$PY -m metazoangpn.data.export_windows \
+  --clade "${C}_ext64" --spec "configs/specs/${C}_ext64.json" \
+  --msa-root "data-root/prepared-msa/${C}_ext64" \
+  --dataset "data-root/prepared-dataset/${C}_ext64" \
+  --out "data-root/windows/${C}_ext64"
+
+echo "=== ${C} CNE prep done $(date)"

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
+#PBS -N gpn_amniota50_exon
+#PBS -q batch
+#PBS -l nodes=1:ppn=32
+#PBS -l mem=128gb
+#PBS -l walltime=48:00:00
+#PBS -r y
+#PBS -j oe
+#PBS -o /public/home/zhengjiangmin/project/GPN/logs/amniota50_exon.log
+
 # Accelerated Amniota50 Exon + 4d-tree + streaming window export pipeline.
 #
-# Uses:
-#   - mmseqs all-vs-all with --max-seqs 150 (3*N) and -e 1e-5
-#   - build_orthogroups_graph.py with auto max-component (1.5*N = 75)
-#   - build_exon_elements.py with FAMSA (--aligner famsa, /dev/shm scratch)
-#   - build_exon_genomic_elements.py (+64 bp intronic flanks, FAMSA)
-#   - build_4d_tree.py with FastTreeMP (zero prior topology, neutral DNA distances)
-#   - elements_to_windows.py (streaming .npy, >11x faster than zarr/export_windows)
-#
-# Usage (on Eco 12.12.12.153):
-#   nohup bash scripts/pbs/prep_amniota50_exon.sh > logs/amniota50_exon.log 2>&1 &
+#   qsub scripts/pbs/prep_amniota50_exon.sh
 set -euo pipefail
 
 cd /public/home/zhengjiangmin/project/GPN
@@ -26,7 +26,7 @@ WORK="data-root/work/${C}"
 DATA="${WORK}/data"
 PEP="${DATA}/Pep"
 SPEC="configs/specs/${C}_exon64.json"
-WORKERS="${WORKERS:-48}"
+WORKERS="${WORKERS:-32}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
 
 echo "[$(date)] START ${C} exon prep (workers=$WORKERS host=$(hostname))"

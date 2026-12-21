@@ -1,0 +1,46 @@
+{
+  "name": "Amphibia_ext64",
+  "species": [
+    "Rhinatrema_bivittatum",
+    "Bombina_bombina",
+    "Bufo_bufo",
+    "Bufo_gargarizans",
+    "Geotrypetes_seraphini",
+    "Microcaecilia_unicolor",
+    "Rana_temporaria",
+    "Spea_bombifrons",
+    "Xenopus_laevis",
+    "Xenopus_tropicalis"
+  ],
+  "anchor": "Rhinatrema_bivittatum",
+  "layout": "packed",
+  "pseudo_chrom_len": 1048576,
+  "clade_thres": 0.2,
+  "tree_source": "timetree",
+  "rate": 0.002,
+  "timestamp": "2026-12-16",
+  "stats": {
+    "source": "data-root/raw/Amphibia_ext64/element_cne.fas",
+    "blocks_scanned": 3000,
+    "blocks_with_ref": 0,
+    "scaffolds_seen": 0,
+    "species_detected": 10,
+    "species_total": 10,
+    "anchor": "Rhinatrema_bivittatum",
+    "anchor_block_coverage": 0.8936666666666667,
+    "anchor_gap_fraction": 0.1318780100647683,
+    "min_species_block_coverage": 0.4483333333333333,
+    "species_block_coverage": {
+      "Rhinatrema_bivittatum": 0.8936666666666667,
+      "Bombina_bombina": 0.5096666666666667,
+      "Bufo_bufo": 0.6296666666666667,
+      "Bufo_gargarizans": 0.5516666666666666,
+      "Geotrypetes_seraphini": 0.77,
+      "Microcaecilia_unicolor": 0.882,
+      "Rana_temporaria": 0.552,
+      "Spea_bombifrons": 0.519,
+      "Xenopus_laevis": 0.4483333333333333,
+      "Xenopus_tropicalis": 0.476
+    }
+  }
+}

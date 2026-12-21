@@ -1,14 +1,15 @@
-# Per-clade inputs for the data pipeline.
+# Per-clade inputs for the reference-free data pipeline.
 #
-# Paths are templates over ${DATA_ROOT}, ${OUTPUT_ROOT}, ${PROJECT_ROOT}, ${CLADE}
-# resolved by scripts/paths.py using config.local.yaml.
+# Paths are templates over ${DATA_ROOT}, ${OUTPUT_ROOT}, ${PROJECT_ROOT},
+# ${CLADE} resolved by scripts/paths.py using config.local.yaml.
 #
-# The element FASTA must follow the contract in PIPELINE.md, and the tree must
-# contain every species of the alignment (reference first) with branch lengths.
+# The element FASTA follows the contract implemented by scripts/cne_to_zarr.py:
+# ``###``-delimited blocks, ``>Species.Accession<strand>:start-end`` headers, and an
+# ungapped ``ref`` skeleton row that defines the frame (pruned from training data).
+# Species and the anchor are detected into configs/specs/<clade>.json.
 
 name: Gnathostomata
-# Large alignment inputs live under data_root (git-ignored).
-element_zip: ${DATA_ROOT}/raw/Gnathostomata/Gnathostomata_element_cne.fas.zip
+element_fas: ${DATA_ROOT}/raw/Gnathostomata/element_cne.fas
 # Small trees are tracked in the repo (see configs/trees/README.md).
 tree: ${PROJECT_ROOT}/configs/trees/${CLADE}.mod
 clade_thres: 0.2

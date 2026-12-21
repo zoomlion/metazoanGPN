@@ -30,6 +30,22 @@ scripts/setup_env.sh
 `setup_env.sh` runs `python -m venv .venv`, installs `requirements.lock`
 (includes `torch==2.6.0`, CUDA 12.4 build on Linux), then `pip install -e repo`.
 
+### CPU-only hosts with an old glibc (e.g. CentOS 7, glibc 2.17)
+
+Recent PyPI wheels for `numpy`/`pandas`/`pyarrow` require `manylinux_2_28`, so
+`pip install -r requirements.lock` falls back to source builds and fails. Use the
+conda-forge environment instead:
+
+```bash
+pixi install            # creates .pixi/envs/default from pixi.toml
+pixi run gpn-install    # editable gpn + pip-only deps (CPU torch comes from conda)
+pixi run verify
+# config.local.yaml: venv: ./.pixi/envs/default
+```
+
+`pixi.toml` is the source of truth for the CPU pipeline environment; the GPU
+node can keep using `scripts/setup_env.sh` and `.venv`.
+
 ## Verify
 
 ```bash

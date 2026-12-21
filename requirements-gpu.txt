@@ -1,0 +1,20 @@
+# GPU training node environment (Python 3.13, CUDA 12.4).
+# CPU-side data pipeline uses pixi.toml; this file is for the GPU host.
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+torch==2.6.0
+accelerate>=1
+biopython>=1.83
+cyclopts>=4.22.5,<5
+datasets>=3
+huggingface-hub>=0.26
+jaxtyping>=0.3.2
+networkx>=3.2
+numpy>=1.26
+pandas>=2.1
+pyarrow>=15
+pytest>=8.3
+pyyaml>=6.0.2
+transformers==5.15.0
+zarr>=2.17,<4
+zstandard>=0.22

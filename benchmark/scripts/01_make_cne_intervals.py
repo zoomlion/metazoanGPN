@@ -21,9 +21,9 @@ import zarr
 
 BENCH = Path(__file__).resolve().parents[1]
 ROOT = BENCH.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-from common import N_SPECIES, iter_usable_elements  # noqa: E402
-from paths import data_root  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
+from metazoangpn.data.common import N_SPECIES, iter_usable_elements  # noqa: E402
+from metazoangpn.config.paths import data_root  # noqa: E402
 
 CLADE = os.environ.get("GPN_CLADE", "Gnathostomata")
 DATA_ROOT = data_root()

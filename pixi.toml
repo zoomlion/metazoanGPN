@@ -1,0 +1,31 @@
+[workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+# CPU-side environment for the data pipeline (CNE MSA -> zarr -> dataset -> phylo).
+# GPU training still runs on the GPU node with its own venv.
+#
+#   pixi install
+#   pixi run gpn-install
+#
+# Then point config.local.yaml at `venv: ./.pixi/envs/default`.
+
+[dependencies]
+python = "3.13.*"
+pip = "*"
+numpy = ">=2.2,<2.6"
+pandas = ">=2.2,<2.4"
+pyarrow = ">=15"
+zarr = ">=2.17,<4"
+numcodecs = "*"
+pyyaml = ">=6"
+biopython = ">=1.83"
+networkx = ">=3"
+datasets = ">=3"
+pytorch-cpu = "2.6.*"
+
+[tasks]
+# The conda env provides torch/zarr/datasets; gpn's own deps are installed with
+# pip (torch is already present, so --no-deps avoids replacing it).
+gpn-install = "python -m pip install -e repo --no-deps && python -m pip install 'transformers==5.15.0' 'accelerate>=1' 'jaxtyping>=0.3.2' 'cyclopts>=4.22.5,<5' 'huggingface-hub>=0.26'"
+verify = "python -c \"import torch, gpn, zarr, datasets, numpy; print('torch', torch.__version__, 'cuda', torch.cuda.is_available()); print('zarr', zarr.__version__, 'numpy', numpy.__version__)\""

@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it and the GPN-Star paper."
+title: "metazoanGPN: species-agnostic Axial MSA Transformer for CNE constraint"
+version: 0.1.0
+license: MIT
+authors:
+  - family-names: Zheng
+    given-names: Jiangmin
+repository-code: "https://github.com/zoomlion/metazoanGPN"
+references:
+  - type: article
+    title: "Predicting genome-wide functional constraints with GPN-Star"
+    authors:
+      - family-names: Ye
+        given-names: Chengzhong
+      - family-names: Benegas
+        given-names: Gonzalo
+      - family-names: Albors
+        given-names: Carlos
+      - family-names: Li
+        given-names: Jianan Canal
+      - family-names: Prillo
+        given-names: Sebastian
+      - family-names: Fields
+        given-names: Peter D.
+      - family-names: Clarke
+        given-names: Brian
+      - family-names: Song
+        given-names: Yun S.
+    journal: Nature
+    year: 2026
+    doi: 10.1038/s41586-026-11005-5

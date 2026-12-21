@@ -2,6 +2,7 @@
 .venv/
 venv/
 env/
+.pixi/
 
 # --- python ---
 __pycache__/
@@ -88,3 +89,13 @@ checkpoint-*/
 .vscode/
 .idea/
 *.swp
+
+# --- durable benchmark comparison artifacts ---
+!/benchmark/results/README.md
+!/benchmark/results/axial/
+!/benchmark/results/axial/*.json
+!/benchmark/results/comparison/
+!/benchmark/results/comparison/*.json
+
+# --- local ad-hoc scratch ---
+/moa/

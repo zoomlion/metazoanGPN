@@ -1,0 +1,8 @@
+# Per-clade inputs for the reference-free data pipeline.
+#
+# Species are auto-detected into configs/specs/Amniota.json; this manifest only
+# declares where the alignment lives.
+
+name: Amniota
+element_fas: ${DATA_ROOT}/raw/Amniota/element_cne.fas
+clade_thres: 0.2

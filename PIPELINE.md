@@ -17,11 +17,34 @@ for GPN-Star training/inference. Replace the vertebrate paths/names with your cl
 
 | Artifact | Layout |
 |---|---|
-| MSA zarr | `prepared-msa/<clade>/<N>.zarr` + symlink `<N>/all.zarr -> ../N.zarr`; per-chromosome arrays `(ref_len, N)` dtype `S1` (`A/C/G/T/-`, fill `-`); column 0 = reference species; reference **plus-strand** frame |
+| MSA zarr | `prepared-msa/<clade>/<N>.zarr` + symlink `<N>/all.zarr -> ../N.zarr`; one array per `ref` scaffold named `ref_<scaffold>`, shape `(scaffold_len, N)` dtype `S1` (`A/C/G/T/-`, fill `-`); column 0 = the clade's **anchor species** (see below); arrays are sized to the highest observed coordinate and grown lazily |
 | Phylo assets | `prepared-phylo-dist/<clade>/{pairwise.npy,in_clade.npy}`; species order identical to the zarr; `pairwise` (N,N) float32, `in_clade` (N,); clade_thres default 0.2 |
 | Dataset | `prepared-dataset/{train,validation}.parquet`; 128 bp windows, stride 64, both strands; columns `chrom,start,end,strand,lowercase,phyloP,phastCons`; element-level 95/5 split |
 
-## Reference-frame rule (critical)
+## Reference-free layout (current)
+
+The element alignments carry an ungapped `ref` skeleton row per block
+(`>ref.<scaffold><strand>:start-end`). That row **defines the frame only**: it
+gives the scaffold id and coordinates, and it is pruned before anything is
+written — it is never part of the training matrix.
+
+- Species = every non-`ref` species in the alignment; the union defines `N`.
+- Column 0 = the **anchor species** chosen by `scripts/detect_spec.py`
+  (present in the most blocks, fewest gaps). It only fixes column order; it is
+  not a reference genome.
+- Every alignment column is kept (the skeleton has no gaps, so nothing is
+  dropped); species missing from a block become all-gap columns.
+- `chrom` = `ref_<scaffold>` and `start/end` are skeleton coordinates; no
+  external `.fai` or chromosome-size table is required.
+- Species, anchor and phylo settings live in `configs/specs/<clade>.json`.
+- Without a species tree, `scripts/timetree_to_phylo_dist.py` fills `pairwise`/
+  `in_clade` from TimeTree MRCA ages (`d = 2*(T_root - t)*rate`).
+
+The legacy human-coordinate mode (reference species row as frame, dropping
+columns where it has gaps) remains available through the old API and is still
+what the human VEP benchmark uses.
+
+## Legacy reference-frame rule (human mode)
 
 The reference row's strand decides the transform for the **whole block**:
 - reference `+` → store rows as written;

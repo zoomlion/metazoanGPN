@@ -1,0 +1,43 @@
+# GPN-Star 25M training profile (template).
+# Render to a concrete YAML with scripts/render_config.py before launching:
+#   scripts/render_config.py configs/profiles/star-25m.yaml.tmpl --clade <clade>
+# Placeholders: ${DATA_ROOT} ${OUTPUT_ROOT} ${PROJECT_ROOT} ${CLADE} ${CLADE_THRES}
+dataset_name: ${DATA_ROOT}/prepared-dataset/${CLADE}
+msa_path: ${DATA_ROOT}/prepared-msa/${CLADE}
+phylo_dist_path: ${DATA_ROOT}/prepared-phylo-dist/${CLADE}
+config_overrides: time_enc=fire_1,clade_thres=${CLADE_THRES},num_hidden_layers=8,num_attention_heads=8,hidden_size=512,intermediate_size=2048,max_position_embeddings=1536
+
+do_train: true
+do_eval: true
+max_steps: 40000
+per_device_train_batch_size: 32
+per_device_eval_batch_size: 32
+gradient_accumulation_steps: 1
+
+mlm_probability: 0.15
+soft_masked_loss_weight_train: 0.1
+soft_masked_loss_weight_evaluation: 0.0
+learning_rate: 0.0001
+lr_scheduler_type: cosine
+warmup_steps: 2500
+weight_decay: 0.01
+optim: adamw_torch
+seed: 42
+
+dataloader_num_workers: 4
+remove_unused_columns: false
+prediction_loss_only: true
+eval_strategy: steps
+eval_steps: 2500
+save_strategy: steps
+save_steps: 2500
+save_total_limit: 1
+load_best_model_at_end: true
+logging_steps: 100
+bf16: true
+bf16_full_eval: false
+torch_compile: false
+ddp_find_unused_parameters: false
+report_to: []
+output_dir: ${OUTPUT_ROOT}/gpn-star-25m-token-${CLADE}
+run_name: gpn-star-25m-token-${CLADE}

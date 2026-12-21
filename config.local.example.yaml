@@ -3,9 +3,9 @@
 # Precedence: environment variable > this file > default.
 
 # Where input alignments / trees and all prepared artifacts live.
-# Layout expected by scripts/prepare_clade.sh:
-#   raw/<clade>/<clade>_element_cne.fas.zip
-#   raw/<clade>/<tree>.mod|.nwk
+# Layout expected by scripts/prepare_clade.sh (reference-free pipeline):
+#   raw/<clade>/element_cne.fas        # element FASTA, may be a symlink
+#   configs/specs/<clade>.json         # auto-detected species/anchor layout
 #   prepared-msa/<clade>/<N>.zarr
 #   prepared-dataset/<clade>/
 #   prepared-phylo-dist/<clade>/

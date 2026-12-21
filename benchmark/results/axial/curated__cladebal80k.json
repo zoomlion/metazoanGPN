@@ -1,0 +1,515 @@
+[
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-Star-V100_AF_adjusted",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.9643,
+    "auprc": 0.948,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "AlphaMissense",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.9531,
+    "auprc": 0.9466,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-Star-V100",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.9241,
+    "auprc": 0.9046,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "ESM-1b",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.914,
+    "auprc": 0.9018,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "CADD",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.9105,
+    "auprc": 0.8754,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-Star-M447",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.9046,
+    "auprc": 0.8708,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "axial-cladebal80k",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8843,
+    "auprc": 0.8434,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-MSA",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8681,
+    "auprc": 0.8527,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "Evo2_40B",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8599,
+    "auprc": 0.8037,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-Star-P243",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8524,
+    "auprc": 0.8152,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhyloP-V100",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8476,
+    "auprc": 0.7948,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "Evo2_7B",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8472,
+    "auprc": 0.7862,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "GPN-Star-P36",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8402,
+    "auprc": 0.8025,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhyloP-M447",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.8147,
+    "auprc": 0.7181,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhastCons-V100",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.7597,
+    "auprc": 0.616,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhastCons-M470",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.7243,
+    "auprc": 0.584,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhyloP-P243",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.7065,
+    "auprc": 0.5859,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "PhastCons-P43",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.6954,
+    "auprc": 0.5961,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "NT_2.5B_MS",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.5945,
+    "auprc": 0.567,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "clinvar_vs_benign",
+    "method": "Roulette",
+    "n": 28855,
+    "n_pos": 12693,
+    "auroc": 0.5846,
+    "auprc": 0.5002,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "GPN-Star-V100",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9855,
+    "auprc": 0.7294,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "GPN-Star-M447",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.982,
+    "auprc": 0.6298,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "GPN-MSA",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.972,
+    "auprc": 0.5928,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "CADD",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9647,
+    "auprc": 0.3345,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "GPN-Star-P243",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.964,
+    "auprc": 0.4474,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "GPN-Star-P36",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9502,
+    "auprc": 0.3603,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "axial-cladebal80k",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9495,
+    "auprc": 0.3196,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "cosmic",
+    "method": "ESM-1b",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.941,
+    "auprc": 0.3834,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhyloP-M447",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9361,
+    "auprc": 0.2582,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhyloP-V100",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9266,
+    "auprc": 0.2267,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "Evo2_7B",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9182,
+    "auprc": 0.1171,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "Evo2_40B",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.9135,
+    "auprc": 0.1324,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhastCons-P43",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.85,
+    "auprc": 0.1071,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhastCons-V100",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.8491,
+    "auprc": 0.0435,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhastCons-M470",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.8223,
+    "auprc": 0.036,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "PhyloP-P243",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.8014,
+    "auprc": 0.0596,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "NT_2.5B_MS",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.5614,
+    "auprc": 0.0239,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "cosmic",
+    "method": "Roulette",
+    "n": 7237,
+    "n_pos": 106,
+    "auroc": 0.5526,
+    "auprc": 0.0176,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "GPN-Star-M447",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.783,
+    "auprc": 0.3395,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "GPN-Star-V100",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.7401,
+    "auprc": 0.2813,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "CADD",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.7358,
+    "auprc": 0.2904,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "GPN-Star-P243",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.7354,
+    "auprc": 0.3023,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "GPN-Star-P36",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.7288,
+    "auprc": 0.2803,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhyloP-M447",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.7223,
+    "auprc": 0.2385,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhastCons-M470",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6873,
+    "auprc": 0.1804,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "axial-cladebal80k",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6869,
+    "auprc": 0.2338,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "GPN-MSA",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6828,
+    "auprc": 0.2282,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhastCons-V100",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6805,
+    "auprc": 0.1744,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhyloP-V100",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.68,
+    "auprc": 0.1967,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "AlphaMissense",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6773,
+    "auprc": 0.2716,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "ESM-1b",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6725,
+    "auprc": 0.2513,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhyloP-P243",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6657,
+    "auprc": 0.1783,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "Evo2_40B",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6576,
+    "auprc": 0.1931,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "Evo2_7B",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6499,
+    "auprc": 0.1857,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "PhastCons-P43",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.6356,
+    "auprc": 0.1664,
+    "sign_flipped": true
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "Roulette",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.5462,
+    "auprc": 0.1406,
+    "sign_flipped": false
+  },
+  {
+    "dataset": "ukb_finemapped_coding",
+    "method": "NT_2.5B_MS",
+    "n": 1150,
+    "n_pos": 131,
+    "auroc": 0.5162,
+    "auprc": 0.1235,
+    "sign_flipped": true
+  }
+]

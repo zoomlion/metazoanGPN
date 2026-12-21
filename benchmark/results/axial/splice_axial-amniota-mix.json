@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 999,
+    "mean_margin": -0.4198733435836202,
+    "sd": 0.7346173758302175
+  },
+  "acceptor": {
+    "n": 997,
+    "mean_margin": 1.0250237049670052,
+    "sd": 0.8471958628389068
+  },
+  "random": {
+    "n": 3883,
+    "mean_margin": 0.4982957836312164,
+    "sd": 0.7703557052330742
+  },
+  "auc_canonical_vs_random": 0.4323728580003169,
+  "model": "outputs/axial-amniota-mix/model.pt"
+}

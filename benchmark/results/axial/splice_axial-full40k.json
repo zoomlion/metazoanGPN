@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 617,
+    "mean_margin": 3.4972120439088443,
+    "sd": 2.486842002157963
+  },
+  "acceptor": {
+    "n": 615,
+    "mean_margin": 5.049639455667794,
+    "sd": 2.6937424811603705
+  },
+  "random": {
+    "n": 938,
+    "mean_margin": 0.6147128705944079,
+    "sd": 0.8984436641595378
+  },
+  "auc_canonical_vs_random": 0.8631742724226733,
+  "model": "outputs/axial-mix64-full-80k/checkpoint-40000.pt"
+}

@@ -137,8 +137,9 @@ noncoding scope.
 
 Official-style `nuc_dep` analysis (archived
 `analysis/gpn-star/interpretation/workflow/scripts/nuc_dep.py`) for our model
-only. For each held-out CNE element (window = the **full element span** by
-default, `--window element`; pass an integer for a fixed centered window), the
+only. For each held-out CNE element (window = **128 bp centered by default**,
+matching the trained context; `--window element` covers the full element span
+with sliding 128 bp tiles), the
 human target sequence is substituted with every base at every position (source
 MSA fixed) and the resulting 4D categorical Jacobian
 (`jac[i,a,j,b] = Δ log p_j(b) | mutation i→a`) is aggregated with the infinity
@@ -147,9 +148,15 @@ norm over the 16 `(a,b)` pairs, zero diagonal, then symmetrized into an
 track shows per-position conservation (fraction of species matching the human
 base).
 
-The three example loci have `L = 192 / 270 / 392` bp. Note that the model was
-trained on 128 bp windows, so windows longer than 128 bp are an extrapolation;
-windows are capped at the model limit of 1536 bp.
+The default windows have `L = 128` bp. Longer elements (`--window element`,
+here `L = 192 / 270 / 392` bp) are covered with **sliding 128 bp tiles**
+(stride 32): every tile is scored in-distribution and overlapping estimates are
+averaged. Feeding a longer window to the model directly does not work - coupling
+collapses at absolute positions >= 128 regardless of centring or padding
+(verified by a context+crop experiment), so pairs with `|i-j| >= 128` are not
+measurable with this model and are left blank in the figures. The official
+analysis sidestepped this by training separate 256 bp-context models
+(primate/mammal) for its long loci.
 
 Loci are picked automatically from held-out elements (different chromosomes and
 spans); matrices and metadata are stored under `results/<clade>/nuc_dep/`.
@@ -157,6 +164,21 @@ spans); matrices and metadata are stored under `results/<clade>/nuc_dep/`.
 ![Local nucleotide dependency](results/Gnathostomata/figures/nuc_dep_local.png)
 
 PDF: [nuc_dep_local.pdf](results/Gnathostomata/figures/nuc_dep_local.pdf)
+
+Long-element tiled figure (`--window element`):
+[nuc_dep_element_tiled.png](results/Gnathostomata/figures/nuc_dep_element_tiled.png)
+· PDF: [nuc_dep_element_tiled.pdf](results/Gnathostomata/figures/nuc_dep_element_tiled.pdf)
+
+Per-locus official-style heatmaps (`coolwarm`, robust 2-98% scaling) for the
+tiled runs: `nuc_dep_<locus>_official.svg/png` in the same directory. The earlier
+direct full-span figure (`nuc_dep_element_span.*`) is kept only as a record of
+the extrapolation artifact.
+
+The prominent near-diagonal band is genuine local context use, not a readout
+artifact: masking the queried base (the training objective) does not reduce it,
+shuffling the human row cuts it ~3x, and a coherent column permutation leaves it
+unchanged. Pass `--exclude-band K` to blank `|i-j| <= K` in the rendered matrix
+and expose distal couplings (the stored matrix is unchanged).
 
 Strong off-diagonal blocks/rows mark positions whose substitution reorganizes
 predictions at distant sites (e.g. the bright hub lines on chr19 and chr6),

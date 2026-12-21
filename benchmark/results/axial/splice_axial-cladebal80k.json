@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 617,
+    "mean_margin": 3.5912112405751087,
+    "sd": 2.8911820272871607
+  },
+  "acceptor": {
+    "n": 615,
+    "mean_margin": 4.630454819382885,
+    "sd": 2.9420697189684386
+  },
+  "random": {
+    "n": 938,
+    "mean_margin": 0.6992848164282142,
+    "sd": 1.0677163792779218
+  },
+  "auc_canonical_vs_random": 0.8354617796915238,
+  "model": "outputs/axial-mix64-cladebal-80k/model.pt"
+}

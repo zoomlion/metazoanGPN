@@ -1,0 +1,19 @@
+metazoanGPN
+Copyright (c) 2026 zhengjiangmin
+
+This repository is an independent, species-agnostic redesign inspired by
+GPN / GPN-Star.  It is not the official GPN or GPN-Star implementation and is
+not affiliated with or endorsed by Song Lab, UC Berkeley.
+
+Third-party software
+--------------------
+The pinned `repo/` git submodule is https://github.com/songlab-cal/gpn,
+licensed under the MIT License, Copyright (c) 2022 Song Lab @ Cal.
+It provides the upstream tokenizer utilities and the official baseline model
+interface used by the benchmark harness.
+
+Benchmark data
+--------------
+Benchmark inputs are downloaded from the public `songlab` Hugging Face datasets
+by `benchmark/scripts/02_fetch_benchmark_data.py`.  Genome assemblies, CNE
+libraries and model weights are not redistributed in this repository.

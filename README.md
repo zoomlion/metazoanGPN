@@ -1,94 +1,140 @@
-# GPN clade training
+# metazoanGPN
 
-Portable, multi-machine setup for preparing element-level CNE alignments and
-training **GPN-Star** (25M) models on arbitrary clades / reference species.
+Species-agnostic, reference-free **Axial MSA Transformer** for predicting
+functional constraint from conserved non-coding element (CNE) alignments.
 
-The upstream model code lives in the pinned [`repo/`](repo) submodule
-(`songlab-cal/gpn`). Everything in this repository is the local data pipeline,
-training profiles, and benchmark harness around it.
+The model has no target species, no anchor column and no species-ID embedding.
+Every species in an MSA is a valid query; species relationships enter through a
+continuous tree-distance bias, ungapped per-species RoPE, and a presence mask.
+Training uses symmetric masked-language modelling with hybrid column/token
+masking, so one MSA block provides supervision for every present species.
+
+## Results
+
+`gnomad_balanced` rare-vs-common variants inside Gnathostomata CNEs
+(14,083 variants; 662 held-out; 13,139 covered by the Amniota store):
+
+| model | held-out | all-CNE | ref_ok |
+|---|---|---|---|
+| official GPN-Star V100 200M (calibrated) | **0.7600** | **0.7637** | **0.7621** |
+| Axial Amniota (33.6M, raw) | 0.7374 | 0.7437 | **0.7541** |
+| Axial Gnathostomata (33.6M, raw) | 0.7427 | 0.7437 | 0.7426 |
+| phyloP100 | 0.6693 | 0.6610 | 0.6590 |
+| phastCons100 | 0.6034 | 0.6020 | 0.5974 |
+
+`ref_ok` is the fair same-subset comparison.  Axial models use 19–20 species,
+CNE-only training and 40k steps; the official model is 200M parameters,
+100-way genome-wide and calibrated.  Full artifacts and provenance are in
+[`benchmark/results/README.md`](benchmark/results/README.md).
 
 ## Layout
 
 ```
-.
-├── repo/                         # git submodule: songlab-cal/gpn (pinned)
-├── scripts/                      # data pipeline + portable launchers
-│   ├── common.py                 # species/reference constants (Gnathostomata)
-│   ├── cne_to_zarr.py            # element FASTA -> reference-indexed MSA zarr
-│   ├── build_windows.py          # element FASTA -> 128bp interval dataset
-│   ├── tree_to_phylo_dist.py     # tree -> pairwise.npy / in_clade.npy
-│   ├── validate.py               # end-to-end sanity checks
-│   ├── paths.py                  # resolve data/output/venv roots per machine
-│   ├── render_config.py          # render profile template -> concrete YAML
-│   ├── setup_env.sh              # create .venv and install dependencies
-│   ├── prepare_clade.sh          # run the pipeline for one clade
-│   └── train_clade.sh            # render config + torchrun training
-├── configs/
-│   ├── clades/<clade>.yaml       # per-clade inputs (element zip + tree)
-│   ├── profiles/*.yaml.tmpl      # training profile templates (placeholders)
-│   └── _generated/               # rendered configs (git-ignored)
-├── benchmark/                    # per-clade human VEP benchmark pipeline
-├── config.local.example.yaml     # copy to config.local.yaml and edit
-├── requirements.in / .lock       # Python dependencies (source of truth)
-├── run_3gpu.sh                   # thin wrapper over scripts/train_clade.sh
-├── PIPELINE.md                   # data contract details
-└── SETUP.md                      # environment notes
+src/metazoangpn/         # package: config, data, phylo, models, training, evaluation
+scripts/                 # prepare_clade.sh + check.sh
+configs/specs/           # CladeSpec files (species, anchor, layout)
+configs/clades/          # per-clade input paths
+configs/trees/           # tree files
+benchmark/               # CNE VEP benchmark + durable comparison results
+docs/                    # architecture + calibration notes
+tests/                   # CPU smoke tests
+repo/                    # pinned upstream gpn submodule (Tokenizer, official baselines)
 ```
 
-## Machine setup
+## Install
+
+CPU-side data pipeline (pixi):
 
 ```bash
-# 1. Get the code + upstream model library
-git clone <this-repo> GPN && cd GPN
-git submodule update --init --recursive
-
-# 2. Configure this machine (data/output roots, venv, GPUs)
-cp config.local.example.yaml config.local.yaml   # edit paths
-
-# 3. Enable the local git guards (rejects staged files > 50 MB)
-git config core.hooksPath .githooks
-
-# 4. Build the environment (rebuild per machine; never copy .venv)
-scripts/setup_env.sh
-
-# 5. Verify
-.venv/bin/python -c "import torch, gpn; print(torch.__version__, torch.cuda.is_available())"
-scripts/check.sh   # python + shell syntax
+pixi install
+pixi run gpn-install
+pixi run python -m pip install -e . --no-deps
 ```
 
-`.venv/` is **not** relocatable and is never committed — always rebuild it with
-`scripts/setup_env.sh` on each machine. Paths in `config.local.yaml` are the only
-machine-specific settings.
-
-## Data and outputs
-
-Everything large lives under the roots configured in `config.local.yaml`
-(`data_root`, `output_root`) and is git-ignored:
-
-```
-${data_root}/raw/<clade>/<clade>_element_cne.fas.zip   # input alignment
-${data_root}/raw/<clade>/<tree>.mod|.nwk               # input tree
-${data_root}/prepared-msa/<clade>/<N>.zarr             # MSA zarr + <N>/all.zarr
-${data_root}/prepared-dataset/<clade>/                 # train/validation parquet
-${data_root}/prepared-phylo-dist/<clade>/              # pairwise/in_clade
-${output_root}/gpn-star-25m-<clade>/                   # checkpoints + logs
-```
-
-Large checkpoints (weights, optimizer state) are never committed and are not
-suitable for GitHub; host them externally when they must leave the machine
-(e.g. Hugging Face Hub or internal object storage).
-
-Which element zip and which tree are used is declared per clade in
-`configs/clades/<clade>.yaml` (paths are templates over `${DATA_ROOT}`), so
-switching clade never requires editing scripts.
-
-## Pipeline (one clade)
+GPU training node:
 
 ```bash
-scripts/prepare_clade.sh <clade>          # zip -> zarr + dataset + phylo + validate
-scripts/train_clade.sh  <clade>           # render profile + 3-GPU training
-scripts/train_clade.sh  <clade> configs/profiles/star-25m-smoke.yaml.tmpl
+python -m venv .venv
+.venv/bin/pip install -r requirements-gpu.txt
+.venv/bin/pip install -e repo --no-deps
+.venv/bin/pip install -e . --no-deps
 ```
 
-See [`PIPELINE.md`](PIPELINE.md) for the exact input/output contracts and
-[`SETUP.md`](SETUP.md) for environment details.
+Copy `config.local.example.yaml` to `config.local.yaml` and set `data_root`,
+`output_root`, `venv` and `gpus`.
+
+## Data
+
+```bash
+scripts/prepare_clade.sh Gnathostomata --spec configs/specs/Gnathostomata_ext64.json
+```
+
+This builds the packed MSA, 128 bp windows and TimeTree distances under
+`$DATA_ROOT`.  See `scripts/prepare_clade.sh` for the available options.
+
+## Training
+
+```bash
+torchrun --nproc_per_node=4 --standalone -m metazoangpn.training.train_mlm \
+  --store "$DATA_ROOT/windows/Gnathostomata_ext64" \
+  --phylo "$DATA_ROOT/prepared-phylo-dist/Gnathostomata_ext64" \
+  --out outputs/axial-gnatho --steps 40000 --batch 8
+```
+
+## Multi-panel training
+
+One shared Axial model can be trained on several clade panels (each sample keeps
+its own N and D):
+
+```bash
+torchrun --nproc_per_node=4 --standalone -m metazoangpn.training.train_multi \
+  --panels configs/panels/prototype4.yaml \
+  --init-model outputs/axial-gnatho/model.pt \
+  --out outputs/axial-multi4 --steps 80000 --batch 8 \
+  --species-dropout 0.5
+```
+
+The held-out panel in the manifest is only used for zero-shot evaluation, e.g.:
+
+```bash
+python -m metazoangpn.evaluation.recovery \
+  --model outputs/axial-multi4/model.pt \
+  --store data-root/windows/Chondrichthyes_ext64 \
+  --phylo data-root/prepared-phylo-dist/Chondrichthyes_ext64 \
+  --dist-scale <value printed by training> \
+  --out outputs/axial-multi4/lopo_chondrichthyes.json
+```
+
+## Evaluation
+
+```bash
+python -m metazoangpn.evaluation.vep \
+  --model outputs/axial-gnatho/model.pt \
+  --phylo "$DATA_ROOT/prepared-phylo-dist/Gnathostomata_ext64" \
+  --elements "$DATA_ROOT/raw/Gnathostomata_genome" \
+  --variants benchmark/data/processed/Gnathostomata/vep_inputs/gnomad_balanced.parquet \
+  --out /tmp/gnomad_axial.parquet
+
+python benchmark/scripts/10_build_comparison.py
+```
+
+## Data and model availability
+
+Benchmark inputs are downloaded from the public `songlab` Hugging Face datasets
+by `benchmark/scripts/02_fetch_benchmark_data.py`; raw genomes and CNE libraries
+are not redistributed.  Final model weights are published on Hugging Face Hub
+and archived with the paper release.  Local `data-root/` and `outputs/` are
+git-ignored.
+
+## Attribution
+
+This is an independent, species-agnostic redesign inspired by GPN / GPN-Star
+(Song Lab, UC Berkeley).  It is **not** the official GPN-Star implementation.
+The pinned `repo/` submodule provides the upstream tokenizer and official
+baselines; the Axial architecture, training objective and evaluation pipeline
+are ours.  See `NOTICE` and `docs/architecture.md`.
+
+## License
+
+MIT for this repository.  The pinned `repo/` submodule is MIT (Song Lab, UC
+Berkeley); see `repo/LICENSE`.

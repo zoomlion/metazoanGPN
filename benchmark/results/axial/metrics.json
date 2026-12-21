@@ -1,0 +1,103 @@
+{
+  "gnatho": {
+    "model": "outputs/axial-gnatho/model.pt",
+    "params": 33650000,
+    "species": 20,
+    "train_windows": 352214,
+    "steps": 40000,
+    "epochs": 3.63,
+    "vep": {
+      "all_cne": {
+        "n": 14083,
+        "n_pos": 9482,
+        "auroc": 0.7437380408622412,
+        "auprc": 0.8339832150896622,
+        "mean_benign": -1.1821051528485047,
+        "mean_pathogenic": -3.9730279729693723
+      },
+      "held_out": {
+        "n": 662,
+        "n_pos": 450,
+        "auroc": 0.7426519916142558,
+        "auprc": 0.8350848888793125,
+        "mean_benign": -1.3293361615319297,
+        "mean_pathogenic": -4.0657092739807235
+      },
+      "ref_ok": {
+        "n": 13139,
+        "n_pos": 8890,
+        "auroc": 0.7426370156307539,
+        "auprc": 0.835230884791087,
+        "mean_benign": -1.2174403737256403,
+        "mean_pathogenic": -4.012672625364855
+      },
+      "ref_ok_held_out": {
+        "n": 624,
+        "n_pos": 425,
+        "auroc": 0.7410937038131835,
+        "auprc": 0.834395119105081,
+        "mean_benign": -1.3478710117501829,
+        "mean_pathogenic": -4.092303675097578
+      }
+    },
+    "recovery": {
+      "Homo_sapiens": 0.868,
+      "Mus_musculus": 0.8505,
+      "Gallus_gallus": 0.8135,
+      "Danio_rerio": 0.7077,
+      "Rhincodon_typus": 0.9384
+    },
+    "note": "recovery on 5k Gnathostomata validation windows; earlier eval"
+  },
+  "amniota": {
+    "model": "outputs/axial-amniota/model.pt",
+    "params": 33650000,
+    "species": 19,
+    "train_windows": 2304940,
+    "steps": 40000,
+    "epochs": 0.56,
+    "val_loss": 0.5336,
+    "vep": {
+      "all_cne": {
+        "n": 14083,
+        "n_pos": 9482,
+        "auroc": 0.7436929423145221,
+        "auprc": 0.8320629388401305,
+        "mean_benign": -1.2524153661177977,
+        "mean_pathogenic": -4.149825585728279
+      },
+      "held_out": {
+        "n": 662,
+        "n_pos": 450,
+        "auroc": 0.7374004192872118,
+        "auprc": 0.8314578756597594,
+        "mean_benign": -1.531711128663342,
+        "mean_pathogenic": -4.233974157075087
+      },
+      "ref_ok": {
+        "n": 13139,
+        "n_pos": 8890,
+        "auroc": 0.754100653869196,
+        "auprc": 0.8380002479229898,
+        "mean_benign": -1.3603777504841925,
+        "mean_pathogenic": -4.427651562049767
+      },
+      "ref_ok_held_out": {
+        "n": 624,
+        "n_pos": 425,
+        "auroc": 0.7497369198935856,
+        "auprc": 0.8368884817555202,
+        "mean_benign": -1.6175843796238827,
+        "mean_pathogenic": -4.487460429422995
+      }
+    },
+    "recovery": {
+      "Homo_sapiens": 0.8824,
+      "Mus_musculus": 0.8269,
+      "Gallus_gallus": 0.8263,
+      "Chelonia_mydas": 0.9642,
+      "Monodelphis_domestica": 0.9235
+    },
+    "note": "val_loss on 10k windows; recovery on 5k Amniota validation windows"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 617,
+    "mean_margin": 5.072945030025016,
+    "sd": 2.657396524482457
+  },
+  "acceptor": {
+    "n": 615,
+    "mean_margin": 5.970765146805593,
+    "sd": 2.925735618882162
+  },
+  "random": {
+    "n": 938,
+    "mean_margin": 0.8265049344288781,
+    "sd": 1.3428350759445757
+  },
+  "auc_canonical_vs_random": 0.9031477584249439,
+  "model": "outputs/axial-amniota-colw-80k/model.pt"
+}

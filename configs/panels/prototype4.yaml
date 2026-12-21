@@ -1,0 +1,22 @@
+# 4 training panels + 1 held-out panel for leave-one-panel-out (LOPO).
+train:
+  - name: Gnathostomata
+    store: data-root/windows/Gnathostomata_ext64
+    phylo: data-root/prepared-phylo-dist/Gnathostomata_ext64
+    weight: 1.0
+  - name: Amniota
+    store: data-root/windows/Amniota_ext64_new
+    phylo: data-root/prepared-phylo-dist/Amniota_ext64_new
+    weight: 1.0
+  - name: Amphibia
+    store: data-root/windows/Amphibia_ext64
+    phylo: data-root/prepared-phylo-dist/Amphibia_ext64
+    weight: 1.0
+  - name: Actinopterygii
+    store: data-root/windows/Actinopterygii_ext64
+    phylo: data-root/prepared-phylo-dist/Actinopterygii_ext64
+    weight: 1.0
+holdout:
+  - name: Chondrichthyes
+    store: data-root/windows/Chondrichthyes_ext64
+    phylo: data-root/prepared-phylo-dist/Chondrichthyes_ext64

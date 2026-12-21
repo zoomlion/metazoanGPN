@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 617,
+    "mean_margin": 4.967042488019418,
+    "sd": 2.6261968485244434
+  },
+  "acceptor": {
+    "n": 615,
+    "mean_margin": 5.753066805329712,
+    "sd": 2.9220689444733026
+  },
+  "random": {
+    "n": 938,
+    "mean_margin": 0.7166159601111625,
+    "sd": 1.113535716694224
+  },
+  "auc_canonical_vs_random": 0.9048784371279041,
+  "model": "outputs/axial-exon64-ho/model.pt"
+}

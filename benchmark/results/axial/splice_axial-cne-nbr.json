@@ -1,0 +1,19 @@
+{
+  "donor": {
+    "n": 999,
+    "mean_margin": -0.16897948700306925,
+    "sd": 0.6971936021659082
+  },
+  "acceptor": {
+    "n": 997,
+    "mean_margin": 0.7971049578781313,
+    "sd": 0.7787786355101401
+  },
+  "random": {
+    "n": 3883,
+    "mean_margin": 0.5167590263149741,
+    "sd": 0.8098543384073356
+  },
+  "auc_canonical_vs_random": 0.42824097848026726,
+  "model": "outputs/axial-cne-nbr/model.pt"
+}

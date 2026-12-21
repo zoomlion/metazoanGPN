@@ -20,8 +20,10 @@ Example::
 from __future__ import annotations
 
 import argparse
+import atexit
 import gzip
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -142,10 +144,26 @@ def clamp_extensions(blocks: list[Block], extend: int, min_span: int) -> None:
             block.left, block.right = left, right
 
 
+def _open_genome_stream(path: Path):
+    """Stream .gz using pigz when available (3-8x faster than stdlib gzip)."""
+    pigz = shutil.which("pigz")
+    if path.suffix == ".gz" and pigz:
+        proc = subprocess.Popen(
+            [pigz, "-dc", "-p", "2", str(path)],
+            stdout=subprocess.PIPE,
+            bufsize=16 << 20,
+        )
+        return proc.stdout, proc
+    if path.suffix == ".gz":
+        return gzip.open(str(path), "rb"), None
+    return path.open("rb"), None
+
+
 def iter_contigs(path: Path, wanted: set[str]):
     """Yield (accession_without_version, sequence) for wanted contigs only."""
 
-    with gzip.open(str(path), "rb") as handle:
+    handle, proc = _open_genome_stream(path)
+    try:
         buffer = b""
         header: str | None = None
         chunks: list[bytes] = []
@@ -170,6 +188,14 @@ def iter_contigs(path: Path, wanted: set[str]):
                     chunks = []
                 elif header is not None and header in wanted:
                     chunks.append(line.strip())
+    finally:
+        handle.close()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def extract_species(
@@ -221,11 +247,30 @@ def extract_species(
     return species, results, stats
 
 
-def famsa_align(rows: list[tuple[str, str]], famsa: str) -> list[tuple[str, str]]:
-    workdir = Path(tempfile.mkdtemp(prefix="cne_famsa_", dir=str(TMP_ROOT)))
+_WORKER_DIR: Path | None = None
+
+
+def _worker_scratch() -> Path:
+    """Reuse one /dev/shm scratch directory per worker process."""
+    global _WORKER_DIR
+    if _WORKER_DIR is None:
+        TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        _WORKER_DIR = TMP_ROOT / f"cne_famsa_{os.getpid()}"
+        _WORKER_DIR.mkdir(parents=True, exist_ok=True)
+        atexit.register(lambda p=_WORKER_DIR: shutil.rmtree(p, ignore_errors=True))
+    return _WORKER_DIR
+
+
+def _famsa_align_one(args: tuple[list[tuple[str, str]], str]) -> tuple[list[tuple[str, str]], bool]:
+    rows, famsa = args
+    return famsa_align(rows, famsa)
+
+
+def famsa_align(rows: list[tuple[str, str]], famsa: str) -> tuple[list[tuple[str, str]], bool]:
+    workdir = _worker_scratch()
+    source = workdir / "in.fa"
+    target = workdir / "out.fa"
     try:
-        source = workdir / "in.fa"
-        target = workdir / "out.fa"
         source.write_text(
             "".join(f">{header}\n{seq}\n" for header, seq in rows), encoding="utf-8"
         )
@@ -250,9 +295,17 @@ def famsa_align(rows: list[tuple[str, str]], famsa: str) -> list[tuple[str, str]
                     chunks.append(line)
             if header is not None:
                 aligned[header] = "".join(chunks)
-        return [(header, aligned.get(header, seq)) for header, seq in rows]
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        return [(header, aligned.get(header, seq)) for header, seq in rows], True
+    except Exception:
+        return rows, False
+
+
+def _find_genome(genome_dir: Path, species: str) -> Path | None:
+    for ext in (".fna.gz", ".fa.gz", ".fasta.gz", ".fna", ".fa"):
+        cand = genome_dir / f"{species}{ext}"
+        if cand.exists():
+            return cand
+    return None
 
 
 def main() -> None:
@@ -305,8 +358,8 @@ def main() -> None:
     extraction_stats: dict[str, dict] = {}
     jobs = []
     for species, items in requests.items():
-        genome_path = args.genome_dir / f"{species}.fna.gz"
-        if not genome_path.exists():
+        genome_path = _find_genome(args.genome_dir, species)
+        if genome_path is None:
             extraction_stats[species] = {"missing_genome": True}
             continue
         jobs.append((species, genome_path, items))
@@ -323,57 +376,64 @@ def main() -> None:
                 sequences[block_id][species] = value
             print(f"  extracted {species}: {len(results)} blocks", flush=True)
 
-    tasks = []
-    for block in blocks:
-        rows = []
-        for row in block.rows:
-            extended = sequences.get(block.index, {}).get(row.species)
-            if extended is None:
-                rows.append(
-                    (
-                        f"{row.species}.{row.accession}{row.strand}:{row.start}-{row.end}",
-                        ungap(row.seq),
-                    )
-                )
-            else:
-                seq, new_start, new_end, _ = extended
-                rows.append(
-                    (
-                        f"{row.species}.{row.accession}{row.strand}:{new_start}-{new_end}",
-                        seq,
-                    )
-                )
-        tasks.append(rows)
-
-    aligned_blocks: list[list[tuple[str, str]]] = []
-    famsa_failures = 0
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(famsa_align, rows, args.famsa) for rows in tasks]
-        for position, future in enumerate(futures):
-            try:
-                aligned_blocks.append(future.result())
-            except Exception:
-                famsa_failures += 1
-                aligned_blocks.append(tasks[position])
-
-    args.out_path.parent.mkdir(parents=True, exist_ok=True)
-    with args.out_path.open("w", encoding="utf-8") as out:
-        for rows in aligned_blocks:
-            out.write("###\n")
-            for header, seq in rows:
-                out.write(f">{header}\n{seq}\n")
+    # Free request copies before building FAMSA task list
+    requests.clear()
 
     histogram: dict[str, int] = defaultdict(int)
     for block in blocks:
         histogram[str(block.left)] += 1
         histogram[str(block.right)] += 1
+
+    def task_iter():
+        for block in blocks:
+            ext_map = sequences.pop(block.index, None) or {}
+            rows = []
+            for row in block.rows:
+                extended = ext_map.get(row.species)
+                if extended is None:
+                    rows.append(
+                        (
+                            f"{row.species}.{row.accession}{row.strand}:{row.start}-{row.end}",
+                            ungap(row.seq),
+                        )
+                    )
+                else:
+                    seq, new_start, new_end, _ = extended
+                    rows.append(
+                        (
+                            f"{row.species}.{row.accession}{row.strand}:{new_start}-{new_end}",
+                            seq,
+                        )
+                    )
+            block.rows = []  # release raw block sequences immediately
+            yield (rows, args.famsa)
+
+    # Stream results directly to disk with chunksize to avoid 300k+ Future objects
+    n_blocks = len(blocks)
+    famsa_failures = 0
+    args.out_path.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        args.out_path.open("w", encoding="utf-8") as out,
+        ProcessPoolExecutor(max_workers=args.workers) as pool,
+    ):
+        done = 0
+        for rows, ok in pool.map(_famsa_align_one, task_iter(), chunksize=64):
+            if not ok:
+                famsa_failures += 1
+            out.write("###\n")
+            for header, seq in rows:
+                out.write(f">{header}\n{seq}\n")
+            done += 1
+            if done % 25000 == 0:
+                print(f"  aligned {done:,}/{n_blocks:,} blocks (failures={famsa_failures})", flush=True)
+
     qa = {
         "input": str(args.element_path),
         "output": str(args.out_path),
         "clade": args.clade,
         "extend": args.extend,
         "min_span": args.min_span,
-        "blocks": len(blocks),
+        "blocks": n_blocks,
         "famsa_failures": famsa_failures,
         "extend_histogram": dict(sorted(histogram.items(), key=lambda kv: int(kv[0]))),
         "extraction": extraction_stats,

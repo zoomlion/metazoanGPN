@@ -235,8 +235,8 @@ def main() -> None:
         flush=True,
     )
 
-    # Free lookup dict we no longer need
-    del gene_to_id
+    # Free lookup dict we no longer need (rebind so closure cell drops immediately)
+    gene_to_id = {}
 
     # Build reciprocal best hit (RBH) undirected edges with symmetric BSR weights.
     n_genes = len(id_to_gene)
@@ -264,7 +264,10 @@ def main() -> None:
         edge_v.append(t)
         edge_w.append(w)
         n_rbh_directed += 2
-    del best_bits, best_tgt, self_bits, max_inc_bits
+    best_bits = {}
+    best_tgt = {}
+    self_bits = []
+    max_inc_bits = []
 
     print(f"rbh edges (directed equiv): {n_rbh_directed:,}  undirected: {len(edge_u):,} ({time.time()-t0:.1f}s)", flush=True)
 

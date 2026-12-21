@@ -328,7 +328,10 @@ def main() -> None:
             print(f"  flanks {sp}: {len(flank[sp])}", flush=True)
 
     # Free large GFF structures before spawning flank-alignment workers.
-    del genes, index, requests
+    # Rebind (rather than `del`) so closure refs drop cleanly and pass static analysis.
+    genes = {}
+    index = {}
+    requests = defaultdict(list)
     gc.collect()
 
     aln_work = Path("/dev/shm/gpn_flank_aln") if Path("/dev/shm").is_dir() else work
@@ -353,7 +356,8 @@ def main() -> None:
             continue
         tasks.append(((kept, left, right, meta), aln_work))
     n_plans = len(plans)
-    del plans, flank
+    plans = []
+    flank = {}
     gc.collect()
 
     print(f"tasks: {len(tasks)} (workers={args.workers}, tmp={aln_work})", flush=True)

@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset, WeightedRandomSampler
+from torch.utils.data import Dataset
 
 GAP = 0
 
@@ -108,72 +108,3 @@ class PanelDataset(Dataset):
             "present": torch.from_numpy(present),
             "panel_id": self.panel.name,
         }
-
-
-class MultiPanelDataset(Dataset):
-    """Legacy concatenated view kept for compatibility with older helpers/tests."""
-
-    def __init__(self, panels: list[Panel], split: str = "train") -> None:
-        self.datasets = [PanelDataset(panel, split) for panel in panels]
-        self.lengths = [len(dataset) for dataset in self.datasets]
-        self.offsets = np.cumsum([0] + self.lengths)
-        self.panels = panels
-
-    def __len__(self) -> int:
-        return int(self.offsets[-1])
-
-    def __getitem__(self, index: int) -> dict[str, Any]:
-        panel_index = int(np.searchsorted(self.offsets, index, side="right") - 1)
-        local = index - int(self.offsets[panel_index])
-        sample = self.datasets[panel_index][local]
-        sample["dist"] = torch.from_numpy(self.datasets[panel_index].pairwise)
-        sample["panel_index"] = panel_index
-        return sample
-
-    @property
-    def max_n(self) -> int:
-        return max(dataset.n_species for dataset in self.datasets)
-
-
-def collate_panels(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    """Legacy heterogeneous-panel collate kept for existing smoke tests."""
-    batch_size = len(batch)
-    length = batch[0]["tokens"].shape[0]
-    n_max = max(item["tokens"].shape[1] for item in batch)
-    tokens = np.full((batch_size, length, n_max), GAP, dtype=np.int64)
-    present = np.zeros((batch_size, n_max), dtype=bool)
-    dist = np.zeros((batch_size, n_max, n_max), dtype=np.float32)
-    panel_ids: list[str] = []
-    for row, item in enumerate(batch):
-        n = item["tokens"].shape[1]
-        tokens[row, :, :n] = item["tokens"].numpy()
-        present[row, :n] = item["present"].numpy()
-        dist[row, :n, :n] = item["dist"].numpy()
-        panel_ids.append(item["panel_id"])
-    return {
-        "tokens": torch.from_numpy(tokens),
-        "present": torch.from_numpy(present),
-        "dist": torch.from_numpy(dist),
-        "panel_ids": panel_ids,
-    }
-
-
-def make_panel_sampler(
-    dataset: MultiPanelDataset,
-    num_samples: int,
-    seed: int = 0,
-    alpha: float = 0.7,
-) -> WeightedRandomSampler:
-    """Sample panel p with smooth power mass ``p_i ∝ w_i * N_i^alpha``."""
-    weights = [p.weight for p in dataset.panels]
-    mass = compute_panel_probs(dataset.lengths, alpha=alpha, weights=weights)
-    per_sample = np.concatenate(
-        [np.full(int(length), w / max(length, 1)) for length, w in zip(dataset.lengths, mass)]
-    )
-    generator = torch.Generator().manual_seed(seed)
-    return WeightedRandomSampler(
-        torch.as_tensor(per_sample, dtype=torch.double),
-        num_samples=num_samples,
-        replacement=True,
-        generator=generator,
-    )

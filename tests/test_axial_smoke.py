@@ -23,29 +23,6 @@ def test_forward_shape_and_mask():
     assert labels[weight == 0].eq(-100).all()
 
 
-def test_collate_different_n():
-    from metazoangpn.data.panels import collate_panels
-
-    a = {
-        "tokens": torch.randint(1, 5, (8, 4)),
-        "present": torch.ones(4, dtype=torch.bool),
-        "dist": torch.rand(4, 4),
-        "panel_id": "a",
-    }
-    b = {
-        "tokens": torch.randint(1, 5, (8, 6)),
-        "present": torch.ones(6, dtype=torch.bool),
-        "dist": torch.rand(6, 6),
-        "panel_id": "b",
-    }
-    batch = collate_panels([a, b])
-    assert batch["tokens"].shape == (2, 8, 6)
-    assert batch["present"].shape == (2, 6)
-    assert batch["dist"].shape == (2, 6, 6)
-    assert batch["panel_ids"] == ["a", "b"]
-    assert not batch["present"][0, 4:].any()
-
-
 def test_column_attention_broadcast_and_backward():
     from metazoangpn.models.axial import ColumnAttention
 

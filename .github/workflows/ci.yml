@@ -32,8 +32,9 @@ jobs:
         run: python -m compileall -q src scripts
       - name: Check shell script syntax
         run: |
-          for f in scripts/pbs/*.sh scripts/pbs/*.pbs; do
-            [ -f "$f" ] && bash -n "$f"
+          for f in scripts/*.sh scripts/pbs/*.sh scripts/pbs/*.pbs; do
+            [ -f "$f" ] || continue
+            bash -n "$f"
           done
 
   test:

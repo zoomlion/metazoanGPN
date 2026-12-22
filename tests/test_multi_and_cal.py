@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import pytest
 
 from metazoangpn.data.panels import compute_panel_probs
 from metazoangpn.training.train_multi import lr_schedule_value

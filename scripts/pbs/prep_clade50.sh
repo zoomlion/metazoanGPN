@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+#PBS -q batch
+#PBS -l nodes=1:ppn=32
+#PBS -l mem=128gb
+#PBS -l walltime=24:00:00
+#PBS -r y
+#PBS -j oe
+
+# Universal 50-species clade builder (usable for Mammalia50, Gnathostomata50, and 100 clades).
+#
+#   qsub -N gpn_Mammalia50 -o logs/Mammalia50_prep.log \
+#     -v CLADE=Mammalia50,SRC_CNE=/data01/.../Mammalia/element_cne.fas \
+#     scripts/pbs/prep_clade50.sh
+#
+# Expects:
+#   data-root/work/<CLADE>/species.txt
+#   data-root/work/<CLADE>/data/{rawGenomes,Gff,Pep}/  (symlinks to shared_species/)
+set -euo pipefail
+
+: "${CLADE:?Pass -v CLADE=<name>}"
+: "${SRC_CNE:?Pass -v SRC_CNE=<path/to/element_cne.fas>}"
+
+cd /public/home/zhengjiangmin/project/GPN
+source /public/software/profile.d/compiler_gnu-7.2.0.sh 2>/dev/null || true
+export PYTHONPATH=src
+export PATH="/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin:$HOME/.pixi/bin:$PATH"
+PY=.pixi/envs/default/bin/python
+FAMSA=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/famsa
+FASTTREE=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/FastTreeMP
+MCL=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/mcl
+MMSEQS="${MMSEQS:-mmseqs}"
+CNEX=/public/home/zhengjiangmin/Software/CNEX/cnex
+MERTABLE_BIN=/public/home/zhengjiangmin/Software/CNEX/bin/mertable
+
+WORK="data-root/work/${CLADE}"
+DATA="${WORK}/data"
+PEP="${DATA}/Pep"
+SHARED="data-root/shared_species"
+WORKERS="${WORKERS:-32}"
+MIN_CNE_SP="${MIN_CNE_SP:-12}"
+MAX_CNE_GAP="${MAX_CNE_GAP:-0.70}"
+MIN_PEP_SEQS="${MIN_PEP_SEQS:-10000}"
+CLEAN_TMP="${CLEAN_TMP:-1}"
+export OMP_NUM_THREADS=16
+
+echo "[$(date)] START ${CLADE} (host=$(hostname) workers=$WORKERS SRC_CNE=$SRC_CNE)"
+mkdir -p "$WORK/exon" "$WORK/align" "$WORK/genomic" "$WORK/tree_4d" "$WORK/cnex_out" \
+  "data-root/raw/${CLADE}_exon" "data-root/raw/${CLADE}_exon64" "data-root/raw/${CLADE}_ext64" \
+  "configs/specs" "data-root/prepared-phylo-dist/${CLADE}_exon64" "data-root/windows" \
+  "$SHARED/Pep" logs
+
+N_SP=$(wc -l < "$WORK/species.txt")
+MAX_SEQS=$(( N_SP * 3 > 30 ? N_SP * 3 : 30 ))
+echo "species: $N_SP  mmseqs max-seqs: $MAX_SEQS  min_cne_sp: $MIN_CNE_SP  max_cne_gap: $MAX_CNE_GAP"
+
+# ---- 0. Auto-check and repair any truncated .pep directly in shared_species/
+echo "[$(date)] --- step 0: pep sanity gate (min=$MIN_PEP_SEQS)"
+while read -r sp; do
+  [ -n "$sp" ] || continue
+  n=$(grep -c '^>' "$PEP/${sp}.pep" 2>/dev/null || echo 0)
+  if [ "$n" -lt "$MIN_PEP_SEQS" ]; then
+    echo "  REPAIR $sp.pep (was $n seqs) -> extracting from GFF + genome into $SHARED/Pep/"
+    "$PY" scripts/extract_pep_from_gff.py \
+      --genome "$DATA/rawGenomes/${sp}.fa.gz" \
+      --gff "$DATA/Gff/${sp}.gff" \
+      --out "$SHARED/Pep/${sp}.pep.rebuilt"
+    mv -f "$SHARED/Pep/${sp}.pep.rebuilt" "$SHARED/Pep/${sp}.pep"
+    ln -sfn "$(pwd)/$SHARED/Pep/${sp}.pep" "$PEP/${sp}.pep"
+    echo "  REPAIRED $sp.pep: $(grep -c '^>' "$PEP/${sp}.pep") seqs"
+  fi
+done < "$WORK/species.txt"
+
+# ---- 1. Rebuild clade-specific mertable + CNEX expansion
+MERS="$WORK/${CLADE}.mertable"
+if [ ! -s "$MERS" ] && [ ! -s "$WORK/cnex_out/assemble/Homo_sapiens/contigs.fa" ]; then
+  echo "[$(date)] --- step 1a: build ${CLADE}.mertable (threads=32)"
+  "$MERTABLE_BIN" "$SRC_CNE" -k 13 -c 4 --min-entropy 1.2 -t 32 -o "$MERS"
+  ls -lh "$MERS"
+fi
+
+if [ ! -s "data-root/raw/${CLADE}_ext64/elements.fas" ]; then
+  if [ ! -s "$WORK/cnex_done" ]; then
+    echo "[$(date)] --- step 1b: CNEX pipeline"
+    LIST="$WORK/cnex_genomes.txt"
+    : > "$LIST"
+    while read -r sp; do
+      [ -n "$sp" ] || continue
+      f=$(ls "$DATA/rawGenomes/${sp}".* 2>/dev/null | head -n 1 || true)
+      [ -n "$f" ] || { echo "ERROR: missing genome for $sp"; exit 1; }
+      echo "$f" >> "$LIST"
+    done < "$WORK/species.txt"
+    $CNEX pipeline $(cat "$LIST") --mers "$MERS" --type genome -t 4 -j 8 -o "$WORK/cnex_out" --trim
+    touch "$WORK/cnex_done"
+  else
+    echo "[$(date)] --- step 1b: CNEX already done ($WORK/cnex_done), skipping"
+  fi
+
+  echo "[$(date)] --- step 1c: cnex_to_elements.py (clean outlier cap + sparse col trim)"
+  TMP_CNEX="/dev/shm/gpn_${CLADE}_cnex"
+  rm -rf "$TMP_CNEX"
+  "$PY" scripts/cnex_to_elements.py \
+    --assemble "$WORK/cnex_out/assemble" \
+    --species "$WORK/species.txt" \
+    --out "data-root/raw/${CLADE}_ext64/elements.fas" \
+    --min-species "$MIN_CNE_SP" \
+    --min-col-species 4 \
+    --min-col-frac 0.25 \
+    --max-len-ratio 3.0 \
+    --max-len 2000 \
+    --workers "$WORKERS" \
+    --famsa-bin "$FAMSA" \
+    --tmp-dir "$TMP_CNEX"
+  rm -rf "$TMP_CNEX"
+fi
+
+# ---- 2. mmseqs all-vs-all + bidirectional-cov + native MCL orthogroups
+if [ ! -s "$WORK/exon/orthogroups.tsv" ]; then
+  echo "[$(date)] --- step 2a: mmseqs all-vs-all"
+  : > "$WORK/exon/all_proteomes.fa"
+  while read -r sp; do
+    [ -s "$PEP/${sp}.pep" ] || continue
+    awk -v sp="$sp" '/^>/{print ">" sp "|" substr($1,2); next} {print}' "$PEP/${sp}.pep" >> "$WORK/exon/all_proteomes.fa"
+  done < "$WORK/species.txt"
+
+  rm -rf "$WORK/exon/tmp" "$WORK/exon/res"* "$WORK/exon/allDB"*
+  "$MMSEQS" createdb "$WORK/exon/all_proteomes.fa" "$WORK/exon/allDB" --threads 16
+  "$MMSEQS" search "$WORK/exon/allDB" "$WORK/exon/allDB" "$WORK/exon/res" "$WORK/exon/tmp" \
+    --threads "$WORKERS" -s 2 --max-seqs "$MAX_SEQS" --min-seq-id 0.4 -c 0.6 --cov-mode 1 -e 1e-5
+  "$MMSEQS" convertalis "$WORK/exon/allDB" "$WORK/exon/allDB" "$WORK/exon/res" "$WORK/exon/hits.m8" \
+    --format-output "query,target,pident,qcov,tcov,bits,evalue" --threads 16
+
+  echo "[$(date)] --- step 2b: build_orthogroups_graph.py (min_cov=0.5, MCL)"
+  "$PY" scripts/build_orthogroups_graph.py \
+    --hits "$WORK/exon/hits.m8" \
+    --out "$WORK/exon/orthogroups.tsv" \
+    --report "$WORK/exon/orthogroups_report.json" \
+    --pep "$PEP" \
+    --species "$WORK/species.txt" \
+    --min-cov 0.5 \
+    --mcl-bin "$MCL" \
+    --mcl-inflation 2.0 \
+    --threads 16
+fi
+
+# ---- 3. Reference-free codon-aligned exon elements (FAMSA in /dev/shm)
+if [ ! -s "data-root/raw/${CLADE}_exon/elements_exon.fas" ]; then
+  echo "[$(date)] --- step 3: reference-free codon alignment (FAMSA)"
+  TMP_ALN="/dev/shm/gpn_${CLADE}_aln"
+  rm -rf "$TMP_ALN"
+  "$PY" scripts/build_exon_elements.py \
+    --data "$DATA" \
+    --species "$WORK/species.txt" \
+    --groups "$WORK/exon/orthogroups.tsv" \
+    --work "$WORK/align" \
+    --aligner famsa --famsa-bin "$FAMSA" \
+    --tmp-dir "$TMP_ALN" \
+    --out "data-root/raw/${CLADE}_exon/elements_exon.fas" \
+    --workers "$WORKERS"
+  rm -rf "$TMP_ALN"
+fi
+
+# ---- 4. Memory-safe genomic exon elements (+64 bp intronic flanks, spawn)
+if [ ! -s "data-root/raw/${CLADE}_exon64/elements.fas" ]; then
+  echo "[$(date)] --- step 4: genomic exon elements (+64 bp flanks)"
+  cp -f "$WORK/align/genes.pkl" "$WORK/genomic/genes.pkl"
+  rm -rf /dev/shm/gpn_flank_aln
+  "$PY" scripts/build_exon_genomic_elements.py \
+    --data "$DATA" \
+    --elements "data-root/raw/${CLADE}_exon/elements_exon.fas" \
+    --species "$WORK/species.txt" \
+    --work "$WORK/genomic" \
+    --workers "$WORKERS" \
+    --out "data-root/raw/${CLADE}_exon64/elements.fas"
+  rm -rf /dev/shm/gpn_flank_aln
+fi
+
+# ---- 5. 4-fold degenerate neutral tree (FastTreeMP)
+if [ ! -s "$WORK/tree_4d/pairwise_4d.npy" ]; then
+  echo "[$(date)] --- step 5: 4d neutral tree (FastTreeMP)"
+  "$PY" scripts/build_4d_tree.py \
+    --elements "data-root/raw/${CLADE}_exon/elements_exon.fas" \
+    --species "$WORK/species.txt" \
+    --out-dir "$WORK/tree_4d" \
+    --fasttree "$FASTTREE" \
+    --max-sites 200000
+fi
+
+# ---- 6. Specs + phylo-dist + streaming window export (both exon64 and ext64)
+echo "[$(date)] --- step 6: specs + phylo-dist + elements_to_windows"
+"$PY" -c "
+import json
+sps = [l.strip() for l in open('$WORK/species.txt') if l.strip()]
+for name in ('${CLADE}_exon64', '${CLADE}_ext64'):
+    spec = {'name': name, 'anchor': 'Homo_sapiens', 'species': sps, 'layout': 'packed'}
+    json.dump(spec, open(f'configs/specs/{name}.json', 'w'), indent=2)
+"
+cp -f "$WORK/species.txt" "data-root/prepared-phylo-dist/${CLADE}_exon64/species.txt"
+cp -f "$WORK/tree_4d/4d_tree.nwk" "data-root/prepared-phylo-dist/${CLADE}_exon64/4d_tree.nwk"
+cp -f "$WORK/tree_4d/pairwise_4d.npy" "data-root/prepared-phylo-dist/${CLADE}_exon64/pairwise.npy"
+
+"$PY" scripts/elements_to_windows.py \
+  --elements "data-root/raw/${CLADE}_exon64/elements.fas" \
+  --spec "configs/specs/${CLADE}_exon64.json" \
+  --out "data-root/windows/${CLADE}_exon64" \
+  --force
+
+"$PY" scripts/elements_to_windows.py \
+  --elements "data-root/raw/${CLADE}_ext64/elements.fas" \
+  --spec "configs/specs/${CLADE}_ext64.json" \
+  --out "data-root/windows/${CLADE}_ext64" \
+  --min-col-species 4 \
+  --min-col-frac 0.25 \
+  --drop-sparse-cols \
+  --max-gap-frac "$MAX_CNE_GAP" \
+  --force
+
+# ---- 7. Summary QA report + optional scratch cleanup
+"$PY" - <<PY
+import json
+from pathlib import Path
+og = json.loads(Path("$WORK/exon/orthogroups_report.json").read_text())
+t4 = json.loads(Path("$WORK/tree_4d/4d_sanity.json").read_text())
+ex = json.loads(Path("data-root/windows/${CLADE}_exon64/manifest.json").read_text())
+cn = json.loads(Path("data-root/windows/${CLADE}_ext64/manifest.json").read_text())
+qa = {
+    "clade": "${CLADE}",
+    "n_species": $N_SP,
+    "orthogroups_kept": og.get("groups_kept"),
+    "human_groups": og.get("human_groups"),
+    "dropped_too_large": og.get("dropped_too_large"),
+    "dist_min": t4.get("dist_min"),
+    "dist_max": t4.get("dist_max"),
+    "exon64": {"train_win": ex["splits"]["train"]["windows"], "mean_gap": ex["mean_gap_frac"], "mean_sp": ex["mean_species_per_col"]},
+    "ext64": {"train_win": cn["splits"]["train"]["windows"], "mean_gap": cn["mean_gap_frac"], "mean_sp": cn["mean_species_per_col"]},
+}
+Path("$WORK/qa.json").write_text(json.dumps(qa, indent=2) + "\n")
+print(json.dumps(qa, indent=2))
+PY
+
+if [ "$CLEAN_TMP" = "1" ]; then
+  echo "[$(date)] --- cleanup scratch (mertable, mmseqs DB, hits.m8, genes.pkl)"
+  rm -rf "$MERS" "$WORK/exon/allDB"* "$WORK/exon/res"* "$WORK/exon/tmp" "$WORK/exon/all_proteomes.fa" "$WORK/exon/hits.m8" \
+         "$WORK/align/genes.pkl" "$WORK/genomic/genes.pkl"
+fi
+
+echo "[$(date)] DONE ${CLADE}"

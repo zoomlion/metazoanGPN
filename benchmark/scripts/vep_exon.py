@@ -33,7 +33,7 @@ import pandas as pd
 import torch
 
 from gpn.data import Tokenizer
-from metazoangpn.models.axial import GAP, MASK_ID, VOCAB, AxialMSA
+from metazoangpn.models.axial import GAP, MASK_ID, VOCAB, AxialMSA, resolve_dist_scale
 
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
 COMP_CHAR = {"A": "T", "C": "G", "G": "C", "T": "A", "N": "N"}
@@ -130,6 +130,8 @@ def main() -> None:
     parser.add_argument("--window", type=int, default=128)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--dist-scale", type=float, default=None,
+                        help="fixed distance scale; default: read from checkpoint config.json")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -149,6 +151,7 @@ def main() -> None:
 
     pairwise = torch.tensor(np.load(args.phylo / "pairwise.npy"), dtype=torch.float32,
                             device=args.device)
+    dist_scale = resolve_dist_scale(args.model, args.dist_scale)
     model = AxialMSA(len(species), args.window, dim=512, heads=8, layers=8, ffn=2048)
     load_state(args.model, model)
     model.eval().to(args.device)
@@ -189,10 +192,10 @@ def main() -> None:
         matrix = np.full((args.window, len(species)), GAP, dtype=np.int8)
         for name, seq in hit["rows"].items():
             position = position_of.get(name)
-            if position is None:
+            if position is None or len(seq) < end_col:
                 continue
-            ids = np.array([vocab_index.get(ch.upper(), 0) for ch in seq], dtype=np.int8)
-            matrix[start_col - lo: end_col - lo, position] = ids[start_col:end_col]
+            ids = np.array([vocab_index.get(ch.upper(), 0) for ch in seq[start_col:end_col]], dtype=np.int8)
+            matrix[start_col - lo: end_col - lo, position] = ids
         matrices.append(matrix)
         refs.append(ref)
         alts.append(alt)
@@ -215,8 +218,8 @@ def main() -> None:
         inp = tokens.clone()
         inp[:, half, query] = MASK_ID
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            logits_f = model(inp, pairwise, present)
-            logits_r = model(revcomp(inp), pairwise, present)
+            logits_f = model(inp, pairwise, present, dist_scale=dist_scale)
+            logits_r = model(revcomp(inp), pairwise, present, dist_scale=dist_scale)
         ref_ids = torch.tensor([vocab_index.get(refs[i], 0) for i in ids], device=args.device)
         alt_ids = torch.tensor([vocab_index.get(alts[i], 0) for i in ids], device=args.device)
         rows = torch.arange(len(ids), device=args.device)

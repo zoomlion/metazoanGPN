@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from metazoangpn.models.axial import GAP, MASK_ID, AxialMSA
+from metazoangpn.models.axial import GAP, MASK_ID, AxialMSA, resolve_dist_scale
 from metazoangpn.data.common import chrom_from_accession
 
 FLANK = 64
@@ -128,6 +128,8 @@ def main() -> None:
     parser.add_argument("--holdout-chroms", default=None,
                         help="restrict to these query-species chromosomes (comma separated)")
     parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--dist-scale", type=float, default=None,
+                        help="fixed distance scale; default: read from checkpoint config.json")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -138,6 +140,7 @@ def main() -> None:
 
     pairwise = torch.tensor(np.load(args.phylo / "pairwise.npy"), dtype=torch.float32,
                             device=args.device)
+    dist_scale = resolve_dist_scale(args.model, args.dist_scale)
     model = AxialMSA(n_species, 0, dim=512, heads=8, layers=8, ffn=2048)
     state = torch.load(args.model, map_location="cpu")
     if all(k.startswith("module.") for k in state):
@@ -214,7 +217,7 @@ def main() -> None:
         masked = tokens.clone()
         masked[batch_idx, positions, :] = MASK_ID
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = model(masked, pairwise, present)
+            logits = model(masked, pairwise, present, dist_scale=dist_scale)
         logp = logits[batch_idx, positions, query, :].float().log_softmax(-1)
         true_ids = tokens[batch_idx, positions, query]
         for k, (_, _, kind) in enumerate(chunk):

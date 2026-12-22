@@ -413,7 +413,9 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
     model = nn.parallel.DistributedDataParallel(model, device_ids=[local_rank])
     if args.compile:
-        model.module = torch.compile(model.module, mode="reduce-overhead")
+        # Use default Inductor fusion mode so grad_accum > 1 never trips CUDAGraph buffer reuse.
+        compile_mode = "reduce-overhead" if args.grad_accum <= 1 else "default"
+        model.module = torch.compile(model.module, mode=compile_mode)
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=0.01, fused=torch.cuda.is_available()

@@ -9,8 +9,8 @@ differences are averaged.
 from __future__ import annotations
 
 import argparse
-import sys
 from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 import time
 
@@ -18,16 +18,46 @@ import numpy as np
 import pandas as pd
 import torch
 
-from gpn.data import ReverseComplementer, Tokenizer  # noqa: E402
+from gpn.data import Tokenizer  # noqa: E402
 from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale  # noqa: E402
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
 COMP_LUT = np.array([0, 4, 3, 2, 1, 5], dtype=np.int64)
-BASE_LUT = np.zeros(256, dtype=np.int64)
+BASE_LUT = np.zeros(256, dtype=np.int8)
 for _ch, _tok in ((b"A", 1), (b"a", 1), (b"C", 2), (b"c", 2), (b"G", 3), (b"g", 3), (b"T", 4), (b"t", 4)):
     BASE_LUT[_ch[0]] = _tok
 _STARTS: dict[str, list[int]] = {}
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --shard {spec!r}; expected i/N (e.g. 0/4)")
+    shard_id, n_shards = int(parts[0]), int(parts[1])
+    if n_shards < 1 or not (0 <= shard_id < n_shards):
+        raise ValueError(f"Invalid --shard {spec!r}; need 0 <= i < N and N >= 1")
+    return shard_id, n_shards
+
+
+def chunk_interleaved_order(
+    chroms: list[str],
+    positions: np.ndarray,
+    shard_id: int = 0,
+    n_shards: int = 1,
+    chunk_size: int = 256,
+) -> np.ndarray:
+    n = len(chroms)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    sorted_idx = np.asarray(
+        sorted(range(n), key=lambda i: (chroms[i], int(positions[i]))),
+        dtype=np.int64,
+    )
+    if n_shards <= 1:
+        return sorted_idx
+    chunk_ids = np.arange(n, dtype=np.int64) // max(1, int(chunk_size))
+    return sorted_idx[(chunk_ids % n_shards) == shard_id]
 
 
 def load_index(path: Path):
@@ -92,7 +122,13 @@ def main() -> None:
     parser.add_argument("--species-order", type=Path, required=True)
     parser.add_argument("--query-species", default="Homo_sapiens")
     parser.add_argument("--window", type=int, default=128)
-    parser.add_argument("--batch", type=int, default=256)
+    parser.add_argument("--batch", type=int, default=128,
+                        help="variants per forward+revcomp call (model sees 2*batch)")
+    parser.add_argument("--shard", default="0/1",
+                        help="chunk-interleaved shard i/N for multi-GPU runs (default: 0/1)")
+    parser.add_argument("--shard-chunk", type=int, default=256)
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--legacy-eye-mask", action="store_true")
     parser.add_argument("--dist-scale", type=float, default=None,
         help="fixed phylogenetic distance scale; default: per-batch max")
     parser.add_argument("--dim", type=int, default=512)
@@ -103,11 +139,19 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
+    shard_id, n_shards = parse_shard(args.shard)
     species = [line.strip() for line in args.species_order.read_text().splitlines() if line.strip()]
     query = species.index(args.query_species)
     index = load_index(args.elements / "elements.tsv")
     fas_path = args.elements / "element_cne_genome.fas"
-    variants = pd.read_parquet(args.variants)
+    variants = pd.read_parquet(args.variants).reset_index(drop=True)
+    orig_chroms = variants["chrom"].astype(str).tolist()
+    orig_pos = variants["pos"].to_numpy(dtype=np.int64)
+    sel_orig_idx = chunk_interleaved_order(
+        orig_chroms, orig_pos, shard_id=shard_id, n_shards=n_shards, chunk_size=args.shard_chunk
+    )
+    variants = variants.iloc[sel_orig_idx].reset_index(drop=True)
+
     pairwise = torch.tensor(
         np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
     )
@@ -119,20 +163,22 @@ def main() -> None:
     )
     model.load_state_dict(torch.load(args.model, map_location="cpu"))
     model.eval().to(args.device)
+    if args.compile and args.device.startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
+        model = torch.compile(model, mode="default")
 
     tokenizer = Tokenizer()
     vocab_index = {base: i for i, base in enumerate(tokenizer.vocab)}
     species_index = {name: i for i, name in enumerate(species)}
     half = args.window // 2
+    rev_half = args.window - 1 - half
     records: list[dict] = []
-
-    from functools import lru_cache
 
     @lru_cache(maxsize=2048)
     def block_tokens(offset: int, nbytes: int) -> np.ndarray:
         block = parse_block(fas_path, offset, nbytes)
         length = max((len(seq) for seq in block.values()), default=0)
-        matrix = np.full((length, len(species)), GAP, dtype=np.int64)
+        matrix = np.full((length, len(species)), GAP, dtype=np.int8)
         for name, sequence in block.items():
             position = species_index.get(name)
             if position is None:
@@ -153,11 +199,12 @@ def main() -> None:
 
     for start in range(0, n_var, args.batch):
         end = min(start + args.batch, n_var)
+        b = end - start
         matrices = np.full(
-            (end - start, args.window, len(species)), GAP, dtype=np.int64
+            (b, args.window, len(species)), GAP, dtype=np.int8
         )
         refs, alts, matches, elements = [], [], [], []
-        for row_index in range(end - start):
+        for row_index in range(b):
             vi = start + row_index
             chrom = chrom_col[vi]
             pos0 = pos_col[vi] - 1
@@ -179,27 +226,39 @@ def main() -> None:
             matches.append(tokenizer.vocab[base_id] == ref)
             elements.append(offset)
 
-        tokens = torch.from_numpy(matrices).to(args.device, non_blocking=True)
+        tokens = torch.from_numpy(matrices).to(args.device, dtype=torch.long, non_blocking=True)
         present = (tokens != GAP).any(dim=1)
         inp = tokens.clone()
         inp[:, half, query] = MASK_ID
         inp_r = comp_table[inp.flip(1)]
+        inp_both = torch.cat([inp, inp_r], dim=0)
+        present_both = torch.cat([present, present], dim=0)
+        pos_both = torch.empty(2 * b, dtype=torch.long, device=args.device)
+        pos_both[:b] = half
+        pos_both[b:] = rev_half
         with torch.inference_mode(), amp_ctx:
-            logits_f = model(inp, pairwise, present, dist_scale=dist_scale)
-            logits_r = model(inp_r, pairwise, present, dist_scale=dist_scale)
-        ref_ids = torch.tensor([vocab_index.get(r, GAP) for r in refs], device=args.device)
-        alt_ids = torch.tensor([vocab_index.get(a, GAP) for a in alts], device=args.device)
+            logits_both = model(
+                inp_both,
+                pairwise,
+                present_both,
+                dist_scale=dist_scale,
+                legacy_eye_mask=args.legacy_eye_mask,
+                query_pos=pos_both,
+                query_species=query,
+            )
+        logits_both = logits_both.float()
+        f = logits_both[:b]
+        r = logits_both[b:]
+        ref_ids = torch.tensor([vocab_index.get(r_, GAP) for r_ in refs], device=args.device)
+        alt_ids = torch.tensor([vocab_index.get(a_, GAP) for a_ in alts], device=args.device)
         rev_ref = comp_table[ref_ids]
         rev_alt = comp_table[alt_ids]
-        rows = torch.arange(end - start, device=args.device)
-        f = logits_f[rows, half, query].float()
-        r = logits_r[rows, args.window - 1 - half, query].float()
         scores = (
             (f.gather(1, alt_ids[:, None]).squeeze(1) - f.gather(1, ref_ids[:, None]).squeeze(1))
             + (r.gather(1, rev_alt[:, None]).squeeze(1) - r.gather(1, rev_ref[:, None]).squeeze(1))
         ) * 0.5
         scores = scores.cpu().numpy()
-        for position in range(end - start):
+        for position in range(b):
             vi = start + position
             records.append(
                 {
@@ -210,12 +269,17 @@ def main() -> None:
                     "score": float(scores[position]),
                     "ref_match": bool(matches[position]),
                     "element_id": elements[position],
+                    "orig_idx": int(sel_orig_idx[vi]),
                 }
             )
         print(f"  {end}/{n_var}", flush=True)
 
-    pd.DataFrame(records).to_parquet(args.out)
-    print(f"wrote {args.out}  total_sec={time.time() - t0:.1f}")
+    out_df = pd.DataFrame(records)
+    if n_shards == 1 and len(out_df) > 0:
+        out_df = out_df.sort_values("orig_idx", kind="mergesort").drop(columns=["orig_idx"]).reset_index(drop=True)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_parquet(args.out)
+    print(f"wrote {args.out}  shard={shard_id}/{n_shards}  total_sec={time.time() - t0:.1f}")
 
 
 if __name__ == "__main__":

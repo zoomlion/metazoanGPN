@@ -155,6 +155,26 @@ class PanelState:
             self.exon_it = iter(self.exon_loader)
 
 
+def compute_neighbors(
+    pw: torch.Tensor,
+    k: int,
+    valid_n: int | None = None,
+) -> torch.Tensor | None:
+    """Return ``(N, k_eff)`` nearest-neighbor indices excluding self and padded rows."""
+    n = pw.shape[0]
+    if k <= 0 or n <= 1:
+        return None
+    eff_valid = n if valid_n is None else min(int(valid_n), n)
+    if eff_valid <= 1:
+        return None
+    k_eff = min(int(k), eff_valid - 1)
+    work = pw.clone()
+    work.fill_diagonal_(float("inf"))
+    if eff_valid < n:
+        work[:, eff_valid:] = float("inf")
+    return torch.argsort(work, dim=1)[:, :k_eff].contiguous()
+
+
 def _pad_to_max_species(
     tokens: torch.Tensor,
     pw: torch.Tensor,
@@ -302,6 +322,15 @@ def main() -> None:
     parser.add_argument("--balanced-loss", action="store_true")
     parser.add_argument("--full-col-prob", type=float, default=0.035)
     parser.add_argument("--token-prob", type=float, default=0.12)
+    parser.add_argument("--neighbor-k", type=int, default=0,
+                        help="mask anchor + k nearest phylogenetic relatives together (0 = off)")
+    parser.add_argument("--block-prob", type=float, default=0.0,
+                        help="per-column probability of a phylogenetic neighbor block mask")
+    parser.add_argument("--col-weight", action="store_true",
+                        help="weight loss by column conservation (1 - normalized entropy)^col_exp")
+    parser.add_argument("--col-exp", type=float, default=3.0)
+    parser.add_argument("--col-floor", type=float, default=0.1)
+    parser.add_argument("--col-cov-k", type=float, default=4.0)
     parser.add_argument("--single-query-prob", type=float, default=0.0)
     parser.add_argument("--single-query-k", type=int, default=4)
     parser.add_argument("--single-query-min-dist", type=float, default=0.05)
@@ -549,11 +578,14 @@ def main() -> None:
                 tokens = tokens.index_select(2, idx)
                 pw_step = ps.pairwise.index_select(0, idx).index_select(1, idx)
                 st_step = ps.species_stats.index_select(0, idx) if ps.species_stats is not None else None
+                nb_step = compute_neighbors(pw_step, args.neighbor_k)
             elif ps.n_species < fixed_n:
                 tokens, pw_step, st_step = _pad_to_max_species(tokens, ps.pairwise, ps.species_stats, fixed_n)
+                nb_step = compute_neighbors(pw_step, args.neighbor_k, valid_n=ps.n_species)
             else:
                 pw_step = ps.pairwise
                 st_step = ps.species_stats
+                nb_step = compute_neighbors(pw_step, args.neighbor_k)
 
             use_clean_q = (
                 args.single_query_prob > 0.0
@@ -565,10 +597,15 @@ def main() -> None:
                     query_k=args.single_query_k,
                     token_prob=max(args.token_prob, 0.15),
                     min_dist=args.single_query_min_dist,
+                    col_weight=args.col_weight, col_exp=args.col_exp,
+                    col_floor=args.col_floor, col_cov_k=args.col_cov_k,
                 )
             else:
                 inputs, labels, weight, present = make_masks(
                     tokens, args.full_col_prob, args.token_prob,
+                    neighbors=nb_step, block_prob=args.block_prob,
+                    col_weight=args.col_weight, col_exp=args.col_exp,
+                    col_floor=args.col_floor, col_cov_k=args.col_cov_k,
                 )
 
             sync_ctx = model.no_sync() if ai < args.grad_accum - 1 else nullcontext()

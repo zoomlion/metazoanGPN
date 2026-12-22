@@ -515,8 +515,10 @@ def main() -> None:
 
     neighbors = None
     if args.neighbor_k > 0:
-        order = torch.argsort(pairwise, dim=1)
-        neighbors = order[:, 1 : args.neighbor_k + 1].contiguous()
+        pw_nb = pairwise.clone()
+        pw_nb.fill_diagonal_(float("inf"))
+        k_eff = min(args.neighbor_k, pw_nb.shape[0] - 1)
+        neighbors = torch.argsort(pw_nb, dim=1)[:, :k_eff].contiguous()
 
     clades = None
     if args.clades is not None and (
@@ -756,8 +758,10 @@ def main() -> None:
                 st_step = species_stats.index_select(0, idx) if species_stats is not None else None
                 nb_step = None
                 if args.neighbor_k > 0:
-                    k_eff = min(args.neighbor_k, pw_step.shape[0] - 1)
-                    nb_step = torch.argsort(pw_step, dim=1)[:, 1 : k_eff + 1].contiguous()
+                    pw_nb = pw_step.clone()
+                    pw_nb.fill_diagonal_(float("inf"))
+                    k_eff = min(args.neighbor_k, pw_nb.shape[0] - 1)
+                    nb_step = torch.argsort(pw_nb, dim=1)[:, :k_eff].contiguous()
             else:
                 pw_step = pairwise
                 st_step = species_stats

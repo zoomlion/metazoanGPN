@@ -200,3 +200,56 @@ def test_extract_5mer():
     assert vep_ex.extract_5mer(seq, 6) == ""
     # ambiguous base returns empty
     assert vep_ex.extract_5mer(b"ACNGTAC", 3) == ""
+
+
+def test_clean_query_masks_skips_all_gap_and_padded_species():
+    import torch
+    from metazoangpn.training.mask import make_clean_query_masks
+
+    torch.manual_seed(0)
+    # 6 real species (cols 0..5) + 6 zero-padded dummy species (cols 6..11)
+    tokens = torch.randint(1, 5, (4, 32, 12), dtype=torch.long)
+    tokens[:, :, 6:] = 0  # GAP
+    pw = torch.zeros((12, 12), dtype=torch.float32)
+    real_pw = torch.full((6, 6), 0.5)
+    real_pw.fill_diagonal_(0.0)
+    pw[:6, :6] = real_pw
+
+    # Run many draws to be certain a padded row is never chosen as `first` or eligible.
+    for _ in range(30):
+        inputs, labels, weight, present = make_clean_query_masks(
+            tokens, pw, query_k=4, token_prob=0.25, min_dist=0.05,
+        )
+        assert not (labels[:, :, 6:] != -100).any()
+        assert int((weight > 0).sum().item()) > 10  # never collapses to 1 token
+        assert not present[:, 6:].any()
+
+    # All-gap degenerate input still returns valid shape without crashing
+    empty_tok = torch.zeros((2, 16, 6), dtype=torch.long)
+    inputs, labels, weight, present = make_clean_query_masks(
+        empty_tok, real_pw, query_k=4, token_prob=0.15, min_dist=0.05,
+    )
+    assert inputs.shape == empty_tok.shape and not present.any()
+
+
+def test_compute_neighbors_excludes_self_and_padded():
+    import torch
+    from metazoangpn.training.train_multi import compute_neighbors
+
+    pw = torch.tensor([
+        [0.0, 0.2, 0.5, 0.0],
+        [0.2, 0.0, 0.3, 0.0],
+        [0.5, 0.3, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],  # padded dummy row/col
+    ])
+    nb = compute_neighbors(pw, k=2, valid_n=3)
+    assert nb is not None and nb.shape == (4, 2)
+    # Real species 0..2 must never see themselves or padded index 3
+    for i in range(3):
+        row = nb[i].tolist()
+        assert i not in row
+        assert 3 not in row
+    assert nb[0].tolist() == [1, 2]
+    assert nb[1].tolist() == [0, 2]
+    assert nb[2].tolist() == [1, 0]
+

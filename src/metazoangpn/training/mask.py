@@ -179,23 +179,29 @@ def make_clean_query_masks(
     pw = pairwise.to(device)
 
     k_eff = max(1, min(int(query_k), n_species))
-    first = int(torch.randint(0, n_species, (1,), device=device).item())
-    chosen = [first]
-    min_d = pw[:, first].clamp(min=0.0).clone()
-    used = torch.zeros(n_species, dtype=torch.bool, device=device)
-    used[first] = True
-    while len(chosen) < k_eff:
-        eligible = (~used) & (min_d >= min_dist)
-        if not eligible.any():
-            break
-        weights = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
-        total = weights.sum()
-        if float(total) <= 1e-12:
-            break
-        pick = int(torch.multinomial(weights / total, 1).item())
-        chosen.append(pick)
-        used[pick] = True
-        min_d = torch.minimum(min_d, pw[:, pick].clamp(min=0.0))
+    any_present = present.any(dim=0)  # (N,) bool: ignore all-gap / padded species rows
+    present_idx = torch.nonzero(any_present, as_tuple=False).flatten()
+    if present_idx.numel() == 0:
+        first = 0
+        chosen = [first]
+    else:
+        first = int(present_idx[torch.randint(0, present_idx.numel(), (1,), device=device)].item())
+        chosen = [first]
+        min_d = pw[:, first].clamp(min=0.0).clone()
+        used = torch.zeros(n_species, dtype=torch.bool, device=device)
+        used[first] = True
+        while len(chosen) < k_eff:
+            eligible = (~used) & (min_d >= min_dist) & any_present
+            if not eligible.any():
+                break
+            weights = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
+            total = weights.sum()
+            if float(total) <= 1e-12:
+                break
+            pick = int(torch.multinomial(weights / total, 1).item())
+            chosen.append(pick)
+            used[pick] = True
+            min_d = torch.minimum(min_d, pw[:, pick].clamp(min=0.0))
 
     q_idx = torch.tensor(chosen, dtype=torch.long, device=device)
     q_valid = tokens[:, :, q_idx] != GAP  # (B, L, k)

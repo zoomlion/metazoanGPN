@@ -95,21 +95,26 @@ if [ ! -s "data-root/raw/${CLADE}_ext64/elements.fas" ]; then
     echo "[$(date)] --- step 1b: CNEX already done ($WORK/cnex_done), skipping"
   fi
 
-  echo "[$(date)] --- step 1c: cnex_to_elements.py (clean outlier cap + sparse col trim)"
+  echo "[$(date)] --- step 1c: cnex_to_elements.py (lossless MSA + exact ref coords)"
   TMP_CNEX="/dev/shm/gpn_${CLADE}_cnex"
   rm -rf "$TMP_CNEX"
+  REF_ARGS=()
+  if grep -qx "Homo_sapiens" "$WORK/species.txt" && [ -e "$SHARED/rawGenomes/Homo_sapiens.fa.gz" ]; then
+    REF_ARGS=(--ref-genome "$SHARED/rawGenomes/Homo_sapiens.fa.gz" --ref-species Homo_sapiens)
+  fi
   "$PY" scripts/cnex_to_elements.py \
     --assemble "$WORK/cnex_out/assemble" \
     --species "$WORK/species.txt" \
     --out "data-root/raw/${CLADE}_ext64/elements.fas" \
     --min-species "$MIN_CNE_SP" \
-    --min-col-species 4 \
-    --min-col-frac 0.25 \
+    --min-col-species 0 \
+    --min-col-frac 0.0 \
     --max-len-ratio 3.0 \
     --max-len 2000 \
     --workers "$WORKERS" \
     --famsa-bin "$FAMSA" \
-    --tmp-dir "$TMP_CNEX"
+    --tmp-dir "$TMP_CNEX" \
+    "${REF_ARGS[@]}"
   rm -rf "$TMP_CNEX"
 fi
 

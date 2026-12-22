@@ -35,6 +35,26 @@ def test_cnex_parse_contig_header():
     assert mod.parse_contig_header("malformed_header") is None
 
 
+def test_cnex_exact_coords_and_lossless_default():
+    mod = _load_script("scripts/cnex_to_elements.py", "cnex_to_elements")
+    assert mod._MIN_COL_SPECIES == 0
+    assert mod.refseq_to_chr("NC_000001.11") == "chr1"
+    assert mod.refseq_to_chr("NC_000023.11") == "chrX"
+    assert mod.refseq_to_chr("NC_000024.10") == "chrY"
+    assert mod.refseq_to_chr("NT_187519.1") == "NT_187519.1"
+
+    chrom = "A" * 100 + "ACGTACGTCCGGTTAA" + "T" * 100
+    # Plus strand exact lookup (window intentionally wider than contig)
+    res_p = mod.resolve_exact_coords("ACGTACGTCCGGTTAA", chrom, 80, 150, "+", pad=50)
+    assert res_p == (101, 116, "+")
+    assert res_p[1] - res_p[0] + 1 == 16
+    # Minus strand exact lookup (CNEX stores sequence reverse-complemented)
+    rc_q = mod.revcomp("ACGTACGTCCGGTTAA")
+    res_m = mod.resolve_exact_coords(rc_q, chrom, 80, 150, "-", pad=50)
+    assert res_m == (101, 116, "-")
+    assert mod.resolve_exact_coords("GGGGGGGGGGGG", chrom, 80, 150, "+", pad=50) is None
+
+
 def test_elements_to_windows_trim_and_gap_filter(tmp_path: Path):
     species = ["SpA", "SpB", "SpC", "SpD", "SpE", "SpF"]
     spec_path = tmp_path / "spec.json"

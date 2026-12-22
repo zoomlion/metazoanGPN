@@ -78,25 +78,33 @@ def resolve_col_attention_flags(
 def build_deadzone_mask(
     dist: torch.Tensor,
     tau: float,
+    present: torch.Tensor | None = None,
     q_max: float = 0.35,
 ) -> torch.Tensor:
     """Adaptive phylogenetic deadzone mask ``dist >= min(tau, quantile_{q_max}(d_i))``.
 
     Returns boolean tensor ``(B, N, N)`` where ``True`` means the key species
-    ``j`` is outside query species ``i``'s close-relative deadzone.  Uses
-    static-shape ``torch.sort`` so it stays ``torch.compile``-friendly.
+    ``j`` is outside query species ``i``'s close-relative deadzone.  Absent or
+    padded species (``present == False``) and self are pushed to ``+inf`` so
+    they never distort the per-window quantile.  Uses static-shape
+    ``torch.sort`` + ``gather`` for ``torch.compile`` compatibility.
     """
     if dist.dim() == 2:
         dist = dist.unsqueeze(0)
     b, n, _ = dist.shape
+    if present is not None and b == 1 and present.shape[0] > 1:
+        dist = dist.expand(present.shape[0], -1, -1)
+        b = present.shape[0]
     if n <= 1 or tau <= 0.0:
         return torch.ones((b, n, n), dtype=torch.bool, device=dist.device)
-    eye = torch.eye(n, dtype=torch.bool, device=dist.device)
-    off = dist.masked_fill(eye.unsqueeze(0), float("inf"))
+    eye = torch.eye(n, dtype=torch.bool, device=dist.device).unsqueeze(0)
+    invalid = eye if present is None else (eye | (~present[:, None, :].bool()))
+    off = dist.masked_fill(invalid, float("inf"))
     sorted_off = torch.sort(off, dim=-1).values  # (B, N, N)
-    # Pick the q_max quantile strictly among the n-1 off-diagonal distances.
-    q_idx = max(0, min(n - 2, int(round((n - 2) * float(q_max)))))
-    tau_i = sorted_off[:, :, q_idx].clamp(max=float(tau))  # (B, N)
+    n_other = (~invalid).sum(dim=-1)  # (B, N)
+    q_idx = ((n_other - 1).clamp(min=0).float() * float(q_max)).round().long()
+    q_val = sorted_off.gather(-1, q_idx.unsqueeze(-1)).squeeze(-1)  # (B, N)
+    tau_i = torch.where(n_other > 0, q_val.clamp(max=float(tau)), torch.zeros_like(q_val))
     return dist >= tau_i.unsqueeze(-1)
 
 
@@ -360,7 +368,7 @@ class AxialMSA(nn.Module):
         col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
         allowed = present[:, None, None, :].bool()  # (B, 1, 1, N)
         if deadzone_tau > 0.0:
-            allowed = allowed & build_deadzone_mask(dist, deadzone_tau)[:, None, :, :]
+            allowed = allowed & build_deadzone_mask(dist, deadzone_tau, present=present)[:, None, :, :]
         if mask_key_shield:
             allowed = allowed & (tokens != MASK_ID)[:, :, None, :]  # (B, L, N, N)
         col_key = allowed | col_eye

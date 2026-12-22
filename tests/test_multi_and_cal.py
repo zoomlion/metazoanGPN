@@ -326,6 +326,35 @@ def test_deadzone_mask_and_col_attention_mask_key_shield(tmp_path):
     inp_q, lab_q, _, _ = make_clean_query_masks(tok_m, pw, query_k=3, token_prob=0.25, deadzone_tau=0.08)
     assert inp_q.shape == tok_m.shape and (lab_q != -100).any()
 
+    # 4b. Cluster-degree normalization prevents 1-(1-p)^k horizontal masking blow-up!
+    # 4 tight mammals (d=0.02) + 11 diverse outgroups (d=0.5..1.0): q35 > 0.08 so tau_i=0.08!
+    n_cl = 15
+    pw_cl = torch.full((n_cl, n_cl), 0.7)
+    pw_cl[:4, :4] = 0.02
+    pw_cl.fill_diagonal_(0.0)
+    tok_cl = torch.randint(1, 5, (16, 128, n_cl))
+    torch.manual_seed(7)
+    inp_cl, lab_cl, _, _ = make_masks(tok_cl, 0.0, 0.12, pairwise=pw_cl, deadzone_tau=0.08)
+    mam_mask_rate = float((inp_cl[:, :, :4] == MASK_ID).float().mean().item())
+    # All 4 sisters must be masked synchronously in BOTH input and loss
+    assert torch.equal(inp_cl[:, :, :1] == MASK_ID, inp_cl[:, :, 1:2] == MASK_ID)
+    assert torch.equal(lab_cl[:, :, :1] != -100, lab_cl[:, :, 3:4] != -100)
+    # Without degree normalization this would be 1-(0.88)^4 = 40.0%; with fix it stays near 12%!
+    assert 0.09 <= mam_mask_rate <= 0.16, f"mammal mask rate exploded: {mam_mask_rate:.3f}"
+
+    # 4c. Present-aware build_deadzone_mask ignores absent/padded species (dist=0.0)
+    pw_pad = torch.zeros((10, 10), dtype=torch.float32)
+    pw_pad[:5, :5] = pw
+    pres_pad = torch.zeros((2, 10), dtype=torch.bool)
+    pres_pad[0, :5] = True
+    # Sparse window in batch item 1: only species 0 and 1 (d=0.04) present, rest absent
+    pres_pad[1, :2] = True
+    dz_pad = build_deadzone_mask(pw_pad, tau=0.08, present=pres_pad, q_max=0.35)
+    # Item 0 matches unpadded 5-species result (padded 0.0s do NOT crush q35 to 0!)
+    assert not bool(dz_pad[0, 0, 1]) and bool(dz_pad[0, 0, 2])
+    # Item 1: q35 among 1 other present species = 0.04 -> tau_i=0.04, so dist=0.04 >= 0.04 stays allowed!
+    assert bool(dz_pad[1, 0, 1]) and bool(dz_pad[1, 1, 0])
+
     # 5. resolve_col_attention_flags reads config.json and defaults safely for legacy models
     ckpt = tmp_path / "model.pt"
     ckpt.write_bytes(b"")

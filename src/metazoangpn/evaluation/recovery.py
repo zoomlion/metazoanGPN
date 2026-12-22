@@ -9,7 +9,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale
+from metazoangpn.models.axial import (
+    AxialMSA,
+    GAP,
+    MASK_ID,
+    resolve_col_attention_flags,
+    resolve_dist_scale,
+    resolve_stats_dim,
+)
 
 
 def load_state(path: Path, model: torch.nn.Module) -> None:
@@ -34,6 +41,9 @@ def main() -> None:
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--ffn", type=int, default=2048)
     parser.add_argument("--dist-scale", type=float, default=None)
+    parser.add_argument("--species-stats", type=Path, default=None)
+    parser.add_argument("--mask-key-shield", action="store_true", default=None)
+    parser.add_argument("--deadzone-tau", type=float, default=None)
     parser.add_argument("--target-species", help="comma-separated names; default all")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", type=Path, required=True)
@@ -49,9 +59,21 @@ def main() -> None:
         raise SystemExit("pairwise size != species order")
     half = args.window // 2
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+    mask_key_shield, deadzone_tau = resolve_col_attention_flags(
+        args.model, args.mask_key_shield, args.deadzone_tau
+    )
+    stats_dim = resolve_stats_dim(args.model)
+    species_stats_gpu = None
+    if stats_dim > 0:
+        st_path = args.species_stats or (args.phylo / "species_stats.npy")
+        if st_path.is_file():
+            species_stats_gpu = torch.from_numpy(np.load(st_path).astype(np.float32)).to(args.device)
+        else:
+            print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
+            species_stats_gpu = torch.zeros((len(species), stats_dim), dtype=torch.float32, device=args.device)
     model = AxialMSA(
         len(species), args.window, dim=args.dim, heads=args.heads,
-        layers=args.layers, ffn=args.ffn,
+        layers=args.layers, ffn=args.ffn, stats_dim=stats_dim,
     )
     load_state(args.model, model)
     model.eval().to(args.device)
@@ -82,8 +104,15 @@ def main() -> None:
             inp = batch_tokens.clone()
             inp[:, half, s] = MASK_ID
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(inp, pairwise, present, dist_scale=dist_scale)
-            pred = logits[:, half, s][:, 1:5].argmax(dim=-1) + 1
+                logits = model(
+                    inp, pairwise, present,
+                    dist_scale=dist_scale,
+                    species_stats=species_stats_gpu,
+                    mask_key_shield=mask_key_shield,
+                    deadzone_tau=deadzone_tau,
+                    query_pos=half, query_species=s,
+                )
+            pred = logits[:, 1:5].argmax(dim=-1) + 1
             correct += int((pred[valid] == truth[valid]).sum())
             total += int(valid.sum())
         result["species"][name] = {  # type: ignore[index]

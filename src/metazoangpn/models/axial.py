@@ -51,15 +51,57 @@ class RoPE(nn.Module):
         inv = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv, persistent=False)
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, pos: torch.Tensor):
-        # q,k: (B, heads, L, d); pos: (B, L)
-        angles = pos.float()[..., None] * self.inv_freq  # (B, L, d/2)
+    def precompute(self, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # pos: (B*N, L) -> cos, sin: (B*N, 1, L, d) in float32
+        angles = pos.float()[..., None] * self.inv_freq  # (B*N, L, d/2)
         cos = torch.cos(angles).repeat_interleave(2, dim=-1)[:, None]
         sin = torch.sin(angles).repeat_interleave(2, dim=-1)[:, None]
-        out_q = q * cos + rotate_half(q) * sin
-        out_k = k * cos + rotate_half(k) * sin
-        # keep the input dtype so bf16 inference does not silently promote to fp32
-        return out_q.to(q.dtype), out_k.to(k.dtype)
+        return cos, sin
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        pos: torch.Tensor | None = None,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+    ):
+        # q,k: (B, heads, L, d)
+        if cos is None or sin is None:
+            assert pos is not None, "pos or (cos, sin) must be provided"
+            cos, sin = self.precompute(pos)
+        cos_q = cos.to(q.dtype)
+        sin_q = sin.to(q.dtype)
+        out_q = q * cos_q + rotate_half(q) * sin_q
+        out_k = k * cos_q + rotate_half(k) * sin_q
+        return out_q, out_k
+
+
+def build_row_key_mask(
+    valid: torch.Tensor,
+    legacy_eye_mask: bool = False,
+) -> torch.Tensor:
+    """Build row-attention key mask.
+
+    Default (``legacy_eye_mask=False``) keeps shape ``(B*N, 1, 1, L)`` so SDPA
+    never materialises an ``L x L`` attention mask matrix.  All-gap rows open
+    all keys so ``softmax`` never produces ``NaN`` (their outputs are ignored
+    via ``present=False`` in ``ColumnAttention`` and loss masking).
+    """
+    if legacy_eye_mask:
+        l = valid.shape[1]
+        eye = torch.eye(l, dtype=torch.bool, device=valid.device)[None, None]
+        return valid[:, None, None, :] | eye
+    has_token = valid.any(dim=1, keepdim=True)  # (B*N, 1)
+    safe_valid = valid | (~has_token)
+    return safe_valid[:, None, None, :]  # strictly (B*N, 1, 1, L)
+
+
+def build_dist_features(dist: torch.Tensor, dist_scale: float | None = None) -> torch.Tensor:
+    """Precompute continuous phylogenetic distance features ``(B, N, N, 3)``."""
+    denom = dist_scale if dist_scale is not None else dist.max().clamp(min=1e-6)
+    d_norm = dist / denom
+    return torch.stack([d_norm, d_norm ** 2, torch.log1p(d_norm * 10.0)], dim=-1)
 
 
 class RowAttention(nn.Module):
@@ -70,16 +112,27 @@ class RowAttention(nn.Module):
         self.out = nn.Linear(dim, dim)
         self.rope = RoPE(dim // heads)
 
-    def forward(self, x: torch.Tensor, tokens: torch.Tensor):
+    def forward(
+        self,
+        x: torch.Tensor,
+        tokens: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+        key_mask: torch.Tensor | None = None,
+        legacy_eye_mask: bool = False,
+    ):
         # x: (B*N, L, H); tokens: (B*N, L)
         b, l, d = x.shape
         qkv = self.qkv(x).view(b, l, 3, self.heads, d // self.heads)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # (B, h, L, dh)
-        pos = torch.cumsum((tokens != GAP).long(), dim=1) * (tokens != GAP).long()
-        q, k = self.rope(q, k, pos)
-        valid = tokens != GAP
-        # allow self so all-gap rows do not produce NaN (their outputs are unused)
-        key_mask = valid[:, None, None, :] | torch.eye(l, dtype=torch.bool, device=x.device)[None, None]
+        if cos is None or sin is None or key_mask is None:
+            valid = tokens != GAP
+            if cos is None or sin is None:
+                pos = torch.cumsum(valid.long(), dim=1) * valid.long()
+                cos, sin = self.rope.precompute(pos)
+            if key_mask is None:
+                key_mask = build_row_key_mask(valid, legacy_eye_mask=legacy_eye_mask)
+        q, k = self.rope(q, k, cos=cos, sin=sin)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         out = out.transpose(1, 2).reshape(b, l, d)
         return self.out(out)
@@ -96,25 +149,33 @@ class ColumnAttention(nn.Module):
         )
         self.self_bias = nn.Parameter(torch.zeros(heads))
 
-    def forward(self, x: torch.Tensor, dist: torch.Tensor, present: torch.Tensor, dist_scale: float | None = None):
-        # x: (B, L, N, H); dist: (B, N, N) normalised; present: (B, N)
+    def forward(
+        self,
+        x: torch.Tensor,
+        dist: torch.Tensor,
+        present: torch.Tensor,
+        dist_scale: float | None = None,
+        dist_feats: torch.Tensor | None = None,
+        eye: torch.Tensor | None = None,
+        col_key: torch.Tensor | None = None,
+    ):
+        # x: (B, L, N, H); dist: (B, N, N); present: (B, N)
         b, l, n, d = x.shape
         qkv = self.qkv(x).view(b, l, n, 3, self.heads, d // self.heads)
         q, k, v = qkv.permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, L, h, N, dh)
 
-        denom = dist_scale if dist_scale is not None else dist.max().clamp(min=1e-6)
-        d_norm = dist / denom
-        feats = torch.stack(
-            [d_norm, d_norm ** 2, torch.log1p(d_norm * 10.0)], dim=-1
-        )  # (B, N, N, 3)
-        bias = self.bias_mlp(feats).permute(0, 3, 1, 2)  # (B, h, N, N)
-        eye = torch.eye(n, device=x.device, dtype=torch.bool)[None, None]
-        bias = bias + self.self_bias[None, :, None, None] * eye
+        if dist_feats is None:
+            dist_feats = build_dist_features(dist, dist_scale)
+        if eye is None:
+            eye = torch.eye(n, device=x.device, dtype=torch.bool)[None, None]
+        if col_key is None:
+            # absent species are masked; biological indel gaps are kept as keys
+            col_key = present[:, None, None, :].bool() | eye  # (B, 1, N, N)
 
-        # absent species are masked; biological indel gaps are kept as keys
+        bias = self.bias_mlp(dist_feats).permute(0, 3, 1, 2)  # (B, h, N, N)
+        bias = bias + self.self_bias[None, :, None, None] * eye
         # keep shape (B, 1, h, N, N) so SDPA broadcasts over L without materialising L copies
-        key = present[:, None, None, :].bool() | eye  # (B, 1, N, N)
-        attn_mask = bias.to(q.dtype).masked_fill(~key, float("-inf"))[:, None]
+        attn_mask = bias.to(q.dtype).masked_fill(~col_key, float("-inf"))[:, None]
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         out = out.permute(0, 1, 3, 2, 4).reshape(b, l, n, d)
         return self.out(out)
@@ -132,14 +193,40 @@ class Block(nn.Module):
             nn.Linear(dim, ffn), nn.GELU(), nn.Linear(ffn, dim)
         )
 
-    def forward(self, x, tokens, dist, present, dist_scale=None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        tokens_bnl: torch.Tensor,
+        dist: torch.Tensor,
+        present: torch.Tensor,
+        dist_scale: float | None = None,
+        *,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+        row_key_mask: torch.Tensor | None = None,
+        dist_feats: torch.Tensor | None = None,
+        col_eye: torch.Tensor | None = None,
+        col_key: torch.Tensor | None = None,
+        legacy_eye_mask: bool = False,
+    ) -> torch.Tensor:
         b, n, l, d = x.shape
         h = self.row_attn(
-            self.row_norm(x).reshape(b * n, l, d), tokens.reshape(b * n, l)
+            self.row_norm(x).reshape(b * n, l, d),
+            tokens_bnl.reshape(b * n, l),
+            cos=cos,
+            sin=sin,
+            key_mask=row_key_mask,
+            legacy_eye_mask=legacy_eye_mask,
         ).reshape(b, n, l, d)
         x = x + h
         h = self.col_attn(
-            self.col_norm(x).permute(0, 2, 1, 3), dist, present, dist_scale
+            self.col_norm(x).permute(0, 2, 1, 3),
+            dist,
+            present,
+            dist_scale,
+            dist_feats=dist_feats,
+            eye=col_eye,
+            col_key=col_key,
         ).permute(0, 2, 1, 3)
         x = x + h
         x = x + self.ffn(self.ffn_norm(x))
@@ -157,12 +244,91 @@ class AxialMSA(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, VOCAB)
 
-    def forward(self, tokens, dist, present, dist_scale=None):
-        # tokens (B,L,N)
+    def forward_hidden(
+        self,
+        tokens: torch.Tensor,
+        dist: torch.Tensor,
+        present: torch.Tensor,
+        dist_scale: float | None = None,
+        *,
+        legacy_eye_mask: bool = False,
+    ) -> torch.Tensor:
+        """Run the axial backbone with precomputed RoPE/masks/distance features.
+
+        Returns hidden states of shape ``(B, L, N, D)`` (pre-``norm``/``head``).
+        Static-shape friendly for ``torch.compile``.
+        """
         if dist.dim() == 2:
             dist = dist.unsqueeze(0).expand(tokens.shape[0], -1, -1)
-        x = self.token(tokens.permute(0, 2, 1))  # (B,N,L,H)
+        tokens_bnl = tokens.permute(0, 2, 1).contiguous()  # (B, N, L)
+        b, n, l = tokens_bnl.shape
+
+        flat_tokens = tokens_bnl.reshape(b * n, l)
+        valid = flat_tokens != GAP
+        pos = torch.cumsum(valid.long(), dim=1) * valid.long()
+        cos, sin = self.blocks[0].row_attn.rope.precompute(pos)
+        row_key_mask = build_row_key_mask(valid, legacy_eye_mask=legacy_eye_mask)
+
+        dist_feats = build_dist_features(dist, dist_scale)
+        col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
+        col_key = present[:, None, None, :].bool() | col_eye
+
+        x = self.token(tokens_bnl)  # (B, N, L, H)
         for block in self.blocks:
-            x = block(x, tokens.permute(0, 2, 1), dist, present, dist_scale)
-        x = self.norm(x).permute(0, 2, 1, 3)  # (B,L,N,H)
-        return self.head(x)  # (B,L,N,V)
+            x = block(
+                x,
+                tokens_bnl,
+                dist,
+                present,
+                dist_scale,
+                cos=cos,
+                sin=sin,
+                row_key_mask=row_key_mask,
+                dist_feats=dist_feats,
+                col_eye=col_eye,
+                col_key=col_key,
+                legacy_eye_mask=legacy_eye_mask,
+            )
+        return x.permute(0, 2, 1, 3)  # (B, L, N, H)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        dist: torch.Tensor,
+        present: torch.Tensor,
+        dist_scale: float | None = None,
+        *,
+        legacy_eye_mask: bool = False,
+        return_hidden: bool = False,
+        mask_sel: torch.Tensor | None = None,
+        query_pos: torch.Tensor | int | None = None,
+        query_species: torch.Tensor | int | None = None,
+    ) -> torch.Tensor:
+        """Forward pass.
+
+        - Default: returns full logits ``(B, L, N, V)``.
+        - ``return_hidden=True``: returns pre-norm hidden states ``(B, L, N, D)``.
+        - ``mask_sel``: boolean tensor ``(B, L, N)``; applies ``norm + head`` only
+          on selected positions and returns ``(K, V)`` inside ``DDP.forward``
+          while keeping ``forward_hidden`` statically shaped for ``torch.compile``.
+        - ``query_pos`` & ``query_species``: slices the target coordinate per
+          batch item before ``norm + head`` and returns ``(B, V)`` (for VEP).
+        """
+        h = self.forward_hidden(
+            tokens, dist, present, dist_scale=dist_scale, legacy_eye_mask=legacy_eye_mask
+        )
+        if return_hidden:
+            return h
+        if mask_sel is not None:
+            return self.head(self.norm(h[mask_sel]))  # (K, V)
+        if query_pos is not None and query_species is not None:
+            b = h.shape[0]
+            if isinstance(query_pos, int) and isinstance(query_species, int):
+                h_sel = h[:, query_pos, query_species]
+            else:
+                rows = torch.arange(b, device=h.device)
+                pos_t = query_pos if torch.is_tensor(query_pos) else torch.full((b,), query_pos, device=h.device, dtype=torch.long)
+                sp_t = query_species if torch.is_tensor(query_species) else torch.full((b,), query_species, device=h.device, dtype=torch.long)
+                h_sel = h[rows, pos_t, sp_t]
+            return self.head(self.norm(h_sel))  # (B, V)
+        return self.head(self.norm(h))  # (B, L, N, V)

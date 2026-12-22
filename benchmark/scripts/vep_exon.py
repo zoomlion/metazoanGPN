@@ -5,10 +5,12 @@ average forward and reverse-complement ref/alt log-odds), but the 128 bp window
 is cut from an exon element (``[64 bp upstream][CDS core][64 bp downstream]``).
 
 Speed optimizations (identical scoring protocol; logits cast to fp32 before diff):
+  - Global ``(chrom, pos)`` sort for LRU cache locality + chunk-interleaved
+    multi-GPU sharding (``--shard i/N``) to prevent per-chromosome skew.
   - Precomputed NumPy arrays per chromosome (no ``DataFrame.iloc`` / ``iterrows``).
-  - LRU-cached mmap FASTA block parsing (variants on the same exon decode once).
-  - 256-byte NumPy LUT instead of per-character Python dict lookups.
-  - Preallocated GPU complement table + ``bfloat16`` inference mode.
+  - LRU-cached mmap FASTA block parsing + 256-byte NumPy LUT.
+  - Single combined forward + reverse-complement batch call with target-position
+    ``norm + head`` slicing (zero ``(2B, L, N, V)`` logits allocation).
 """
 
 from __future__ import annotations
@@ -34,6 +36,42 @@ for _ch, _tok in ((b"A", 1), (b"a", 1), (b"C", 2), (b"c", 2), (b"G", 3), (b"g", 
 COMP_LUT = np.array([0, 4, 3, 2, 1, 5], dtype=np.int64)
 BASE_TO_ID = {"A": 1, "C": 2, "G": 3, "T": 4}
 COMP_CHAR = {"A": "T", "C": "G", "G": "C", "T": "A", "N": "N"}
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    """Parse ``i/N`` shard specification (0-indexed ``i``, total ``N >= 1``)."""
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --shard {spec!r}; expected i/N (e.g. 0/4)")
+    shard_id, n_shards = int(parts[0]), int(parts[1])
+    if n_shards < 1 or not (0 <= shard_id < n_shards):
+        raise ValueError(f"Invalid --shard {spec!r}; need 0 <= i < N and N >= 1")
+    return shard_id, n_shards
+
+
+def chunk_interleaved_order(
+    chroms: list[str],
+    positions: np.ndarray,
+    shard_id: int = 0,
+    n_shards: int = 1,
+    chunk_size: int = 256,
+) -> np.ndarray:
+    """Sort indices by ``(chrom, pos)`` then select chunk-interleaved shard.
+
+    Contiguous ``chunk_size`` blocks keep ``BlockReader`` LRU hits high while
+    round-robin assignment across shards prevents single-chromosome imbalance.
+    """
+    n = len(chroms)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    sorted_idx = np.asarray(
+        sorted(range(n), key=lambda i: (chroms[i], int(positions[i]))),
+        dtype=np.int64,
+    )
+    if n_shards <= 1:
+        return sorted_idx
+    chunk_ids = np.arange(n, dtype=np.int64) // max(1, int(chunk_size))
+    return sorted_idx[(chunk_ids % n_shards) == shard_id]
 
 
 class BlockReader:
@@ -148,13 +186,23 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--query-species", default="Homo_sapiens")
     parser.add_argument("--window", type=int, default=128)
-    parser.add_argument("--batch", type=int, default=128)
+    parser.add_argument("--batch", type=int, default=64,
+                        help="variants per forward+revcomp call (model sees 2*batch)")
+    parser.add_argument("--shard", default="0/1",
+                        help="chunk-interleaved shard i/N for multi-GPU runs (default: 0/1)")
+    parser.add_argument("--shard-chunk", type=int, default=256,
+                        help="contiguous sorted variants per shard chunk")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (best for large panels with fixed N)")
+    parser.add_argument("--legacy-eye-mask", action="store_true",
+                        help="use legacy LxL RowAttention eye mask for old-weight comparison")
     parser.add_argument("--dist-scale", type=float, default=None,
                         help="fixed distance scale; default: read from checkpoint config.json")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
+    shard_id, n_shards = parse_shard(args.shard)
     species = [l.strip() for l in args.species_order.read_text().splitlines() if l.strip()]
     n_species = len(species)
     query = species.index(args.query_species)
@@ -168,6 +216,13 @@ def main() -> None:
         variants = variants.head(args.limit)
     label_col = "y" if "y" in variants.columns else "label"
 
+    orig_chroms = variants["chrom"].astype(str).tolist()
+    orig_pos = variants["pos"].to_numpy(dtype=np.int64)
+    sel_orig_idx = chunk_interleaved_order(
+        orig_chroms, orig_pos, shard_id=shard_id, n_shards=n_shards, chunk_size=args.shard_chunk
+    )
+    variants = variants.iloc[sel_orig_idx].reset_index(drop=True)
+
     pairwise = torch.tensor(
         np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
     )
@@ -175,8 +230,12 @@ def main() -> None:
     model = AxialMSA(n_species, args.window, dim=512, heads=8, layers=8, ffn=2048)
     load_state(args.model, model)
     model.eval().to(args.device)
+    if args.compile and args.device.startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
+        model = torch.compile(model, mode="default")
 
     half = args.window // 2
+    rev_half = args.window - 1 - half
     n_var = len(variants)
     chrom_col = variants["chrom"].astype(str).tolist()
     pos_col = variants["pos"].to_numpy(dtype=np.int64).tolist()
@@ -221,7 +280,7 @@ def main() -> None:
     reader.close()
 
     t_loc = time.time() - t0
-    print(f"variants: {n_var}  locatable: {len(hits_idx)}  locate_sec={t_loc:.1f}", flush=True)
+    print(f"shard={shard_id}/{n_shards}  variants: {n_var}  locatable: {len(hits_idx)}  locate_sec={t_loc:.1f}", flush=True)
 
     comp_table = torch.tensor(COMP_LUT, dtype=torch.long, device=args.device)
     out_scores = np.full(n_var, np.nan, dtype=np.float64)
@@ -236,6 +295,7 @@ def main() -> None:
         n_hits = len(hits_idx)
         for start in range(0, n_hits, args.batch):
             end = min(start + args.batch, n_hits)
+            b = end - start
             batch_ids = hits_idx[start:end]
             tokens = torch.from_numpy(all_mats[start:end]).to(
                 args.device, dtype=torch.long, non_blocking=True
@@ -243,10 +303,32 @@ def main() -> None:
             present = (tokens != GAP).any(dim=1)
             inp = tokens.clone()
             inp[:, half, query] = MASK_ID
+            # Pad the trailing partial batch under --compile so shape stays fixed at 2 * args.batch.
+            b_eff = args.batch if (args.compile and b < args.batch) else b
+            if b_eff != b:
+                pad = b_eff - b
+                inp = torch.nn.functional.pad(inp, (0, 0, 0, 0, 0, pad), value=GAP)
+                present = torch.nn.functional.pad(present, (0, 0, 0, pad), value=False)
             inp_r = comp_table[inp.flip(1)]
+            # Combine forward + revcomp into one model call and slice only the target coordinate.
+            inp_both = torch.cat([inp, inp_r], dim=0)
+            present_both = torch.cat([present, present], dim=0)
+            pos_both = torch.empty(2 * b_eff, dtype=torch.long, device=args.device)
+            pos_both[:b_eff] = half
+            pos_both[b_eff:] = rev_half
             with torch.inference_mode(), amp_ctx:
-                logits_f = model(inp, pairwise, present, dist_scale=dist_scale)
-                logits_r = model(inp_r, pairwise, present, dist_scale=dist_scale)
+                logits_both = model(
+                    inp_both,
+                    pairwise,
+                    present_both,
+                    dist_scale=dist_scale,
+                    legacy_eye_mask=args.legacy_eye_mask,
+                    query_pos=pos_both,
+                    query_species=query,
+                )
+            logits_both = logits_both.float()
+            f = logits_both[:b]
+            r = logits_both[b_eff : b_eff + b]
             ref_ids = torch.tensor(
                 [BASE_TO_ID.get(refs_used[i], 0) for i in batch_ids],
                 dtype=torch.long, device=args.device,
@@ -255,9 +337,6 @@ def main() -> None:
                 [BASE_TO_ID.get(alts_used[i], 0) for i in batch_ids],
                 dtype=torch.long, device=args.device,
             )
-            row_idx = torch.arange(end - start, device=args.device)
-            f = logits_f[row_idx, half, query].float()
-            r = logits_r[row_idx, args.window - 1 - half, query].float()
             rev_ref = comp_table[ref_ids]
             rev_alt = comp_table[alt_ids]
             scores = (
@@ -276,6 +355,9 @@ def main() -> None:
     out["ref_match"] = np.isfinite(out_scores)
     out["ref_used"] = refs_used
     out["alt_used"] = alts_used
+    out["orig_idx"] = sel_orig_idx
+    if n_shards == 1:
+        out = out.sort_values("orig_idx", kind="mergesort").drop(columns=["orig_idx"]).reset_index(drop=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(args.out, index=False)
     print(f"wrote {args.out}  scored={int(np.isfinite(out_scores).sum())}  total_sec={time.time() - t0:.1f}")

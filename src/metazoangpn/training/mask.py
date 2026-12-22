@@ -150,3 +150,100 @@ def make_masks(
     if w_col is not None:
         weight = weight * w_col[:, :, None]
     return inputs, labels, weight, present
+
+
+def make_clean_query_masks(
+    tokens: torch.Tensor,
+    pairwise: torch.Tensor,
+    query_k: int = 4,
+    token_prob: float = 0.15,
+    min_dist: float = 0.05,
+    full_col_prob: float = 0.0,
+    col_weight: bool = False,
+    col_exp: float = 3.0,
+    col_floor: float = 0.1,
+    col_cov_k: float = 4.0,
+):
+    """Clean-context multi-far-query masking aligned with VEP inference.
+
+    Selects up to ``query_k`` mutually distant query species via farthest-point
+    selection on ``pairwise``.  For each masked position on a query species ``q``,
+    any close relative ``s`` with ``pairwise[q, s] < min_dist`` is also masked at
+    the same column to block trivial sister-copying shortcuts on shallow trees
+    (e.g. ``Mammalia50``), while all distant species remain 100% unmasked as
+    clean context.  Loss is computed strictly on the selected query species.
+    """
+    batch, length, n_species = tokens.shape
+    device = tokens.device
+    present = (tokens != GAP).any(dim=1)  # (B, N)
+    pw = pairwise.to(device)
+
+    k_eff = max(1, min(int(query_k), n_species))
+    first = int(torch.randint(0, n_species, (1,), device=device).item())
+    chosen = [first]
+    min_d = pw[:, first].clamp(min=0.0).clone()
+    used = torch.zeros(n_species, dtype=torch.bool, device=device)
+    used[first] = True
+    while len(chosen) < k_eff:
+        eligible = (~used) & (min_d >= min_dist)
+        if not eligible.any():
+            break
+        weights = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
+        total = weights.sum()
+        if float(total) <= 1e-12:
+            break
+        pick = int(torch.multinomial(weights / total, 1).item())
+        chosen.append(pick)
+        used[pick] = True
+        min_d = torch.minimum(min_d, pw[:, pick].clamp(min=0.0))
+
+    q_idx = torch.tensor(chosen, dtype=torch.long, device=device)
+    q_valid = tokens[:, :, q_idx] != GAP  # (B, L, k)
+    q_mask = (torch.rand((batch, length, len(chosen)), device=device) < token_prob) & q_valid
+
+    full_cols = None
+    if full_col_prob > 0.0:
+        full_cols = (torch.rand((batch, length), device=device) < full_col_prob) & (tokens != GAP).any(dim=2)
+        q_mask |= full_cols[:, :, None] & q_valid
+
+    # Loss mask: only the selected query species positions
+    loss_mask = torch.zeros((batch, length, n_species), dtype=torch.bool, device=device)
+    loss_mask[:, :, q_idx] = q_mask
+
+    # Input mask: also mask close relatives (dist < min_dist) at the same columns
+    # so the model cannot copy answers from a near-identical sister species.
+    input_mask = loss_mask.clone()
+    if min_dist > 0.0:
+        # sisters: (len(chosen), N) bool
+        sisters = pw[q_idx] < min_dist
+        sister_hit = (q_mask.float() @ sisters.float()) > 0
+        input_mask |= sister_hit & (tokens != GAP)
+    if full_cols is not None:
+        input_mask |= full_cols[:, :, None] & (tokens != GAP)
+
+    # Guarantee at least one supervised token per example
+    empty = ~loss_mask.any(dim=(1, 2))
+    if empty.any():
+        flat = tokens.reshape(batch, -1)
+        for row in torch.nonzero(empty, as_tuple=False).flatten().tolist():
+            valid = torch.nonzero(flat[row] != GAP, as_tuple=False).flatten()
+            if len(valid):
+                loss_mask[row].reshape(-1)[valid[0]] = True
+                input_mask[row].reshape(-1)[valid[0]] = True
+
+    labels = tokens.clone()
+    labels[~loss_mask] = -100
+    inputs = tokens.clone()
+    inputs[input_mask] = MASK_ID
+
+    q_present = loss_mask.any(dim=1).sum(dim=1).clamp(min=1).float()  # (B,)
+    weight = (1.0 / q_present)[:, None, None] * loss_mask.float()
+    if col_weight:
+        counts = torch.stack([(tokens == b).float().sum(dim=2) for b in range(1, 5)], dim=-1)
+        n_base = counts.sum(dim=-1)
+        p = counts / n_base.clamp(min=1).unsqueeze(-1)
+        entropy = -(p.clamp(min=1e-9).log() * p).sum(dim=-1) / math.log(4.0)
+        confidence = n_base / (n_base + col_cov_k)
+        w_col = col_floor + (1.0 - entropy).clamp(min=0).pow(col_exp) * confidence
+        weight = weight * w_col[:, :, None]
+    return inputs, labels, weight, present

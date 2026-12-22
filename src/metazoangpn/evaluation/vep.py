@@ -19,7 +19,7 @@ import pandas as pd
 import torch
 
 from gpn.data import Tokenizer  # noqa: E402
-from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale  # noqa: E402
+from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale, resolve_stats_dim  # noqa: E402
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
@@ -131,6 +131,8 @@ def main() -> None:
     parser.add_argument("--legacy-eye-mask", action="store_true")
     parser.add_argument("--dist-scale", type=float, default=None,
         help="fixed phylogenetic distance scale; default: per-batch max")
+    parser.add_argument("--species-stats", type=Path, default=None,
+        help="optional (N, D) float32 npy of genomic stats (auto-loaded from phylo/ when stats_dim>0)")
     parser.add_argument("--dim", type=int, default=512)
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--layers", type=int, default=8)
@@ -157,9 +159,18 @@ def main() -> None:
     )
 
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+    stats_dim = resolve_stats_dim(args.model)
+    species_stats_gpu = None
+    if stats_dim > 0:
+        st_path = args.species_stats or (args.phylo / "species_stats.npy")
+        if st_path.is_file():
+            species_stats_gpu = torch.from_numpy(np.load(st_path).astype(np.float32)).to(args.device)
+        else:
+            print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
+            species_stats_gpu = torch.zeros((len(species), stats_dim), dtype=torch.float32, device=args.device)
     model = AxialMSA(
         len(species), args.window, dim=args.dim, heads=args.heads,
-        layers=args.layers, ffn=args.ffn,
+        layers=args.layers, ffn=args.ffn, stats_dim=stats_dim,
     )
     model.load_state_dict(torch.load(args.model, map_location="cpu"))
     model.eval().to(args.device)
@@ -249,6 +260,7 @@ def main() -> None:
                 present_both,
                 dist_scale=dist_scale,
                 legacy_eye_mask=args.legacy_eye_mask,
+                species_stats=species_stats_gpu,
                 query_pos=pos_both,
                 query_species=query,
             )

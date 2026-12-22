@@ -39,6 +39,18 @@ def resolve_dist_scale(model_path: Path | None, explicit: float | None) -> float
     return None
 
 
+def resolve_stats_dim(model_path: Path | None) -> int:
+    """Read ``stats_dim`` from sibling ``config.json`` (default 0 for legacy checkpoints)."""
+    if model_path is not None:
+        cfg_path = Path(model_path).parent / "config.json"
+        if cfg_path.is_file():
+            try:
+                return int(json.loads(cfg_path.read_text()).get("stats_dim") or 0)
+            except Exception:
+                pass
+    return 0
+
+
 # ---------------------------------------------------------------- model
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     first, second = x.chunk(2, dim=-1)
@@ -234,10 +246,29 @@ class Block(nn.Module):
 
 
 class AxialMSA(nn.Module):
-    def __init__(self, n_species: int, length: int, dim: int = 512,
-                 heads: int = 8, layers: int = 8, ffn: int = 2048) -> None:
+    def __init__(
+        self,
+        n_species: int,
+        length: int,
+        dim: int = 512,
+        heads: int = 8,
+        layers: int = 8,
+        ffn: int = 2048,
+        stats_dim: int = 0,
+        stats_dropout: float = 0.0,
+    ) -> None:
         super().__init__()
         self.token = nn.Embedding(VOCAB, dim)
+        self.stats_dim = int(stats_dim)
+        self.stats_dropout = float(stats_dropout)
+        if self.stats_dim > 0:
+            # Pure ID-free genomic composition vector (GC, CpG O/E, 16-dim 2-mer).
+            # Small init ensures near-identity perturbation at start of training.
+            self.stats_proj = nn.Linear(self.stats_dim, dim)
+            nn.init.normal_(self.stats_proj.weight, std=1e-3)
+            nn.init.zeros_(self.stats_proj.bias)
+        else:
+            self.stats_proj = None
         self.blocks = nn.ModuleList(
             [Block(dim, heads, ffn) for _ in range(layers)]
         )
@@ -252,6 +283,7 @@ class AxialMSA(nn.Module):
         dist_scale: float | None = None,
         *,
         legacy_eye_mask: bool = False,
+        species_stats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the axial backbone with precomputed RoPE/masks/distance features.
 
@@ -274,6 +306,15 @@ class AxialMSA(nn.Module):
         col_key = present[:, None, None, :].bool() | col_eye
 
         x = self.token(tokens_bnl)  # (B, N, L, H)
+        if self.stats_proj is not None and species_stats is not None:
+            st = species_stats.to(device=x.device, dtype=x.dtype)
+            if st.dim() == 2:
+                st = st.unsqueeze(0).expand(b, -1, -1)
+            if self.training and self.stats_dropout > 0.0:
+                # Per-row dropout without rescaling so zero vectors degrade gracefully at inference.
+                keep = (torch.rand((b, n, 1), device=x.device) >= self.stats_dropout).to(st.dtype)
+                st = st * keep
+            x = x + self.stats_proj(st).unsqueeze(2)
         for block in self.blocks:
             x = block(
                 x,
@@ -299,6 +340,7 @@ class AxialMSA(nn.Module):
         dist_scale: float | None = None,
         *,
         legacy_eye_mask: bool = False,
+        species_stats: torch.Tensor | None = None,
         return_hidden: bool = False,
         mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | int | None = None,
@@ -315,7 +357,12 @@ class AxialMSA(nn.Module):
           batch item before ``norm + head`` and returns ``(B, V)`` (for VEP).
         """
         h = self.forward_hidden(
-            tokens, dist, present, dist_scale=dist_scale, legacy_eye_mask=legacy_eye_mask
+            tokens,
+            dist,
+            present,
+            dist_scale=dist_scale,
+            legacy_eye_mask=legacy_eye_mask,
+            species_stats=species_stats,
         )
         if return_hidden:
             return h

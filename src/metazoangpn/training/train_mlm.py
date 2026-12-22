@@ -18,7 +18,7 @@ from torch.nn import functional as F
 from torch.utils.data import ConcatDataset, DataLoader, Dataset, DistributedSampler, Subset
 
 from metazoangpn.models.axial import AxialMSA, DEFAULT_DIST_SCALE, GAP, VOCAB
-from metazoangpn.training.mask import make_masks
+from metazoangpn.training.mask import make_clean_query_masks, make_masks
 
 
 class ResumableDistributedSampler(DistributedSampler):
@@ -283,6 +283,7 @@ def evaluate(
     args: argparse.Namespace,
     neighbors: torch.Tensor | None,
     clades: torch.Tensor | None,
+    species_stats: torch.Tensor | None = None,
 ) -> tuple[float, float, float]:
     """Deterministic validation loss on full species set (rank 0 helper)."""
     was_training = model.training
@@ -318,7 +319,10 @@ def evaluate(
                 )
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     m = weight > 0
-                    logits_m = model(inputs, pairwise, present, dist_scale=dist_scale, mask_sel=m)
+                    logits_m = model(
+                        inputs, pairwise, present, dist_scale=dist_scale,
+                        species_stats=species_stats, mask_sel=m,
+                    )
                 loss_u = F.cross_entropy(
                     logits_m.float(), labels[m], reduction="none", ignore_index=-100
                 )
@@ -434,6 +438,16 @@ def main() -> None:
                         help="number of precomputed FPS species subsets (0 = sample dynamically)")
     parser.add_argument("--full-col-prob", type=float, default=0.035)
     parser.add_argument("--token-prob", type=float, default=0.12)
+    parser.add_argument("--single-query-prob", type=float, default=0.0,
+                        help="fraction of microbatches using clean-context distant-query masking (recommended: 0.10-0.15)")
+    parser.add_argument("--single-query-k", type=int, default=4,
+                        help="number of mutually distant query species in clean-context mode")
+    parser.add_argument("--single-query-min-dist", type=float, default=0.05,
+                        help="also mask sister species closer than this distance to block copying")
+    parser.add_argument("--species-stats", type=Path, default=None,
+                        help="optional (N, D) float32 npy of ID-free genomic stats (GC, CpG O/E, 2-mer)")
+    parser.add_argument("--stats-dropout", type=float, default=0.15,
+                        help="per-row dropout probability for --species-stats (0-fallback safety)")
     parser.add_argument("--neighbor-k", type=int, default=0,
                         help="mask the anchor plus its k nearest relatives (0 = off)")
     parser.add_argument("--block-prob", type=float, default=0.0,
@@ -487,6 +501,17 @@ def main() -> None:
     if args.dist_scale is None:
         args.dist_scale = DEFAULT_DIST_SCALE
     dist_scale = float(args.dist_scale)
+
+    species_stats = None
+    args.stats_dim = 0
+    if args.species_stats is not None:
+        st_np = np.load(args.species_stats).astype(np.float32)
+        if st_np.shape[0] != n_species or not np.isfinite(st_np).all():
+            raise ValueError(f"Invalid --species-stats {args.species_stats}: shape={st_np.shape}, expected ({n_species}, D)")
+        species_stats = torch.from_numpy(st_np).to(device)
+        args.stats_dim = int(st_np.shape[1])
+        if rank == 0:
+            print(f"species_stats: {st_np.shape} from {args.species_stats} (dropout={args.stats_dropout})", flush=True)
 
     neighbors = None
     if args.neighbor_k > 0:
@@ -595,10 +620,16 @@ def main() -> None:
             flush=True,
         )
 
-    raw_model = AxialMSA(n_species, dataset.windows.shape[1], dim=args.dim,
-                         heads=args.heads, layers=args.layers).to(device)
+    raw_model = AxialMSA(
+        n_species, dataset.windows.shape[1], dim=args.dim,
+        heads=args.heads, layers=args.layers,
+        stats_dim=args.stats_dim, stats_dropout=args.stats_dropout,
+    ).to(device)
     if args.compile:
         torch.set_float32_matmul_precision("high")
+        # Isolate Inductor/Triton cache per local rank so concurrent DDP autotune never collides.
+        cache_dir = f"/tmp/torchinductor_{os.environ.get('USER', 'gpn')}_r{local_rank}"
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", cache_dir)
         # Compile only the statically shaped backbone so norm/head stay inside DDP.forward.
         compile_mode = "reduce-overhead" if args.grad_accum <= 1 else "default"
         raw_model._eager_forward_hidden = raw_model.forward_hidden
@@ -722,29 +753,48 @@ def main() -> None:
                     cl_step = clades.index_select(1, idx_cpu) if clades is not None else None
                 tokens = tokens.index_select(2, idx)
                 pw_step = pairwise.index_select(0, idx).index_select(1, idx)
+                st_step = species_stats.index_select(0, idx) if species_stats is not None else None
                 nb_step = None
                 if args.neighbor_k > 0:
                     k_eff = min(args.neighbor_k, pw_step.shape[0] - 1)
                     nb_step = torch.argsort(pw_step, dim=1)[:, 1 : k_eff + 1].contiguous()
             else:
                 pw_step = pairwise
+                st_step = species_stats
                 cl_step = clades
                 nb_step = neighbors
 
-            inputs, labels, weight, present = make_masks(
-                tokens, args.full_col_prob, args.token_prob,
-                neighbors=nb_step, block_prob=args.block_prob,
-                clades=cl_step, clade_prob=args.clade_prob,
-                clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
-                col_weight=args.col_weight, col_exp=args.col_exp,
-                col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+            use_clean_q = (
+                args.single_query_prob > 0.0
+                and float(torch.rand((), generator=sub_gen).item()) < args.single_query_prob
             )
+            if use_clean_q:
+                inputs, labels, weight, present = make_clean_query_masks(
+                    tokens, pw_step,
+                    query_k=args.single_query_k,
+                    token_prob=max(args.token_prob, 0.15),
+                    min_dist=args.single_query_min_dist,
+                    col_weight=args.col_weight, col_exp=args.col_exp,
+                    col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                )
+            else:
+                inputs, labels, weight, present = make_masks(
+                    tokens, args.full_col_prob, args.token_prob,
+                    neighbors=nb_step, block_prob=args.block_prob,
+                    clades=cl_step, clade_prob=args.clade_prob,
+                    clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
+                    col_weight=args.col_weight, col_exp=args.col_exp,
+                    col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                )
             sync_ctx = model.no_sync() if accum_idx < args.grad_accum - 1 else nullcontext()
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     # Run norm + head + fp32 CE only on masked positions (~15%) inside DDP.forward.
                     m = weight > 0
-                    logits_m = model(inputs, pw_step, present, dist_scale=dist_scale, mask_sel=m)
+                    logits_m = model(
+                        inputs, pw_step, present, dist_scale=dist_scale,
+                        species_stats=st_step, mask_sel=m,
+                    )
                     labels_m = labels[m]
                     weight_m = weight[m]
                     dom_m = domain[:, None, None].expand_as(weight)[m] if domain is not None else None
@@ -766,7 +816,8 @@ def main() -> None:
         if rank == 0 and args.val_every > 0 and val_loader is not None and step > 0 and step % args.val_every == 0:
             # use unwrapped eager module so validation works on full N even under torch.compile + subsampling
             val_loss, val_cne, val_exon = evaluate(
-                unwrap(model), val_loader, pairwise, dist_scale, device, args, neighbors, clades
+                unwrap(model), val_loader, pairwise, dist_scale, device, args, neighbors, clades,
+                species_stats=species_stats,
             )
             improved = val_loss < best_val
             if improved:

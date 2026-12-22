@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from metazoangpn.models.axial import GAP, MASK_ID, AxialMSA, resolve_dist_scale
+from metazoangpn.models.axial import GAP, MASK_ID, AxialMSA, resolve_dist_scale, resolve_stats_dim
 
 # Tokenizer vocab: '-'=0, 'A'=1, 'C'=2, 'G'=3, 'T'=4, '?'=5
 LUT = np.zeros(256, dtype=np.int8)
@@ -199,6 +199,8 @@ def main() -> None:
                         help="use legacy LxL RowAttention eye mask for old-weight comparison")
     parser.add_argument("--dist-scale", type=float, default=None,
                         help="fixed distance scale; default: read from checkpoint config.json")
+    parser.add_argument("--species-stats", type=Path, default=None,
+                        help="optional (N, D) float32 npy of genomic stats (auto-loaded from phylo/ when stats_dim>0)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -227,7 +229,17 @@ def main() -> None:
         np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
     )
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
-    model = AxialMSA(n_species, args.window, dim=512, heads=8, layers=8, ffn=2048)
+    stats_dim = resolve_stats_dim(args.model)
+    species_stats_gpu = None
+    if stats_dim > 0:
+        st_path = args.species_stats or (args.phylo / "species_stats.npy")
+        if st_path.is_file():
+            st_np = np.load(st_path).astype(np.float32)
+            species_stats_gpu = torch.from_numpy(st_np).to(args.device)
+        else:
+            print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
+            species_stats_gpu = torch.zeros((n_species, stats_dim), dtype=torch.float32, device=args.device)
+    model = AxialMSA(n_species, args.window, dim=512, heads=8, layers=8, ffn=2048, stats_dim=stats_dim)
     load_state(args.model, model)
     model.eval().to(args.device)
     if args.compile and args.device.startswith("cuda"):
@@ -323,6 +335,7 @@ def main() -> None:
                     present_both,
                     dist_scale=dist_scale,
                     legacy_eye_mask=args.legacy_eye_mask,
+                    species_stats=species_stats_gpu,
                     query_pos=pos_both,
                     query_species=query,
                 )

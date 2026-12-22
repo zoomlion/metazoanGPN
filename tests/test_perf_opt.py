@@ -241,3 +241,100 @@ def test_resolve_exon_batch_split_auto_and_clamp():
     # Manual override respected
     assert resolve_exon_batch_split(8, 159_044, 2_262_270, 0.5) == (4, 4, 0.5)
 
+
+def test_species_stats_dropout_and_zero_fallback(tmp_path):
+    import json
+    from metazoangpn.models.axial import resolve_stats_dim
+
+    torch.manual_seed(0)
+    b, l, n, d_st = 2, 16, 5, 18
+    model = AxialMSA(n, l, dim=32, heads=4, layers=1, ffn=64, stats_dim=d_st, stats_dropout=0.5)
+    assert model.stats_proj is not None
+    tokens = torch.randint(1, 5, (b, l, n))
+    present = torch.ones(b, n, dtype=torch.bool)
+    pw = torch.rand(n, n)
+    stats = torch.randn(n, d_st)
+
+    # Zero-stats and omitted stats must match identically in eval mode.
+    model.eval()
+    with torch.no_grad():
+        out_none = model(tokens, pw, present, dist_scale=1.0, species_stats=None)
+        out_zero = model(tokens, pw, present, dist_scale=1.0, species_stats=torch.zeros_like(stats))
+        assert torch.allclose(out_none, out_zero, atol=1e-5)
+        out_st = model(tokens, pw, present, dist_scale=1.0, species_stats=stats)
+        assert out_st.shape == (b, l, n, VOCAB)
+        assert torch.isfinite(out_st).all()
+
+    # Legacy checkpoint (stats_dim=0) has no stats_proj parameter.
+    legacy = AxialMSA(n, l, dim=32, heads=4, layers=1, ffn=64)
+    assert legacy.stats_proj is None
+    assert "stats_proj.weight" not in legacy.state_dict()
+
+    # resolve_stats_dim reads config.json cleanly
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_text("")
+    assert resolve_stats_dim(ckpt) == 0
+    (tmp_path / "config.json").write_text(json.dumps({"stats_dim": 18}))
+    assert resolve_stats_dim(ckpt) == 18
+
+
+def test_clean_query_masks_blocks_sister_copying():
+    from metazoangpn.training.mask import make_clean_query_masks
+
+    torch.manual_seed(0)
+    b, l, n = 4, 64, 8
+    # Species 0 & 1 are tight sisters (dist=0.01); species 2..7 are distant (>= 0.5)
+    pw = torch.full((n, n), 0.8)
+    pw.fill_diagonal_(0.0)
+    pw[0, 1] = pw[1, 0] = 0.01
+    tokens = torch.randint(1, 5, (b, l, n))
+
+    # Run several draws until species 0 or 1 is selected as a query
+    saw_sister_block = False
+    for _ in range(30):
+        inputs, labels, weight, present = make_clean_query_masks(
+            tokens, pw, query_k=2, token_prob=0.25, min_dist=0.05
+        )
+        assert inputs.shape == tokens.shape
+        assert present.all()
+        assert (labels[weight == 0] == -100).all()
+        # Any supervised position on species 0 must also mask sister species 1 in inputs (and vice versa)
+        m0 = labels[:, :, 0] != -100
+        m1 = labels[:, :, 1] != -100
+        if m0.any():
+            assert (inputs[:, :, 1][m0] == 5).all()
+            assert not m1.any()  # sisters must never both be chosen as queries
+            saw_sister_block = True
+        if m1.any():
+            assert (inputs[:, :, 0][m1] == 5).all()
+            assert not m0.any()
+            saw_sister_block = True
+    assert saw_sister_block
+
+
+def test_compute_species_stats_from_counts():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "compute_species_stats", Path(__file__).resolve().parents[1] / "scripts" / "compute_species_stats.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Uniform sequence: GC=0.5, CpG O/E=1.0, all 16 dinucs=1/16
+    bc = np.array([100, 100, 100, 100], dtype=np.int64)
+    dc = np.full(16, 25, dtype=np.int64)
+    v = mod.stats_from_counts(bc, dc)
+    assert v.shape == (18,) and v.dtype == np.float32
+    assert np.isclose(v[0], 0.5)
+    assert np.isclose(v[1], 1.0)
+    assert np.isclose(v[2:].sum(), 1.0)
+
+    # Strong CpG depletion (like mammals): P(CG)=0.01, P(C)=P(G)=0.25 -> CpG O/E = 0.16
+    dc_dep = np.full(16, 66, dtype=np.int64)
+    dc_dep[6] = 10
+    v_dep = mod.stats_from_counts(bc, dc_dep)
+    assert v_dep[1] < 0.2
+
+

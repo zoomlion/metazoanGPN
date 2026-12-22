@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+import time
 
 import numpy as np
 import pandas as pd
@@ -21,6 +23,10 @@ from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
+COMP_LUT = np.array([0, 4, 3, 2, 1, 5], dtype=np.int64)
+BASE_LUT = np.zeros(256, dtype=np.int64)
+for _ch, _tok in ((b"A", 1), (b"a", 1), (b"C", 2), (b"c", 2), (b"G", 3), (b"g", 3), (b"T", 4), (b"t", 4)):
+    BASE_LUT[_ch[0]] = _tok
 _STARTS: dict[str, list[int]] = {}
 
 
@@ -131,22 +137,32 @@ def main() -> None:
             position = species_index.get(name)
             if position is None:
                 continue
-            matrix[:, position] = tokenizer(
-                np.frombuffer(sequence.upper().encode("ascii"), dtype="S1")
-            )
+            raw = np.frombuffer(sequence.encode("ascii", "replace"), dtype=np.uint8)
+            matrix[: raw.size, position] = BASE_LUT[raw]
         return matrix
 
-    for start in range(0, len(variants), args.batch):
-        batch = variants.iloc[start : start + args.batch]
+    t0 = time.time()
+    n_var = len(variants)
+    chrom_col = variants["chrom"].astype(str).tolist()
+    pos_col = variants["pos"].to_numpy(dtype=np.int64).tolist()
+    ref_col = variants["ref"].astype(str).str.upper().tolist()
+    alt_col = variants["alt"].astype(str).str.upper().tolist()
+    comp_table = torch.tensor(COMP_LUT, dtype=torch.long, device=args.device)
+    use_cuda = args.device.startswith("cuda") and torch.cuda.is_available()
+    amp_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else nullcontext()
+
+    for start in range(0, n_var, args.batch):
+        end = min(start + args.batch, n_var)
         matrices = np.full(
-            (len(batch), args.window, len(species)), GAP, dtype=np.int64
+            (end - start, args.window, len(species)), GAP, dtype=np.int64
         )
         refs, alts, matches, elements = [], [], [], []
-        for row_index, (_, row) in enumerate(batch.iterrows()):
-            chrom = str(row["chrom"])
-            pos0 = int(row["pos"]) - 1
-            ref = str(row["ref"]).upper()
-            alt = str(row["alt"]).upper()
+        for row_index in range(end - start):
+            vi = start + row_index
+            chrom = chrom_col[vi]
+            pos0 = pos_col[vi] - 1
+            ref = ref_col[vi]
+            alt = alt_col[vi]
             hit = find_element(index, chrom, pos0)
             refs.append(ref); alts.append(alt)
             if hit is None:
@@ -163,34 +179,32 @@ def main() -> None:
             matches.append(tokenizer.vocab[base_id] == ref)
             elements.append(offset)
 
-        tokens = torch.from_numpy(matrices).to(args.device)
+        tokens = torch.from_numpy(matrices).to(args.device, non_blocking=True)
         present = (tokens != GAP).any(dim=1)
         inp = tokens.clone()
         inp[:, half, query] = MASK_ID
-        with torch.no_grad():
+        inp_r = comp_table[inp.flip(1)]
+        with torch.inference_mode(), amp_ctx:
             logits_f = model(inp, pairwise, present, dist_scale=dist_scale)
-            logits_r = model(revcomp_tokens(inp), pairwise, present, dist_scale=dist_scale)
+            logits_r = model(inp_r, pairwise, present, dist_scale=dist_scale)
         ref_ids = torch.tensor([vocab_index.get(r, GAP) for r in refs], device=args.device)
         alt_ids = torch.tensor([vocab_index.get(a, GAP) for a in alts], device=args.device)
-        rev_ref = torch.tensor(
-            [COMPLEMENT[int(i)] for i in ref_ids.tolist()], device=args.device
-        )
-        rev_alt = torch.tensor(
-            [COMPLEMENT[int(i)] for i in alt_ids.tolist()], device=args.device
-        )
-        rows = torch.arange(len(batch), device=args.device)
-        f = logits_f[rows, half, query]
-        r = logits_r[rows, args.window - 1 - half, query]
+        rev_ref = comp_table[ref_ids]
+        rev_alt = comp_table[alt_ids]
+        rows = torch.arange(end - start, device=args.device)
+        f = logits_f[rows, half, query].float()
+        r = logits_r[rows, args.window - 1 - half, query].float()
         scores = (
             (f.gather(1, alt_ids[:, None]).squeeze(1) - f.gather(1, ref_ids[:, None]).squeeze(1))
             + (r.gather(1, rev_alt[:, None]).squeeze(1) - r.gather(1, rev_ref[:, None]).squeeze(1))
-        ) / 2
+        ) * 0.5
         scores = scores.cpu().numpy()
-        for position in range(len(batch)):
+        for position in range(end - start):
+            vi = start + position
             records.append(
                 {
-                    "chrom": batch.iloc[position]["chrom"],
-                    "pos": int(batch.iloc[position]["pos"]),
+                    "chrom": chrom_col[vi],
+                    "pos": int(pos_col[vi]),
                     "ref": refs[position],
                     "alt": alts[position],
                     "score": float(scores[position]),
@@ -198,10 +212,10 @@ def main() -> None:
                     "element_id": elements[position],
                 }
             )
-        print(f"  {min(start + args.batch, len(variants))}/{len(variants)}", flush=True)
+        print(f"  {end}/{n_var}", flush=True)
 
     pd.DataFrame(records).to_parquet(args.out)
-    print(f"wrote {args.out}")
+    print(f"wrote {args.out}  total_sec={time.time() - t0:.1f}")
 
 
 if __name__ == "__main__":

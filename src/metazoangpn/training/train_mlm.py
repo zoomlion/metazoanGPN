@@ -21,6 +21,24 @@ from metazoangpn.models.axial import AxialMSA, DEFAULT_DIST_SCALE, GAP, VOCAB
 from metazoangpn.training.mask import make_masks
 
 
+class ResumableDistributedSampler(DistributedSampler):
+    """DistributedSampler with a one-shot per-rank sample offset for exact resume."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.start_offset = 0
+
+    def set_start_offset(self, offset: int) -> None:
+        self.start_offset = max(0, int(offset))
+
+    def __iter__(self):
+        indices = list(super().__iter__())
+        if self.start_offset > 0:
+            indices = indices[self.start_offset :]
+            self.start_offset = 0
+        return iter(indices)
+
+
 class WindowDataset(Dataset):
     """Windows plus a per-window domain tag (0 = CNE, 1 = exon).
 
@@ -251,40 +269,49 @@ def evaluate(
     exon_sum = exon_w = 0.0
     tot_sum = tot_w = 0.0
 
-    with torch.random.fork_rng(devices=rng_devices):
-        torch.manual_seed(0)
-        if device.type == "cuda":
-            torch.cuda.manual_seed_all(0)
-        for i, batch in enumerate(val_loader):
-            if i >= args.val_batches:
-                break
-            tokens = batch["tokens"].to(device, non_blocking=True).long()
-            domain = batch["domain"].to(device, non_blocking=True)
-            inputs, labels, weight, present = make_masks(
-                tokens, args.full_col_prob, args.token_prob,
-                neighbors=neighbors, block_prob=args.block_prob,
-                clades=clades, clade_prob=args.clade_prob,
-                clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
-                col_weight=args.col_weight, col_exp=args.col_exp,
-                col_floor=args.col_floor, col_cov_k=args.col_cov_k,
-            )
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                hidden = model(inputs, pairwise, present, dist_scale=dist_scale, return_hidden=True)
-                m = weight > 0
-                logits_m = model.head(model.norm(hidden[m]))
-            loss_u = F.cross_entropy(
-                logits_m.float(), labels[m], reduction="none", ignore_index=-100
-            )
-            weight_m = weight[m].float()
-            is_exon_m = (domain == 1)[:, None, None].expand_as(weight)[m]
-            wc = weight_m * (~is_exon_m)
-            we = weight_m * is_exon_m
-            cne_sum += float((loss_u * wc).sum().item())
-            cne_w += float(wc.sum().item())
-            exon_sum += float((loss_u * we).sum().item())
-            exon_w += float(we.sum().item())
-            tot_sum += float((loss_u * weight_m).sum().item())
-            tot_w += float(weight_m.sum().item())
+    target = getattr(model, "module", model)
+    eager_fh = getattr(target, "_eager_forward_hidden", None)
+    compiled_fh = target.forward_hidden if eager_fh is not None else None
+    if eager_fh is not None:
+        # Use eager backbone on full N so validation never triggers recompilation.
+        target.forward_hidden = eager_fh
+    try:
+        with torch.random.fork_rng(devices=rng_devices):
+            torch.manual_seed(0)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(0)
+            for i, batch in enumerate(val_loader):
+                if i >= args.val_batches:
+                    break
+                tokens = batch["tokens"].to(device, non_blocking=True).long()
+                domain = batch["domain"].to(device, non_blocking=True)
+                inputs, labels, weight, present = make_masks(
+                    tokens, args.full_col_prob, args.token_prob,
+                    neighbors=neighbors, block_prob=args.block_prob,
+                    clades=clades, clade_prob=args.clade_prob,
+                    clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
+                    col_weight=args.col_weight, col_exp=args.col_exp,
+                    col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                )
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    m = weight > 0
+                    logits_m = model(inputs, pairwise, present, dist_scale=dist_scale, mask_sel=m)
+                loss_u = F.cross_entropy(
+                    logits_m.float(), labels[m], reduction="none", ignore_index=-100
+                )
+                weight_m = weight[m].float()
+                is_exon_m = (domain == 1)[:, None, None].expand_as(weight)[m]
+                wc = weight_m * (~is_exon_m)
+                we = weight_m * is_exon_m
+                cne_sum += float((loss_u * wc).sum().item())
+                cne_w += float(wc.sum().item())
+                exon_sum += float((loss_u * we).sum().item())
+                exon_w += float(we.sum().item())
+                tot_sum += float((loss_u * weight_m).sum().item())
+                tot_w += float(weight_m.sum().item())
+    finally:
+        if compiled_fh is not None:
+            target.forward_hidden = compiled_fh
 
     if was_training:
         model.train()
@@ -307,6 +334,8 @@ def save_resume_checkpoint(
     best_val: float,
     windows_seen: int,
     fps_cursor: int,
+    cne_step_in_epoch: int = 0,
+    exon_step_in_epoch: int = 0,
 ) -> None:
     """Save full resumable training state (kept separate from pure-weight ``best.pt``)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,11 +347,11 @@ def save_resume_checkpoint(
             "step": int(step),
             "cne_epoch": int(cne_epoch),
             "exon_epoch": int(exon_epoch),
+            "cne_step_in_epoch": int(cne_step_in_epoch),
+            "exon_step_in_epoch": int(exon_step_in_epoch),
             "best_val": float(best_val),
             "windows_seen": int(windows_seen),
             "fps_cursor": int(fps_cursor),
-            "rng_cpu": torch.get_rng_state(),
-            "rng_cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
         },
         tmp,
     )
@@ -333,8 +362,10 @@ def load_resume_checkpoint(
     path: Path,
     model_module: nn.Module,
     optimizer: torch.optim.Optimizer,
+    rank: int = 0,
+    seed: int = 0,
 ) -> dict:
-    """Restore full resumable training state saved by ``save_resume_checkpoint``."""
+    """Restore full resumable training state with distinct per-rank RNG phases."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(ckpt, dict) or "optimizer" not in ckpt:
         raise ValueError(
@@ -342,10 +373,11 @@ def load_resume_checkpoint(
         )
     model_module.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
-    if ckpt.get("rng_cpu") is not None:
-        torch.set_rng_state(ckpt["rng_cpu"])
-    if ckpt.get("rng_cuda") is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state(ckpt["rng_cuda"])
+    next_step = int(ckpt["step"]) + 1
+    phase_seed = int(seed) + next_step * 9973 + int(rank)
+    torch.manual_seed(phase_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(phase_seed)
     return ckpt
 
 
@@ -404,6 +436,8 @@ def main() -> None:
                         help="torch.compile the model (about 1.5x faster on a 3090)")
     parser.add_argument("--resume", type=Path, default=None,
                         help="path to last.pt saved by --save-every to resume training")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="base RNG seed (used for per-rank phase reset on --resume)")
     parser.add_argument("--val-every", type=int, default=5000,
                         help="run deterministic validation every N steps (0 = off)")
     parser.add_argument("--val-batches", type=int, default=128,
@@ -486,18 +520,18 @@ def main() -> None:
             )
 
     if dual_stream:
-        sampler = DistributedSampler(dataset, shuffle=True, drop_last=True)
+        sampler = ResumableDistributedSampler(dataset, shuffle=True, drop_last=True)
         loader = DataLoader(
             dataset, batch_size=n_cne, sampler=sampler, num_workers=2,
             pin_memory=True, drop_last=True, persistent_workers=True,
         )
-        exon_sampler = DistributedSampler(exon_dataset, shuffle=True, drop_last=True)
+        exon_sampler = ResumableDistributedSampler(exon_dataset, shuffle=True, drop_last=True)
         exon_loader = DataLoader(
             exon_dataset, batch_size=n_exon, sampler=exon_sampler, num_workers=2,
             pin_memory=True, drop_last=True, persistent_workers=True,
         )
     else:
-        sampler = DistributedSampler(dataset, shuffle=True, drop_last=True)
+        sampler = ResumableDistributedSampler(dataset, shuffle=True, drop_last=True)
         loader = DataLoader(
             dataset, batch_size=args.batch, sampler=sampler, num_workers=4,
             pin_memory=True, drop_last=True, persistent_workers=True,
@@ -531,15 +565,15 @@ def main() -> None:
             flush=True,
         )
 
-    model = AxialMSA(n_species, dataset.windows.shape[1], dim=args.dim,
-                     heads=args.heads, layers=args.layers).to(device)
+    raw_model = AxialMSA(n_species, dataset.windows.shape[1], dim=args.dim,
+                         heads=args.heads, layers=args.layers).to(device)
     if args.compile:
         torch.set_float32_matmul_precision("high")
-    model = nn.parallel.DistributedDataParallel(model, device_ids=[local_rank])
-    if args.compile:
-        # Use default Inductor fusion mode so grad_accum > 1 never trips CUDAGraph buffer reuse.
+        # Compile only the statically shaped backbone so norm/head stay inside DDP.forward.
         compile_mode = "reduce-overhead" if args.grad_accum <= 1 else "default"
-        model.module = torch.compile(model.module, mode=compile_mode)
+        raw_model._eager_forward_hidden = raw_model.forward_hidden
+        raw_model.forward_hidden = torch.compile(raw_model.forward_hidden, mode=compile_mode)
+    model = nn.parallel.DistributedDataParallel(raw_model, device_ids=[local_rank])
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=0.01, fused=torch.cuda.is_available()
@@ -559,24 +593,31 @@ def main() -> None:
     best_val = float("inf")
     step = 0
     cne_epoch = exon_epoch = 0
+    cne_step_in_epoch = exon_step_in_epoch = 0
     windows_seen = 0
     fps_cursor = 0
 
     if args.resume is not None:
-        ckpt = load_resume_checkpoint(args.resume, unwrap(model), optimizer)
+        ckpt = load_resume_checkpoint(
+            args.resume, unwrap(model), optimizer, rank=rank, seed=args.seed
+        )
         step = int(ckpt["step"]) + 1
         cne_epoch = int(ckpt.get("cne_epoch", 0))
         exon_epoch = int(ckpt.get("exon_epoch", 0))
+        cne_step_in_epoch = int(ckpt.get("cne_step_in_epoch", 0))
+        exon_step_in_epoch = int(ckpt.get("exon_step_in_epoch", 0))
         best_val = float(ckpt.get("best_val", float("inf")))
         windows_seen = int(ckpt.get("windows_seen", 0))
         fps_cursor = int(ckpt.get("fps_cursor", 0))
         sampler.set_epoch(cne_epoch)
+        sampler.set_start_offset(cne_step_in_epoch * n_cne)
         if exon_sampler is not None:
             exon_sampler.set_epoch(exon_epoch)
+            exon_sampler.set_start_offset(exon_step_in_epoch * n_exon)
         if rank == 0:
             print(
-                f"resumed from {args.resume} at step={step} cne_ep={cne_epoch} "
-                f"exon_ep={exon_epoch} best_val={best_val:.4f}",
+                f"resumed from {args.resume} at step={step} cne_ep={cne_epoch} (+{cne_step_in_epoch}) "
+                f"exon_ep={exon_epoch} (+{exon_step_in_epoch}) best_val={best_val:.4f}",
                 flush=True,
             )
 
@@ -615,17 +656,21 @@ def main() -> None:
                 batch = next(it)
             except StopIteration:
                 cne_epoch += 1
+                cne_step_in_epoch = 0
                 sampler.set_epoch(cne_epoch)
                 it = iter(loader)
                 batch = next(it)
+            cne_step_in_epoch += 1
             if dual_stream:
                 try:
                     ebatch = next(exon_it)
                 except StopIteration:
                     exon_epoch += 1
+                    exon_step_in_epoch = 0
                     exon_sampler.set_epoch(exon_epoch)
                     exon_it = iter(exon_loader)
                     ebatch = next(exon_it)
+                exon_step_in_epoch += 1
                 batch = {
                     "tokens": torch.cat([batch["tokens"], ebatch["tokens"]], dim=0),
                     "domain": torch.cat([batch["domain"], ebatch["domain"]], dim=0),
@@ -667,11 +712,9 @@ def main() -> None:
             sync_ctx = model.no_sync() if accum_idx < args.grad_accum - 1 else nullcontext()
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    hidden = model(inputs, pw_step, present, dist_scale=dist_scale, return_hidden=True)
-                    # Run norm + head + fp32 CE only on masked positions (~15% of tokens).
+                    # Run norm + head + fp32 CE only on masked positions (~15%) inside DDP.forward.
                     m = weight > 0
-                    raw = unwrap(model)
-                    logits_m = raw.head(raw.norm(hidden[m]))
+                    logits_m = model(inputs, pw_step, present, dist_scale=dist_scale, mask_sel=m)
                     labels_m = labels[m]
                     weight_m = weight[m]
                     dom_m = domain[:, None, None].expand_as(weight)[m] if domain is not None else None
@@ -711,6 +754,7 @@ def main() -> None:
             save_resume_checkpoint(
                 args.out / "last.pt", unwrap(model), optimizer,
                 step, cne_epoch, exon_epoch, best_val, windows_seen, fps_cursor,
+                cne_step_in_epoch=cne_step_in_epoch, exon_step_in_epoch=exon_step_in_epoch,
             )
         if rank == 0 and step % args.log_every == 0:
             step_loss = float(step_loss_t.item())
@@ -735,6 +779,7 @@ def main() -> None:
         save_resume_checkpoint(
             args.out / "last.pt", unwrap(model), optimizer,
             max(0, step - 1), cne_epoch, exon_epoch, best_val, windows_seen, fps_cursor,
+            cne_step_in_epoch=cne_step_in_epoch, exon_step_in_epoch=exon_step_in_epoch,
         )
         (args.out / "config.json").write_text(json.dumps(vars(args), indent=2, default=str))
         print("saved", args.out / "model.pt", f"(best_val={best_val:.4f})", flush=True)

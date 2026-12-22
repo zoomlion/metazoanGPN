@@ -230,12 +230,18 @@ def main() -> None:
         present = (tokens != GAP).any(dim=1)
         inp = tokens.clone()
         inp[:, half, query] = MASK_ID
+        # Pad the trailing partial batch under --compile so shape stays fixed at 2 * args.batch.
+        b_eff = args.batch if (args.compile and b < args.batch) else b
+        if b_eff != b:
+            pad = b_eff - b
+            inp = torch.nn.functional.pad(inp, (0, 0, 0, 0, 0, pad), value=GAP)
+            present = torch.nn.functional.pad(present, (0, 0, 0, pad), value=False)
         inp_r = comp_table[inp.flip(1)]
         inp_both = torch.cat([inp, inp_r], dim=0)
         present_both = torch.cat([present, present], dim=0)
-        pos_both = torch.empty(2 * b, dtype=torch.long, device=args.device)
-        pos_both[:b] = half
-        pos_both[b:] = rev_half
+        pos_both = torch.empty(2 * b_eff, dtype=torch.long, device=args.device)
+        pos_both[:b_eff] = half
+        pos_both[b_eff:] = rev_half
         with torch.inference_mode(), amp_ctx:
             logits_both = model(
                 inp_both,
@@ -248,7 +254,7 @@ def main() -> None:
             )
         logits_both = logits_both.float()
         f = logits_both[:b]
-        r = logits_both[b:]
+        r = logits_both[b_eff : b_eff + b]
         ref_ids = torch.tensor([vocab_index.get(r_, GAP) for r_ in refs], device=args.device)
         alt_ids = torch.tensor([vocab_index.get(a_, GAP) for a_ in alts], device=args.device)
         rev_ref = comp_table[ref_ids]

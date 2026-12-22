@@ -300,14 +300,17 @@ class AxialMSA(nn.Module):
         *,
         legacy_eye_mask: bool = False,
         return_hidden: bool = False,
+        mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | int | None = None,
         query_species: torch.Tensor | int | None = None,
     ) -> torch.Tensor:
         """Forward pass.
 
         - Default: returns full logits ``(B, L, N, V)``.
-        - ``return_hidden=True``: returns pre-norm hidden states ``(B, L, N, D)``
-          so training can apply ``norm + head`` only on masked positions.
+        - ``return_hidden=True``: returns pre-norm hidden states ``(B, L, N, D)``.
+        - ``mask_sel``: boolean tensor ``(B, L, N)``; applies ``norm + head`` only
+          on selected positions and returns ``(K, V)`` inside ``DDP.forward``
+          while keeping ``forward_hidden`` statically shaped for ``torch.compile``.
         - ``query_pos`` & ``query_species``: slices the target coordinate per
           batch item before ``norm + head`` and returns ``(B, V)`` (for VEP).
         """
@@ -316,6 +319,8 @@ class AxialMSA(nn.Module):
         )
         if return_hidden:
             return h
+        if mask_sel is not None:
+            return self.head(self.norm(h[mask_sel]))  # (K, V)
         if query_pos is not None and query_species is not None:
             b = h.shape[0]
             if isinstance(query_pos, int) and isinstance(query_species, int):

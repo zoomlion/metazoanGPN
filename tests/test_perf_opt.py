@@ -79,6 +79,19 @@ def test_axial_masked_hidden_and_query_slice_equivalence():
         sel_scalar = model(tokens, dist, present, dist_scale=1.0, query_pos=8, query_species=1)
         assert torch.allclose(sel_scalar, full[:, 8, 1], atol=1e-5, rtol=1e-5)
 
+        # mask_sel inside AxialMSA.forward (keeps norm+head inside DDP.forward)
+        sel_m = model(tokens, dist, present, dist_scale=1.0, mask_sel=m)
+        assert torch.allclose(sel_m, full[m], atol=1e-5, rtol=1e-5)
+
+        # Trailing partial batch padded on dim 0 must yield identical logits on valid rows.
+        pad = 5
+        tok_pad = torch.nn.functional.pad(tokens, (0, 0, 0, 0, 0, pad), value=GAP)
+        pres_pad = torch.nn.functional.pad(present, (0, 0, 0, pad), value=False)
+        pos_pad = torch.nn.functional.pad(pos_t, (0, pad), value=0)
+        sp_pad = torch.nn.functional.pad(sp_t, (0, pad), value=0)
+        sel_pad = model(tok_pad, dist, pres_pad, dist_scale=1.0, query_pos=pos_pad, query_species=sp_pad)
+        assert torch.allclose(sel_pad[:b], expected, atol=1e-5, rtol=1e-5)
+
 
 def test_compute_domain_loss_branchless_empty_domain():
     torch.manual_seed(0)
@@ -145,15 +158,43 @@ def test_fps_table_diversity_and_resume_roundtrip(tmp_path):
     save_resume_checkpoint(
         ckpt_path, model, opt,
         step=42, cne_epoch=2, exon_epoch=3, best_val=0.456, windows_seen=1234, fps_cursor=77,
+        cne_step_in_epoch=19, exon_step_in_epoch=11,
     )
     model2 = AxialMSA(4, 8, dim=16, heads=4, layers=1, ffn=32)
     opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
-    meta = load_resume_checkpoint(ckpt_path, model2, opt2)
+    meta = load_resume_checkpoint(ckpt_path, model2, opt2, rank=0, seed=0)
+    r0 = torch.rand(8)
+    load_resume_checkpoint(ckpt_path, model2, opt2, rank=1, seed=0)
+    r1 = torch.rand(8)
+    assert not torch.equal(r0, r1)  # per-rank RNG phase must differ after DDP resume
     assert meta["step"] == 42 and meta["cne_epoch"] == 2 and meta["exon_epoch"] == 3
+    assert meta["cne_step_in_epoch"] == 19 and meta["exon_step_in_epoch"] == 11
     assert meta["best_val"] == 0.456 and meta["windows_seen"] == 1234 and meta["fps_cursor"] == 77
     for k, v in model.state_dict().items():
         assert torch.equal(v, model2.state_dict()[k])
     assert len(opt2.state) == len(opt.state)
+
+
+def test_resumable_distributed_sampler_mid_epoch():
+    from metazoangpn.training.train_mlm import ResumableDistributedSampler
+
+    ds = list(range(40))
+    s_full = ResumableDistributedSampler(ds, num_replicas=2, rank=0, shuffle=True, seed=0, drop_last=True)
+    s_full.set_epoch(3)
+    full_order = list(s_full)
+    assert len(full_order) == 20
+
+    s_res = ResumableDistributedSampler(ds, num_replicas=2, rank=0, shuffle=True, seed=0, drop_last=True)
+    s_res.set_epoch(3)
+    s_res.set_start_offset(8)
+    tail = list(s_res)
+    assert tail == full_order[8:]
+
+    # Offset must be one-shot so the next epoch starts at 0.
+    s_res.set_epoch(4)
+    s_next = ResumableDistributedSampler(ds, num_replicas=2, rank=0, shuffle=True, seed=0, drop_last=True)
+    s_next.set_epoch(4)
+    assert list(s_res) == list(s_next)
 
 
 def test_chunk_interleaved_sharding():

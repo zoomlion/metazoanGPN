@@ -20,7 +20,7 @@ import math
 
 import torch
 
-from metazoangpn.models.axial import GAP, MASK_ID
+from metazoangpn.models.axial import GAP, MASK_ID, build_deadzone_mask
 
 
 def make_masks(
@@ -37,6 +37,8 @@ def make_masks(
     col_exp: float = 3.0,
     col_floor: float = 0.1,
     col_cov_k: float = 4.0,
+    pairwise: torch.Tensor | None = None,
+    deadzone_tau: float = 0.0,
 ):
     """tokens (B, L, N) -> masked tokens, labels, weights, present."""
     batch, length, n_species = tokens.shape
@@ -104,8 +106,16 @@ def make_masks(
 
     labels = tokens.clone()
     labels[~masked] = -100
+    input_mask = masked
+    if pairwise is not None and deadzone_tau > 0.0:
+        # Synchronously mask close relatives (inside adaptive deadzone tau_i)
+        # in inputs only to block cross-layer two-hop leakage while keeping
+        # the loss budget strictly on the drawn masked tokens.
+        sisters = ~build_deadzone_mask(pairwise.to(device), deadzone_tau)[0]  # (N, N) bool
+        sister_hit = (masked.float() @ sisters.float()) > 0
+        input_mask = masked | (sister_hit & (tokens != GAP))
     inputs = tokens.clone()
-    inputs[masked] = MASK_ID
+    inputs[input_mask] = MASK_ID
 
     # ---- column conservation weight ------------------------------------
     # H is the normalised base entropy of a column over the species that have a
@@ -163,6 +173,7 @@ def make_clean_query_masks(
     col_exp: float = 3.0,
     col_floor: float = 0.1,
     col_cov_k: float = 4.0,
+    deadzone_tau: float = 0.0,
 ):
     """Clean-context multi-far-query masking aligned with VEP inference.
 
@@ -216,10 +227,14 @@ def make_clean_query_masks(
     loss_mask = torch.zeros((batch, length, n_species), dtype=torch.bool, device=device)
     loss_mask[:, :, q_idx] = q_mask
 
-    # Input mask: also mask close relatives (dist < min_dist) at the same columns
-    # so the model cannot copy answers from a near-identical sister species.
+    # Input mask: also mask close relatives (inside deadzone tau_i or < min_dist)
+    # at the same columns so the model cannot copy answers from a near-identical sister.
     input_mask = loss_mask.clone()
-    if min_dist > 0.0:
+    if deadzone_tau > 0.0:
+        sisters = ~build_deadzone_mask(pw, deadzone_tau)[0][q_idx]  # (len(chosen), N)
+        sister_hit = (q_mask.float() @ sisters.float()) > 0
+        input_mask |= sister_hit & (tokens != GAP)
+    elif min_dist > 0.0:
         # sisters: (len(chosen), N) bool
         sisters = pw[q_idx] < min_dist
         sister_hit = (q_mask.float() @ sisters.float()) > 0

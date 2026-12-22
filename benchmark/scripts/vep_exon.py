@@ -26,7 +26,14 @@ import numpy as np
 import pandas as pd
 import torch
 
-from metazoangpn.models.axial import GAP, MASK_ID, AxialMSA, resolve_dist_scale, resolve_stats_dim
+from metazoangpn.models.axial import (
+    GAP,
+    MASK_ID,
+    AxialMSA,
+    resolve_col_attention_flags,
+    resolve_dist_scale,
+    resolve_stats_dim,
+)
 
 # Tokenizer vocab: '-'=0, 'A'=1, 'C'=2, 'G'=3, 'T'=4, '?'=5
 LUT = np.zeros(256, dtype=np.int8)
@@ -212,6 +219,10 @@ def main() -> None:
                         help="use legacy LxL RowAttention eye mask for old-weight comparison")
     parser.add_argument("--dist-scale", type=float, default=None,
                         help="fixed distance scale; default: read from checkpoint config.json")
+    parser.add_argument("--mask-key-shield", action="store_true", default=None,
+                        help="shield non-self [MASK] keys; default: read from checkpoint config.json")
+    parser.add_argument("--deadzone-tau", type=float, default=None,
+                        help="adaptive close-relative deadzone tau; default: read from checkpoint config.json")
     parser.add_argument("--species-stats", type=Path, default=None,
                         help="optional (N, D) float32 npy of genomic stats (auto-loaded from phylo/ when stats_dim>0)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -242,6 +253,9 @@ def main() -> None:
         np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
     )
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+    mask_key_shield, deadzone_tau = resolve_col_attention_flags(
+        args.model, args.mask_key_shield, args.deadzone_tau
+    )
     stats_dim = resolve_stats_dim(args.model)
     species_stats_gpu = None
     if stats_dim > 0:
@@ -351,6 +365,8 @@ def main() -> None:
                     dist_scale=dist_scale,
                     legacy_eye_mask=args.legacy_eye_mask,
                     species_stats=species_stats_gpu,
+                    mask_key_shield=mask_key_shield,
+                    deadzone_tau=deadzone_tau,
                     query_pos=pos_both,
                     query_species=query,
                 )

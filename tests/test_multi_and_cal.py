@@ -252,3 +252,86 @@ def test_compute_neighbors_excludes_self_and_padded():
     assert nb[1].tolist() == [0, 2]
     assert nb[2].tolist() == [1, 0]
 
+
+def test_deadzone_mask_and_col_attention_mask_key_shield(tmp_path):
+    import json
+    import torch
+    from metazoangpn.models.axial import (
+        AxialMSA,
+        ColumnAttention,
+        MASK_ID,
+        build_deadzone_mask,
+        resolve_col_attention_flags,
+    )
+    from metazoangpn.training.mask import make_clean_query_masks, make_masks
+
+    # 1. Adaptive tau_i = min(tau, q35(off_diag))
+    pw = torch.tensor([
+        [0.0, 0.04, 0.20, 0.30, 0.40],
+        [0.04, 0.0, 0.21, 0.31, 0.41],
+        [0.20, 0.21, 0.0, 0.05, 0.06],
+        [0.30, 0.31, 0.05, 0.0, 0.07],
+        [0.40, 0.41, 0.06, 0.07, 0.0],
+    ])
+    dz = build_deadzone_mask(pw, tau=0.08, q_max=0.35)[0]
+    # For species 0: sorted off-diag = [0.04, 0.20, 0.30, 0.40], q_idx=round(3*0.35)=1 -> 0.20 -> tau_i=0.08
+    # Species 1 (0.04 < 0.08) is blocked, species 2..4 allowed.
+    assert not bool(dz[0, 1]) and bool(dz[0, 2]) and bool(dz[0, 4])
+    # For species 2: sorted off-diag = [0.05, 0.06, 0.20, 0.21], q_idx=1 -> 0.06 -> tau_i=0.06
+    # Species 3 (0.05 < 0.06) is blocked, species 4 (0.06 >= 0.06) stays allowed!
+    assert not bool(dz[2, 3]) and bool(dz[2, 4]) and bool(dz[2, 0])
+
+    # 2. Zero [MASK]-key leakage in ColumnAttention when col_key blocks masked column key j=1
+    torch.manual_seed(0)
+    b, l, n, d = 1, 4, 5, 32
+    ca = ColumnAttention(d, heads=4).eval()
+    x1 = torch.randn(b, l, n, d)
+    x2 = x1.clone()
+    x2[0, 2, 1] = torch.randn(d) * 100.0  # perturb masked key j=1 at col l=2
+    present = torch.ones(b, n, dtype=torch.bool)
+    tokens = torch.randint(1, 5, (b, l, n))
+    tokens[0, 2, 1] = MASK_ID
+    eye = torch.eye(n, dtype=torch.bool)[None, None]
+    col_key = (present[:, None, None, :] & (tokens != MASK_ID)[:, :, None, :]) | eye
+    with torch.no_grad():
+        o1 = ca(x1, pw[None], present, eye=eye, col_key=col_key)
+        o2 = ca(x2, pw[None], present, eye=eye, col_key=col_key)
+    # Species 0,2,3,4 at col 2 MUST have EXACTLY zero change from perturbing masked key j=1
+    for sp_i in (0, 2, 3, 4):
+        assert torch.allclose(o1[0, 2, sp_i], o2[0, 2, sp_i], atol=0.0)
+    # Species 1 itself still sees self (i==j), so it changes cleanly without NaN
+    assert torch.isfinite(o2).all() and not torch.allclose(o1[0, 2, 1], o2[0, 2, 1])
+
+    # 3. Full-masked column & end-to-end AxialMSA with mask_key_shield + deadzone_tau: zero NaN
+    model = AxialMSA(n, l, dim=32, heads=4, layers=2, ffn=64).eval()
+    tokens_fc = torch.randint(1, 5, (2, l, n))
+    tokens_fc[:, 1, :] = MASK_ID  # entire column 1 masked
+    pres_fc = torch.ones(2, n, dtype=torch.bool)
+    with torch.no_grad():
+        out = model(tokens_fc, pw, pres_fc, dist_scale=1.0, mask_key_shield=True, deadzone_tau=0.08)
+        ms = torch.zeros_like(tokens_fc, dtype=torch.bool)
+        ms[:, 1, 0] = True
+        out_m = model(tokens_fc, pw, pres_fc, dist_scale=1.0, mask_key_shield=True, deadzone_tau=0.08, mask_sel=ms)
+        out_q = model(tokens_fc, pw, pres_fc, dist_scale=1.0, mask_key_shield=True, deadzone_tau=0.08, query_pos=1, query_species=0)
+    assert out.shape == (2, l, n, 6) and torch.isfinite(out).all()
+    assert torch.allclose(out_m[0], out[0, 1, 0], atol=1e-5)
+    assert torch.allclose(out_q[0], out[0, 1, 0], atol=1e-5)
+
+    # 4. Synchronous sister masking in make_masks and make_clean_query_masks
+    tok_m = torch.randint(1, 5, (2, 16, n))
+    inp_m, lab_m, w_m, _ = make_masks(tok_m, 0.0, 0.2, pairwise=pw, deadzone_tau=0.08)
+    # Whenever species 0 is masked in loss, close sister species 1 (d=0.04 < 0.08) must be MASK in input
+    m0 = lab_m[:, :, 0] != -100
+    assert m0.any() and (inp_m[:, :, 1][m0] == MASK_ID).all()
+    inp_q, lab_q, _, _ = make_clean_query_masks(tok_m, pw, query_k=3, token_prob=0.25, deadzone_tau=0.08)
+    assert inp_q.shape == tok_m.shape and (lab_q != -100).any()
+
+    # 5. resolve_col_attention_flags reads config.json and defaults safely for legacy models
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_bytes(b"")
+    assert resolve_col_attention_flags(ckpt) == (False, 0.0)
+    (tmp_path / "config.json").write_text(json.dumps({"mask_key_shield": True, "deadzone_tau": 0.08}))
+    assert resolve_col_attention_flags(ckpt) == (True, 0.08)
+    assert resolve_col_attention_flags(ckpt, mask_key_shield=False, deadzone_tau=0.0) == (False, 0.0)
+
+

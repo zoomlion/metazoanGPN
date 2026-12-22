@@ -19,7 +19,15 @@ import pandas as pd
 import torch
 
 from gpn.data import Tokenizer  # noqa: E402
-from metazoangpn.models.axial import AxialMSA, GAP, MASK_ID, VOCAB, resolve_dist_scale, resolve_stats_dim  # noqa: E402
+from metazoangpn.models.axial import (  # noqa: E402
+    AxialMSA,
+    GAP,
+    MASK_ID,
+    VOCAB,
+    resolve_col_attention_flags,
+    resolve_dist_scale,
+    resolve_stats_dim,
+)
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
@@ -138,6 +146,10 @@ def main() -> None:
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--ffn", type=int, default=2048)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--mask-key-shield", action="store_true", default=None,
+                        help="shield non-self [MASK] keys; default: read from checkpoint config.json")
+    parser.add_argument("--deadzone-tau", type=float, default=None,
+                        help="adaptive close-relative deadzone tau; default: read from checkpoint config.json")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -159,6 +171,9 @@ def main() -> None:
     )
 
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+    mask_key_shield, deadzone_tau = resolve_col_attention_flags(
+        args.model, args.mask_key_shield, args.deadzone_tau
+    )
     stats_dim = resolve_stats_dim(args.model)
     species_stats_gpu = None
     if stats_dim > 0:
@@ -273,6 +288,8 @@ def main() -> None:
                 dist_scale=dist_scale,
                 legacy_eye_mask=args.legacy_eye_mask,
                 species_stats=species_stats_gpu,
+                mask_key_shield=mask_key_shield,
+                deadzone_tau=deadzone_tau,
                 query_pos=pos_both,
                 query_species=query,
             )

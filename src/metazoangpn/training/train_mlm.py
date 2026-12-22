@@ -309,6 +309,8 @@ def evaluate(
                     break
                 tokens = batch["tokens"].to(device, non_blocking=True).long()
                 domain = batch["domain"].to(device, non_blocking=True)
+                deadzone_tau = float(getattr(args, "deadzone_tau", 0.0))
+                mask_key_shield = bool(getattr(args, "mask_key_shield", False))
                 inputs, labels, weight, present = make_masks(
                     tokens, args.full_col_prob, args.token_prob,
                     neighbors=neighbors, block_prob=args.block_prob,
@@ -316,12 +318,16 @@ def evaluate(
                     clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
                     col_weight=args.col_weight, col_exp=args.col_exp,
                     col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                    pairwise=pairwise, deadzone_tau=deadzone_tau,
                 )
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     m = weight > 0
                     logits_m = model(
                         inputs, pairwise, present, dist_scale=dist_scale,
-                        species_stats=species_stats, mask_sel=m,
+                        species_stats=species_stats,
+                        mask_key_shield=mask_key_shield,
+                        deadzone_tau=deadzone_tau,
+                        mask_sel=m,
                     )
                 loss_u = F.cross_entropy(
                     logits_m.float(), labels[m], reduction="none", ignore_index=-100
@@ -444,6 +450,10 @@ def main() -> None:
                         help="number of mutually distant query species in clean-context mode")
     parser.add_argument("--single-query-min-dist", type=float, default=0.05,
                         help="also mask sister species closer than this distance to block copying")
+    parser.add_argument("--mask-key-shield", action="store_true",
+                        help="shield non-self [MASK] tokens from being attended to as ColumnAttention keys")
+    parser.add_argument("--deadzone-tau", type=float, default=0.0,
+                        help="adaptive close-relative deadzone tau_i=min(tau, q35(d_i)) in ColumnAttention and masking (0=off)")
     parser.add_argument("--species-stats", type=Path, default=None,
                         help="optional (N, D) float32 npy of ID-free genomic stats (GC, CpG O/E, 2-mer)")
     parser.add_argument("--stats-dropout", type=float, default=0.15,
@@ -776,10 +786,11 @@ def main() -> None:
                 inputs, labels, weight, present = make_clean_query_masks(
                     tokens, pw_step,
                     query_k=args.single_query_k,
-                    token_prob=max(args.token_prob, 0.15),
+                    token_prob=args.token_prob,
                     min_dist=args.single_query_min_dist,
                     col_weight=args.col_weight, col_exp=args.col_exp,
                     col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                    deadzone_tau=args.deadzone_tau,
                 )
             else:
                 inputs, labels, weight, present = make_masks(
@@ -789,6 +800,7 @@ def main() -> None:
                     clade_keep1_prob=args.clade_keep1_prob, clade_weight=args.clade_weight,
                     col_weight=args.col_weight, col_exp=args.col_exp,
                     col_floor=args.col_floor, col_cov_k=args.col_cov_k,
+                    pairwise=pw_step, deadzone_tau=args.deadzone_tau,
                 )
             sync_ctx = model.no_sync() if accum_idx < args.grad_accum - 1 else nullcontext()
             with sync_ctx:
@@ -797,7 +809,10 @@ def main() -> None:
                     m = weight > 0
                     logits_m = model(
                         inputs, pw_step, present, dist_scale=dist_scale,
-                        species_stats=st_step, mask_sel=m,
+                        species_stats=st_step,
+                        mask_key_shield=args.mask_key_shield,
+                        deadzone_tau=args.deadzone_tau,
+                        mask_sel=m,
                     )
                     labels_m = labels[m]
                     weight_m = weight[m]

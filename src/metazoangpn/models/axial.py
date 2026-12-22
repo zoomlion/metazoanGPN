@@ -51,6 +51,55 @@ def resolve_stats_dim(model_path: Path | None) -> int:
     return 0
 
 
+def resolve_col_attention_flags(
+    model_path: Path | None,
+    mask_key_shield: bool | None = None,
+    deadzone_tau: float | None = None,
+) -> tuple[bool, float]:
+    """Resolve ``(mask_key_shield, deadzone_tau)``: CLI > sibling ``config.json`` > defaults."""
+    shield = False
+    tau = 0.0
+    if model_path is not None:
+        cfg_path = Path(model_path).parent / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text())
+                shield = bool(cfg.get("mask_key_shield", False))
+                tau = float(cfg.get("deadzone_tau") or 0.0)
+            except Exception:
+                pass
+    if mask_key_shield is not None:
+        shield = bool(mask_key_shield)
+    if deadzone_tau is not None:
+        tau = float(deadzone_tau)
+    return shield, tau
+
+
+def build_deadzone_mask(
+    dist: torch.Tensor,
+    tau: float,
+    q_max: float = 0.35,
+) -> torch.Tensor:
+    """Adaptive phylogenetic deadzone mask ``dist >= min(tau, quantile_{q_max}(d_i))``.
+
+    Returns boolean tensor ``(B, N, N)`` where ``True`` means the key species
+    ``j`` is outside query species ``i``'s close-relative deadzone.  Uses
+    static-shape ``torch.sort`` so it stays ``torch.compile``-friendly.
+    """
+    if dist.dim() == 2:
+        dist = dist.unsqueeze(0)
+    b, n, _ = dist.shape
+    if n <= 1 or tau <= 0.0:
+        return torch.ones((b, n, n), dtype=torch.bool, device=dist.device)
+    eye = torch.eye(n, dtype=torch.bool, device=dist.device)
+    off = dist.masked_fill(eye.unsqueeze(0), float("inf"))
+    sorted_off = torch.sort(off, dim=-1).values  # (B, N, N)
+    # Pick the q_max quantile strictly among the n-1 off-diagonal distances.
+    q_idx = max(0, min(n - 2, int(round((n - 2) * float(q_max)))))
+    tau_i = sorted_off[:, :, q_idx].clamp(max=float(tau))  # (B, N)
+    return dist >= tau_i.unsqueeze(-1)
+
+
 # ---------------------------------------------------------------- model
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     first, second = x.chunk(2, dim=-1)
@@ -186,8 +235,12 @@ class ColumnAttention(nn.Module):
 
         bias = self.bias_mlp(dist_feats).permute(0, 3, 1, 2)  # (B, h, N, N)
         bias = bias + self.self_bias[None, :, None, None] * eye
-        # keep shape (B, 1, h, N, N) so SDPA broadcasts over L without materialising L copies
-        attn_mask = bias.to(q.dtype).masked_fill(~col_key, float("-inf"))[:, None]
+        if col_key.shape[1] == 1:
+            # keep shape (B, 1, h, N, N) so SDPA broadcasts over L without materialising L copies
+            attn_mask = bias.to(q.dtype).masked_fill(~col_key, float("-inf"))[:, None]
+        else:
+            # per-position MASK-key shielding: (B, L, h, N, N)
+            attn_mask = bias.to(q.dtype)[:, None].masked_fill(~col_key[:, :, None, :, :], float("-inf"))
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         out = out.permute(0, 1, 3, 2, 4).reshape(b, l, n, d)
         return self.out(out)
@@ -284,6 +337,8 @@ class AxialMSA(nn.Module):
         *,
         legacy_eye_mask: bool = False,
         species_stats: torch.Tensor | None = None,
+        mask_key_shield: bool = False,
+        deadzone_tau: float = 0.0,
     ) -> torch.Tensor:
         """Run the axial backbone with precomputed RoPE/masks/distance features.
 
@@ -303,7 +358,12 @@ class AxialMSA(nn.Module):
 
         dist_feats = build_dist_features(dist, dist_scale)
         col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
-        col_key = present[:, None, None, :].bool() | col_eye
+        allowed = present[:, None, None, :].bool()  # (B, 1, 1, N)
+        if deadzone_tau > 0.0:
+            allowed = allowed & build_deadzone_mask(dist, deadzone_tau)[:, None, :, :]
+        if mask_key_shield:
+            allowed = allowed & (tokens != MASK_ID)[:, :, None, :]  # (B, L, N, N)
+        col_key = allowed | col_eye
 
         x = self.token(tokens_bnl)  # (B, N, L, H)
         if self.stats_proj is not None and species_stats is not None:
@@ -341,6 +401,8 @@ class AxialMSA(nn.Module):
         *,
         legacy_eye_mask: bool = False,
         species_stats: torch.Tensor | None = None,
+        mask_key_shield: bool = False,
+        deadzone_tau: float = 0.0,
         return_hidden: bool = False,
         mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | int | None = None,
@@ -363,6 +425,8 @@ class AxialMSA(nn.Module):
             dist_scale=dist_scale,
             legacy_eye_mask=legacy_eye_mask,
             species_stats=species_stats,
+            mask_key_shield=mask_key_shield,
+            deadzone_tau=deadzone_tau,
         )
         if return_hidden:
             return h

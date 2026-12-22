@@ -33,6 +33,7 @@ from metazoangpn.models.axial import (
     AxialMSA,
     GAP,
     MASK_ID,
+    resolve_col_attention_flags,
     resolve_dist_scale,
     resolve_stats_dim,
 )
@@ -201,6 +202,8 @@ def score_packed_batch(
     comp_t: torch.Tensor,
     device: torch.device,
     legacy_eye_mask: bool = False,
+    mask_key_shield: bool = False,
+    deadzone_tau: float = 0.0,
 ) -> list[tuple[int, int, np.ndarray]]:
     """Score multiple spaced sites per window in one fwd+revcomp ``mask_sel`` call.
 
@@ -258,6 +261,8 @@ def score_packed_batch(
             dist_scale=dist_scale,
             legacy_eye_mask=legacy_eye_mask,
             species_stats=species_stats,
+            mask_key_shield=mask_key_shield,
+            deadzone_tau=deadzone_tau,
             mask_sel=mask_both,
         ).float()
 
@@ -283,6 +288,9 @@ def cmd_fit(args: argparse.Namespace) -> None:
     pairwise = torch.tensor(np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=device)
 
     dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+    mask_key_shield, deadzone_tau = resolve_col_attention_flags(
+        args.model, args.mask_key_shield, args.deadzone_tau
+    )
     stats_dim = resolve_stats_dim(args.model)
     st_gpu = None
     if stats_dim > 0:
@@ -372,6 +380,8 @@ def cmd_fit(args: argparse.Namespace) -> None:
         results = score_packed_batch(
             model, mats, groups, pairwise, dist_scale, st_gpu, comp_t, device,
             legacy_eye_mask=args.legacy_eye_mask,
+            mask_key_shield=mask_key_shield,
+            deadzone_tau=deadzone_tau,
         )
         for ki, r0, llr_row in results:
             for a0 in range(4):
@@ -459,6 +469,8 @@ def main() -> None:
     pf.add_argument("--layers", type=int, default=8)
     pf.add_argument("--ffn", type=int, default=2048)
     pf.add_argument("--dist-scale", type=float, default=None)
+    pf.add_argument("--mask-key-shield", action="store_true", default=None)
+    pf.add_argument("--deadzone-tau", type=float, default=None)
     pf.add_argument("--legacy-eye-mask", action="store_true")
     pf.add_argument("--seed", type=int, default=42)
     pf.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

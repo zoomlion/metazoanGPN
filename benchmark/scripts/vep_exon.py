@@ -135,6 +135,19 @@ def build_chrom_index(index: pd.DataFrame) -> tuple[dict[str, tuple], dict[int, 
     return by_chrom, stops
 
 
+def extract_5mer(seq_bytes: bytes, base_index: int) -> str:
+    """Return 5 bp ungapped context centered on ``base_index`` (empty if edge/invalid)."""
+    # Use cached/fast nongap slice from bytes directly
+    arr = np.frombuffer(seq_bytes, dtype=np.uint8)
+    nongap = arr[arr != 45]  # b'-'
+    if base_index < 2 or base_index + 2 >= nongap.size:
+        return ""
+    ctx = nongap[base_index - 2 : base_index + 3].tobytes().decode("ascii", "replace").upper()
+    if any(ch not in "ACGT" for ch in ctx):
+        return ""
+    return ctx
+
+
 def locate_fast(
     chrom: str,
     pos: int,
@@ -170,7 +183,7 @@ def locate_fast(
         col = column_for(human, base_index)
         if col is None:
             return None
-        return rows, col, human, strand
+        return rows, col, human, strand, base_index
     return None
 
 
@@ -259,6 +272,7 @@ def main() -> None:
     hit_mats: list[np.ndarray] = []
     refs_used = [""] * n_var
     alts_used = [""] * n_var
+    ctx_5mers = [""] * n_var
 
     for i, (chrom, pos, ref, alt) in enumerate(zip(chrom_col, pos_col, ref_col, alt_col)):
         if (i + 1) % 10000 == 0:
@@ -266,7 +280,7 @@ def main() -> None:
         hit = locate_fast(chrom, pos, by_chrom, stops, reader, args.query_species)
         if hit is None:
             continue
-        rows, col, human, strand = hit
+        rows, col, human, strand, base_index = hit
         if strand == "-":
             ref = COMP_CHAR.get(ref, ref)
             alt = COMP_CHAR.get(alt, alt)
@@ -289,6 +303,7 @@ def main() -> None:
         hit_mats.append(matrix)
         refs_used[i] = ref
         alts_used[i] = alt
+        ctx_5mers[i] = extract_5mer(human, base_index)
     reader.close()
 
     t_loc = time.time() - t0
@@ -368,6 +383,7 @@ def main() -> None:
     out["ref_match"] = np.isfinite(out_scores)
     out["ref_used"] = refs_used
     out["alt_used"] = alts_used
+    out["context_5mer"] = ctx_5mers
     out["orig_idx"] = sel_orig_idx
     if n_shards == 1:
         out = out.sort_values("orig_idx", kind="mergesort").drop(columns=["orig_idx"]).reset_index(drop=True)

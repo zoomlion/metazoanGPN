@@ -214,7 +214,7 @@ def main() -> None:
         matrices = np.full(
             (b, args.window, len(species)), GAP, dtype=np.int8
         )
-        refs, alts, matches, elements = [], [], [], []
+        refs, alts, matches, elements, ctx5s = [], [], [], [], []
         for row_index in range(b):
             vi = start + row_index
             chrom = chrom_col[vi]
@@ -224,7 +224,7 @@ def main() -> None:
             hit = find_element(index, chrom, pos0)
             refs.append(ref); alts.append(alt)
             if hit is None:
-                matches.append(False); elements.append(None)
+                matches.append(False); elements.append(None); ctx5s.append("")
                 continue
             start0, offset, nbytes = hit
             matrix = block_tokens(offset, nbytes)
@@ -236,6 +236,18 @@ def main() -> None:
             base_id = int(matrix[column, query]) if 0 <= column < matrix.shape[0] else GAP
             matches.append(tokenizer.vocab[base_id] == ref)
             elements.append(offset)
+            # Extract ungapped 5-mer context on query row around column
+            q_col = matrix[:, query]
+            if 0 <= column < q_col.size and q_col[column] in (1, 2, 3, 4):
+                ng_idx = int((q_col[:column] != GAP).sum())
+                ng = q_col[q_col != GAP]
+                if 2 <= ng_idx < ng.size - 2:
+                    five = ng[ng_idx - 2 : ng_idx + 3]
+                    ctx5s.append("".join(tokenizer.vocab[int(t)] for t in five) if ((five >= 1) & (five <= 4)).all() else "")
+                else:
+                    ctx5s.append("")
+            else:
+                ctx5s.append("")
 
         tokens = torch.from_numpy(matrices).to(args.device, dtype=torch.long, non_blocking=True)
         present = (tokens != GAP).any(dim=1)
@@ -287,6 +299,7 @@ def main() -> None:
                     "score": float(scores[position]),
                     "ref_match": bool(matches[position]),
                     "element_id": elements[position],
+                    "context_5mer": ctx5s[position],
                     "orig_idx": int(sel_orig_idx[vi]),
                 }
             )

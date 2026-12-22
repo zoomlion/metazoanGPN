@@ -1,0 +1,202 @@
+"""Unit tests for multi-panel scheduling, 5-mer calibration, and score fusion."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+from metazoangpn.data.panels import compute_panel_probs
+from metazoangpn.training.train_multi import lr_schedule_value
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, rel_path: str):
+    path = ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_compute_panel_probs_power_law():
+    probs = compute_panel_probs([2_420_000, 1_910_000, 1_630_000], alpha=0.7)
+    assert np.isclose(probs.sum(), 1.0)
+    assert probs[0] > probs[1] > probs[2]
+    assert abs(probs[0] - 0.382) < 0.02
+    assert abs(probs[1] - 0.324) < 0.02
+    assert abs(probs[2] - 0.294) < 0.02
+    # Weighted override
+    probs_w = compute_panel_probs([100, 100], alpha=0.7, weights=[3.0, 1.0])
+    assert np.allclose(probs_w, [0.75, 0.25])
+
+
+def test_lr_schedule_wsd_and_cosine():
+    base_lr = 3e-4
+    total = 1000
+    warmup = 100
+    # WSD plateau from warmup up to decay_start=850
+    assert math.isclose(lr_schedule_value(0, total, base_lr, warmup, "wsd", 0.15, 0.1), 0.0)
+    assert math.isclose(lr_schedule_value(50, total, base_lr, warmup, "wsd", 0.15, 0.1), base_lr * 0.5)
+    assert math.isclose(lr_schedule_value(100, total, base_lr, warmup, "wsd", 0.15, 0.1), base_lr)
+    assert math.isclose(lr_schedule_value(849, total, base_lr, warmup, "wsd", 0.15, 0.1), base_lr)
+    assert math.isclose(lr_schedule_value(850, total, base_lr, warmup, "wsd", 0.15, 0.1), base_lr)
+    mid_decay = lr_schedule_value(925, total, base_lr, warmup, "wsd", 0.15, 0.1)
+    assert base_lr * 0.1 < mid_decay < base_lr
+    assert math.isclose(lr_schedule_value(1000, total, base_lr, warmup, "wsd", 0.15, 0.1), base_lr * 0.1)
+
+    # Cosine decays continuously after warmup
+    c_mid = lr_schedule_value(550, total, base_lr, warmup, "cosine", 0.15, 0.1)
+    assert math.isclose(c_mid, base_lr * 0.55, rel_tol=1e-6)
+    assert math.isclose(lr_schedule_value(1000, total, base_lr, warmup, "cosine", 0.15, 0.1), base_lr * 0.1)
+
+
+def test_calibrate_vep_shrink_and_apply():
+    cal = _load_module("calibrate_vep_mod", "scripts/calibrate_vep.py")
+    k_acgta = cal.encode_5mer("ACGTA")
+    k_tacgt = cal.encode_5mer("TACGT")  # rc(ACGTA)
+    k_ccgtt = cal.encode_5mer("ATGTT")  # different 3-mer (TGT vs CGT)
+    assert k_acgta >= 0 and k_ccgtt >= 0
+    assert cal.rc_5mer_index(k_acgta) == k_tacgt
+    assert cal.encode_5mer("ACNT") == -1
+    assert cal.encode_5mer("ACNTA") == -1
+
+    # Spacing packer keeps all pairs >= 6 bp apart
+    groups = cal.pack_sites_by_spacing([(10, 0, k_acgta, 2), (12, 1, k_ccgtt, 2), (16, 2, k_acgta, 2), (20, 3, k_ccgtt, 2)], min_spacing=6)
+    assert len(groups) == 2
+    for g in groups:
+        cols = [x[0] for x in g]
+        for i in range(len(cols)):
+            for j in range(i + 1, len(cols)):
+                assert abs(cols[i] - cols[j]) >= 6
+
+    sum_llr = np.zeros((1024, 4), dtype=np.float64)
+    counts = np.zeros((1024, 4), dtype=np.float64)
+    # Center of ACGTA is G (2); alt A (0)
+    sum_llr[k_acgta, 0] = -20.0
+    counts[k_acgta, 0] = 10.0
+    # Center of CCGTT is G (2); alt A (0) with 1 observation -> shrinks toward 3-mer -> 1-mer prior
+    sum_llr[k_ccgtt, 0] = 1.0
+    counts[k_ccgtt, 0] = 1.0
+
+    # Test hierarchical RC-folded shrinkage
+    t5, t3, mu_ref = cal.shrink_table(sum_llr, counts, alpha=10.0, alpha3=10.0, rc_fold=True)
+    # RC symmetry holds strictly: (ACGTA, A) == (TACGT, T)
+    assert math.isclose(float(t5[k_acgta, 0]), float(t5[k_tacgt, 3]), rel_tol=1e-6)
+    # Self-substitution diagonal is zero
+    assert t5[k_acgta, 2] == 0.0
+    assert mu_ref[2, 2] == 0.0
+    # Unfolded formula check against 1-mer/3-mer hierarchy
+    t5_nof, t3_nof, mu_nof = cal.shrink_table(sum_llr, counts, alpha=5.0, alpha3=0.0, rc_fold=False)
+    expected_1mer = (-20.0 + 1.0) / 11.0
+    assert math.isclose(float(mu_nof[2, 0]), expected_1mer, rel_tol=1e-5)
+    # With alpha3=0, t3_nof for CGT (k3 of ACGTA) equals its empirical mean -2.0
+    k3_cgt = (k_acgta // 4) % 64
+    assert math.isclose(float(t3_nof[k3_cgt, 0]), -2.0, rel_tol=1e-5)
+    assert math.isclose(float(t5_nof[k_acgta, 0]), -2.0, rel_tol=1e-5)
+
+    raw = np.array([-3.0, -3.0, np.nan])
+    adj = cal.apply_calibration(
+        ["ACGTA", "NNNNN", "ACGTA"],
+        ["A", "A", "A"],
+        ["G", "G", "G"],
+        raw,
+        t5,
+        mu_ref,
+        table_3=t3,
+        level="5mer",
+        weight=0.75,
+    )
+    assert math.isclose(adj[0], -3.0 - 0.75 * float(t5[k_acgta, 0]), rel_tol=1e-5)
+    assert math.isclose(adj[1], -3.0 - 0.75 * float(mu_ref[2, 0]), rel_tol=1e-5)
+    assert np.isnan(adj[2])
+
+    adj_1 = cal.apply_calibration(["ACGTA"], ["A"], ["G"], np.array([-3.0]), t5, mu_ref, table_3=t3, level="1mer", weight=1.0)
+    assert math.isclose(adj_1[0], -3.0 - float(mu_ref[2, 0]), rel_tol=1e-5)
+
+
+def test_score_packed_batch_matches_single_site():
+    import torch
+    from metazoangpn.models.axial import AxialMSA, MASK_ID
+
+    cal = _load_module("calibrate_vep_mod", "scripts/calibrate_vep.py")
+    torch.manual_seed(0)
+    rng = np.random.default_rng(0)
+    L, N = 24, 6
+    model = AxialMSA(N, L, dim=32, heads=4, layers=2, ffn=64).eval()
+    pw = torch.tensor(rng.uniform(0.0, 1.0, (N, N)), dtype=torch.float32)
+    pw = 0.5 * (pw + pw.T)
+    pw.fill_diagonal_(0.0)
+    comp_t = torch.tensor(cal.COMP_LUT, dtype=torch.long)
+
+    mats = rng.integers(1, 5, size=(2, L, N), dtype=np.uint8)
+    # 2 sites in window 0 (spaced by 10 bp) and 1 site in window 1
+    groups = [[(5, 1, 100, int(mats[0, 5, 1] - 1)), (15, 3, 200, int(mats[0, 15, 3] - 1))],
+              [(10, 0, 300, int(mats[1, 10, 0] - 1))]]
+    packed = cal.score_packed_batch(model, mats, groups, pw, 1.0, None, comp_t, torch.device("cpu"))
+    assert len(packed) == 3
+
+    # Verify ordering and exactness on window 1 (single site in window, exact match to query_pos call!)
+    t1 = torch.from_numpy(mats[1:2]).long()
+    p1 = (t1 != 0).any(dim=1)
+    inp = t1.clone()
+    inp[0, 10, 0] = MASK_ID
+    inp_r = comp_t[inp.flip(1)]
+    with torch.inference_mode():
+        lg = model(
+            torch.cat([inp, inp_r], 0), pw, torch.cat([p1, p1], 0),
+            dist_scale=1.0, query_pos=torch.tensor([10, L - 1 - 10]), query_species=0,
+        ).float()
+    f = lg[0, 1:5]
+    r = lg[1, 1:5].flip(0)
+    r0 = int(mats[1, 10, 0] - 1)
+    expected = (((f - f[r0]) + (r - r[r0])) * 0.5).numpy()
+    assert packed[2][0] == 300 and packed[2][1] == r0
+    assert np.allclose(packed[2][2], expected, atol=1e-5)
+
+
+def test_ensemble_vep_fuse_panel_scores():
+    ens = _load_module("ensemble_vep_mod", "scripts/ensemble_vep.py")
+    scores = np.array([
+        [1.0, 3.0, 5.0],
+        [2.0, 99.0, 4.0],
+        [np.nan, np.nan, np.nan],
+    ])
+    valid = np.array([
+        [True, True, True],
+        [True, False, True],
+        [False, False, False],
+    ])
+    fused, n_val = ens.fuse_panel_scores(scores, valid, mode="mean")
+    assert list(n_val) == [3, 2, 0]
+    assert np.isclose(fused[0], 3.0)
+    assert np.isclose(fused[1], 3.0)  # skips invalid 99.0
+    assert np.isnan(fused[2])
+
+    fz, n_val_z = ens.fuse_panel_scores(scores, valid, mode="zscore")
+    assert list(n_val_z) == [3, 2, 0]
+    assert np.isfinite(fz[0]) and np.isfinite(fz[1]) and np.isnan(fz[2])
+    # Col 0 has values [1, 2] -> z = [-1, +1]; col 1 has only 1 valid [3] -> 0; col 2 has [5, 4] -> [+1, -1]
+    assert np.isclose(fz[0], 0.0)
+    assert np.isclose(fz[1], 0.0)
+
+
+def test_extract_5mer():
+    vep_ex = _load_module("vep_exon_mod", "benchmark/scripts/vep_exon.py")
+    seq = b"AC--GTACgT"
+    # ungapped = b"ACGTACgT" (len 8), index 3 = 'T' -> "CGTAC"
+    assert vep_ex.extract_5mer(seq, 3) == "CGTAC"
+    # index 5 = 'C' -> "TACGT"
+    assert vep_ex.extract_5mer(seq, 5) == "TACGT"
+    # edges return empty
+    assert vep_ex.extract_5mer(seq, 1) == ""
+    assert vep_ex.extract_5mer(seq, 6) == ""
+    # ambiguous base returns empty
+    assert vep_ex.extract_5mer(b"ACNGTAC", 3) == ""

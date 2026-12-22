@@ -225,6 +225,29 @@ def compute_domain_loss(
     return loss, nan_t, nan_t
 
 
+def resolve_exon_batch_split(
+    batch_size: int,
+    n_cne_total: int,
+    n_exon_total: int,
+    exon_frac: float | None,
+) -> tuple[int, int, float]:
+    """Compute per-microbatch ``(n_cne, n_exon, effective_exon_frac)``.
+
+    When ``exon_frac`` is ``None``, automatically matches the natural dataset
+    ratio clamped so every microbatch contains at least 1 CNE and 1 exon window.
+    """
+    if batch_size < 2:
+        raise SystemExit("--exon-store requires --batch >= 2")
+    if exon_frac is None:
+        total = max(1, n_cne_total + n_exon_total)
+        raw_frac = n_exon_total / total
+    else:
+        raw_frac = float(exon_frac)
+    n_exon = max(1, min(batch_size - 1, round(batch_size * raw_frac)))
+    n_cne = batch_size - n_exon
+    return n_cne, n_exon, n_exon / batch_size
+
+
 def make_val_indices(domain: np.ndarray, max_samples: int, seed: int = 0) -> list[int]:
     """Deterministic stratified validation indices (balances CNE and exon).
 
@@ -388,13 +411,14 @@ def main() -> None:
                         help="window store (or CNE stream when --exon-store is set)")
     parser.add_argument("--exon-store", type=Path, default=None,
                         help="optional Exon store for dual-stream sampling (no mixed .npy needed)")
-    parser.add_argument("--exon-frac", type=float, default=0.5,
-                        help="fraction of each batch taken from --exon-store (default: 0.5)")
+    parser.add_argument("--exon-frac", type=float, default=None,
+                        help="fraction of each batch from --exon-store (default: auto from dataset ratio)")
     parser.add_argument("--phylo", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--steps", type=int, default=40000)
-    parser.add_argument("--epochs", type=float, default=0.0,
-                        help="if > 0, overrides --steps using dataset size / effective batch")
+    parser.add_argument("--steps", type=int, default=None,
+                        help="explicit training steps (default: computed from --epochs)")
+    parser.add_argument("--epochs", type=float, default=None,
+                        help="epochs to train (default: 1.0 when --steps is omitted)")
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -480,24 +504,29 @@ def main() -> None:
 
     dual_stream = args.exon_store is not None
     if dual_stream:
-        if args.batch < 2:
-            raise SystemExit("--exon-store requires --batch >= 2")
         dataset = WindowDataset(args.store, "train", default_domain=0)
         exon_dataset = WindowDataset(args.exon_store, "train", default_domain=1)
-        n_exon = max(1, min(args.batch - 1, round(args.batch * args.exon_frac)))
-        n_cne = args.batch - n_exon
+        exon_frac_mode = "auto" if args.exon_frac is None else "manual"
+        n_cne, n_exon, eff_exon_frac = resolve_exon_batch_split(
+            args.batch, len(dataset), len(exon_dataset), args.exon_frac
+        )
+        args.exon_frac = eff_exon_frac
         total_windows = len(dataset) + len(exon_dataset)
     else:
         dataset = WindowDataset(args.store, "train")
         exon_dataset = None
+        exon_frac_mode = "single"
         n_cne, n_exon = args.batch, 0
         total_windows = len(dataset)
 
     eff_batch = args.batch * args.grad_accum * world_size
-    if args.epochs > 0:
+    if args.epochs is not None and args.epochs > 0:
         args.steps = max(1, math.ceil(args.epochs * total_windows / eff_batch))
-    else:
+    elif args.steps is not None:
         args.epochs = round(args.steps * eff_batch / max(1, total_windows), 3)
+    else:
+        args.epochs = 1.0
+        args.steps = max(1, math.ceil(args.epochs * total_windows / eff_batch))
 
     val_loader = None
     if rank == 0 and args.val_every > 0:
@@ -555,6 +584,7 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(vars(args), indent=2, default=str))
         stream_msg = (
             f"dual-stream cne={len(dataset):,} ({n_cne}/b) + exon={len(exon_dataset):,} ({n_exon}/b)"
+            f" [exon_frac={args.exon_frac:.3f} {exon_frac_mode}]"
             if dual_stream else f"{len(dataset):,} windows"
         )
         print(

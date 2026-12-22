@@ -227,3 +227,17 @@ def test_chunk_interleaved_sharding():
     one = mod.chunk_interleaved_order(chroms, pos, shard_id=0, n_shards=1, chunk_size=64)
     keys = [(chroms[i], int(pos[i])) for i in one]
     assert keys == sorted(keys)
+
+
+def test_resolve_exon_batch_split_auto_and_clamp():
+    from metazoangpn.training.train_mlm import resolve_exon_batch_split
+
+    # Natural Gnathostomata50 ratio (~0.934) on batch=8 -> 1 cne + 7 exon
+    assert resolve_exon_batch_split(8, 159_044, 2_262_270, None) == (1, 7, 0.875)
+    # Extreme 99.9% exon still clamps to keep 1 cne per microbatch
+    assert resolve_exon_batch_split(8, 100, 100_000, None) == (1, 7, 0.875)
+    # Extreme 99.9% cne still clamps to keep 1 exon per microbatch
+    assert resolve_exon_batch_split(8, 100_000, 100, None) == (7, 1, 0.125)
+    # Manual override respected
+    assert resolve_exon_batch_split(8, 159_044, 2_262_270, 0.5) == (4, 4, 0.5)
+

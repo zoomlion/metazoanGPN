@@ -339,9 +339,17 @@ def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
     trimmed: dict[str, str] = {}
     for sp, prot in prot_map.items():
         cds = cds_map[sp]
-        if translate(cds).rstrip("*") != prot:
-            local["dropped_translation"] += 1
-            continue
+        tr = translate(cds).rstrip("*")
+        if tr != prot:
+            # Tolerate rare internal X/U/ambiguous-codon mismatches when length
+            # matches exactly and >= 98% of residues agree.
+            if len(tr) != len(prot) or len(prot) == 0:
+                local["dropped_translation"] += 1
+                continue
+            matches = sum(1 for a, b in zip(tr, prot) if a == b or (a == "X" and b in {"U", "X"}))
+            if matches / len(prot) < 0.98:
+                local["dropped_translation"] += 1
+                continue
         trimmed[sp] = cds[: len(prot) * 3]
         rows.append((sp, prot))
     if len(rows) < 4:
@@ -416,8 +424,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--min-species", type=int, default=4)
-    parser.add_argument("--min-ident", type=float, default=0.4)
-    parser.add_argument("--min-cov", type=float, default=0.6)
+    parser.add_argument("--min-ident", type=float, default=0.30)
+    parser.add_argument("--min-cov", type=float, default=0.50)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--aligner", choices=("famsa", "mafft"), default="famsa",
                         help="protein MSA tool (famsa is ~10-20x faster than mafft --auto)")

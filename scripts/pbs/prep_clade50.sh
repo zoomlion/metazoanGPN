@@ -163,6 +163,8 @@ if [ ! -s "data-root/raw/${CLADE}_exon/elements_exon.fas" ]; then
     --groups "$WORK/exon/orthogroups.tsv" \
     --work "$WORK/align" \
     --aligner famsa --famsa-bin "$FAMSA" \
+    --min-ident 0.30 \
+    --min-cov 0.50 \
     --tmp-dir "$TMP_ALN" \
     --out "data-root/raw/${CLADE}_exon/elements_exon.fas" \
     --workers "$WORKERS"

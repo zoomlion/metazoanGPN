@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 
 from metazoangpn.models.axial import GAP, MASK_ID, build_deadzone_mask
 
@@ -201,49 +202,49 @@ def make_clean_query_masks(
     eff_min_dist = max(float(min_dist), float(deadzone_tau)) if deadzone_tau > 0.0 else float(min_dist)
     k_eff = max(1, min(int(query_k), n_species))
     any_present = present.any(dim=0)  # (N,) bool: ignore all-gap / padded species rows
-    present_idx = torch.nonzero(any_present, as_tuple=False).flatten()
-    if present_idx.numel() == 0:
-        first = 0
-        chosen = [first]
-    else:
-        dz_mat = (
-            build_deadzone_mask(pw, deadzone_tau, present=any_present.unsqueeze(0))[0]
-            if deadzone_tau < 0.0
-            else None
-        )
-        first = int(present_idx[torch.randint(0, present_idx.numel(), (1,), device=device)].item())
-        chosen = [first]
-        min_d = pw[:, first].clamp(min=0.0).clone()
-        used = torch.zeros(n_species, dtype=torch.bool, device=device)
-        used[first] = True
-        outside_dz = dz_mat[first].clone() if dz_mat is not None else torch.ones(n_species, dtype=torch.bool, device=device)
-        while len(chosen) < k_eff:
-            eligible = (~used) & (min_d >= eff_min_dist) & any_present & outside_dz
-            if not eligible.any():
-                break
-            weights = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
-            total = weights.sum()
-            if float(total) <= 1e-12:
-                break
-            pick = int(torch.multinomial(weights / total, 1).item())
-            chosen.append(pick)
-            used[pick] = True
-            min_d = torch.minimum(min_d, pw[:, pick].clamp(min=0.0))
-            if dz_mat is not None:
-                outside_dz = outside_dz & dz_mat[pick]
+    has_any = any_present.any()
+    dz_mat = (
+        build_deadzone_mask(pw, deadzone_tau, present=any_present.unsqueeze(0))[0]
+        if deadzone_tau < 0.0
+        else None
+    )
+    # Pure-GPU farthest-point anchor selection (zero .item()/float() host syncs).
+    safe_first = torch.where(has_any, any_present.float(), torch.ones(n_species, device=device))
+    first_t = torch.multinomial(safe_first, 1).squeeze(0)
+    used = F.one_hot(first_t, num_classes=n_species).bool()
+    min_d = pw[:, first_t].clamp(min=0.0)
+    outside_dz = dz_mat[first_t] if dz_mat is not None else torch.ones(n_species, dtype=torch.bool, device=device)
+    q_list = [first_t]
+    valid_list = [has_any]
+    for _ in range(1, k_eff):
+        eligible = (~used) & (min_d >= eff_min_dist) & any_present & outside_dz
+        raw_w = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
+        has_elig = raw_w.sum() > 1e-12
+        safe_w = torch.where(has_elig, raw_w, torch.ones_like(raw_w))
+        pick_t = torch.multinomial(safe_w, 1).squeeze(0)
+        q_list.append(pick_t)
+        valid_list.append(has_elig)
+        pick_oh = F.one_hot(pick_t, num_classes=n_species).bool()
+        used = used | (pick_oh & has_elig)
+        min_d = torch.where(has_elig, torch.minimum(min_d, pw[:, pick_t].clamp(min=0.0)), min_d)
+        if dz_mat is not None:
+            outside_dz = torch.where(has_elig, outside_dz & dz_mat[pick_t], outside_dz)
 
-    q_idx = torch.tensor(chosen, dtype=torch.long, device=device)
-    q_valid = tokens[:, :, q_idx] != GAP  # (B, L, k)
-    q_mask = (torch.rand((batch, length, len(chosen)), device=device) < token_prob) & q_valid
+    q_idx = torch.stack(q_list, dim=0)  # (k_eff,)
+    q_keep = torch.stack(valid_list, dim=0)  # (k_eff,) bool
+    q_valid = (tokens[:, :, q_idx] != GAP) & q_keep[None, None, :]  # (B, L, k_eff)
+    q_mask = (torch.rand((batch, length, k_eff), device=device) < token_prob) & q_valid
 
     full_cols = None
     if full_col_prob > 0.0:
         full_cols = (torch.rand((batch, length), device=device) < full_col_prob) & (tokens != GAP).any(dim=2)
         q_mask |= full_cols[:, :, None] & q_valid
 
-    # Loss mask: only the selected query species positions
-    loss_mask = torch.zeros((batch, length, n_species), dtype=torch.bool, device=device)
-    loss_mask[:, :, q_idx] = q_mask
+    # Loss mask: only the selected query species positions (scatter_add avoids duplicate-index overwrite).
+    idx_exp = q_idx.view(1, 1, k_eff).expand(batch, length, k_eff)
+    loss_mask = torch.zeros((batch, length, n_species), dtype=torch.int32, device=device)
+    loss_mask.scatter_add_(2, idx_exp, q_mask.to(torch.int32))
+    loss_mask = loss_mask > 0
 
     # Input mask: also mask close relatives (inside deadzone tau_i or < min_dist)
     # at the same columns so the model cannot copy answers from a near-identical sister.

@@ -363,6 +363,31 @@ def test_deadzone_mask_and_col_attention_mask_key_shield(tmp_path):
     assert resolve_col_attention_flags(ckpt) == (True, 0.08)
     assert resolve_col_attention_flags(ckpt, mask_key_shield=False, deadzone_tau=0.0) == (False, 0.0)
 
+    # 6. Auto deadzone mode (tau=-1): clamp(0.25 * median_present, 0.02, 0.10)
+    # Shallow window (med=0.12 -> tau=0.03): d=0.025 blocked, d=0.035 allowed
+    pw_sh = torch.tensor([
+        [0.0, 0.025, 0.035, 0.12, 0.20],
+        [0.025, 0.0, 0.030, 0.12, 0.20],
+        [0.035, 0.030, 0.0, 0.12, 0.20],
+        [0.12, 0.12, 0.12, 0.0, 0.20],
+        [0.20, 0.20, 0.20, 0.20, 0.0],
+    ])
+    dz_auto = build_deadzone_mask(pw_sh, tau=-1.0)[0]
+    assert not bool(dz_auto[0, 1]) and bool(dz_auto[0, 2])
+    # Deep window (med=1.2 -> capped at 0.10): d=0.09 blocked, d=0.11 allowed
+    pw_dp = torch.tensor([
+        [0.0, 0.09, 0.11, 1.2, 2.0],
+        [0.09, 0.0, 0.11, 1.2, 2.0],
+        [0.11, 0.11, 0.0, 1.2, 2.0],
+        [1.2, 1.2, 1.2, 0.0, 2.0],
+        [2.0, 2.0, 2.0, 2.0, 0.0],
+    ])
+    dz_dp = build_deadzone_mask(pw_dp, tau=-1.0)[0]
+    assert not bool(dz_dp[0, 1]) and bool(dz_dp[0, 2])
+    # Config roundtrip preserves -1.0
+    (tmp_path / "config.json").write_text(json.dumps({"mask_key_shield": True, "deadzone_tau": -1.0}))
+    assert resolve_col_attention_flags(ckpt) == (True, -1.0)
+
 
 def test_column_attention_bnl_and_mask_bias_equivalence():
     import torch

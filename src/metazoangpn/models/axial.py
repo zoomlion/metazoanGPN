@@ -80,14 +80,21 @@ def build_deadzone_mask(
     tau: float,
     present: torch.Tensor | None = None,
     q_max: float = 0.35,
+    auto_ratio: float = 0.25,
+    auto_min: float = 0.02,
+    auto_max: float = 0.10,
 ) -> torch.Tensor:
-    """Adaptive phylogenetic deadzone mask ``dist >= min(tau, quantile_{q_max}(d_i))``.
+    """Adaptive phylogenetic deadzone mask over present relatives.
 
-    Returns boolean tensor ``(B, N, N)`` where ``True`` means the key species
-    ``j`` is outside query species ``i``'s close-relative deadzone.  Absent or
-    padded species (``present == False``) and self are pushed to ``+inf`` so
-    they never distort the per-window quantile.  Uses static-shape
-    ``torch.sort`` + ``gather`` for ``torch.compile`` compatibility.
+    - ``tau == 0``: disabled (all True).
+    - ``tau < 0`` (auto mode, e.g. ``-1``):
+      ``tau_{b,i} = clamp(auto_ratio * median_present(d_i), auto_min, auto_max)``
+      (0 when ``n_other <= 1``).
+    - ``tau > 0`` (legacy fixed cap):
+      ``tau_{b,i} = min(tau, quantile_{q_max}(d_i))``.
+
+    Absent/padded species and self are pushed to ``+inf`` so they never distort
+    the per-window quantile.  Uses static-shape ``torch.sort`` + ``gather``.
     """
     if dist.dim() == 2:
         dist = dist.unsqueeze(0)
@@ -95,16 +102,25 @@ def build_deadzone_mask(
     if present is not None and b == 1 and present.shape[0] > 1:
         dist = dist.expand(present.shape[0], -1, -1)
         b = present.shape[0]
-    if n <= 1 or tau <= 0.0:
+    if n <= 1 or tau == 0.0:
         return torch.ones((b, n, n), dtype=torch.bool, device=dist.device)
     eye = torch.eye(n, dtype=torch.bool, device=dist.device).unsqueeze(0)
     invalid = eye if present is None else (eye | (~present[:, None, :].bool()))
     off = dist.masked_fill(invalid, float("inf"))
     sorted_off = torch.sort(off, dim=-1).values  # (B, N, N)
     n_other = (~invalid).sum(dim=-1)  # (B, N)
-    q_idx = ((n_other - 1).clamp(min=0).float() * float(q_max)).round().long()
-    q_val = sorted_off.gather(-1, q_idx.unsqueeze(-1)).squeeze(-1)  # (B, N)
-    tau_i = torch.where(n_other > 0, q_val.clamp(max=float(tau)), torch.zeros_like(q_val))
+    if tau < 0.0:
+        med_idx = ((n_other - 1).clamp(min=0).float() * 0.5).ceil().long()
+        med_d = sorted_off.gather(-1, med_idx.unsqueeze(-1)).squeeze(-1)
+        tau_i = torch.where(
+            n_other > 1,
+            (med_d * float(auto_ratio)).clamp(min=float(auto_min), max=float(auto_max)),
+            torch.zeros_like(med_d),
+        )
+    else:
+        q_idx = ((n_other - 1).clamp(min=0).float() * float(q_max)).round().long()
+        q_val = sorted_off.gather(-1, q_idx.unsqueeze(-1)).squeeze(-1)
+        tau_i = torch.where(n_other > 0, q_val.clamp(max=float(tau)), torch.zeros_like(q_val))
     return dist >= tau_i.unsqueeze(-1)
 
 
@@ -383,7 +399,7 @@ class AxialMSA(nn.Module):
         dist_feats = build_dist_features(dist, dist_scale)
         col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
         allowed = present[:, None, None, :].bool()  # (B, 1, 1, N)
-        if deadzone_tau > 0.0:
+        if deadzone_tau != 0.0:
             allowed = allowed & build_deadzone_mask(dist, deadzone_tau, present=present)[:, None, :, :]
         if mask_key_shield:
             allowed = allowed & (tokens != MASK_ID)[:, :, None, :]  # (B, L, N, N)

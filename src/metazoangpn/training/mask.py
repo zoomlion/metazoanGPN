@@ -90,7 +90,7 @@ def make_masks(
             block &= present[:, None, :] & (tokens != GAP)
             masked |= block
 
-    if pairwise is not None and deadzone_tau > 0.0:
+    if pairwise is not None and deadzone_tau != 0.0:
         # Cluster-degree-normalized random triggering keeps per-species horizontal
         # masking rate near ``token_prob`` instead of inflating to 1-(1-p)^deg,
         # while synchronously masking all close relatives (incl. self) in loss.
@@ -198,7 +198,7 @@ def make_clean_query_masks(
     present = (tokens != GAP).any(dim=1)  # (B, N)
     pw = pairwise.to(device)
 
-    eff_min_dist = max(float(min_dist), float(deadzone_tau))
+    eff_min_dist = max(float(min_dist), float(deadzone_tau)) if deadzone_tau > 0.0 else float(min_dist)
     k_eff = max(1, min(int(query_k), n_species))
     any_present = present.any(dim=0)  # (N,) bool: ignore all-gap / padded species rows
     present_idx = torch.nonzero(any_present, as_tuple=False).flatten()
@@ -240,7 +240,7 @@ def make_clean_query_masks(
     # Input mask: also mask close relatives (inside deadzone tau_i or < min_dist)
     # at the same columns so the model cannot copy answers from a near-identical sister.
     input_mask = loss_mask.clone()
-    if deadzone_tau > 0.0:
+    if deadzone_tau != 0.0:
         dz_allowed = build_deadzone_mask(pw, deadzone_tau, present=present)  # (B, N, N)
         sisters = (~dz_allowed)[:, q_idx, :]  # (B, len(chosen), N)
         sister_hit = torch.bmm(q_mask.float(), sisters.float()) > 0

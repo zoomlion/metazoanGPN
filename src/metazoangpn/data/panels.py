@@ -15,8 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-from torch.utils.data import Dataset
 
 GAP = 0
 
@@ -79,32 +77,3 @@ def load_panel_manifest(path: Path, root: Path) -> dict[str, Any]:
     panels = [_parse(e) for e in data.get("train", [])]
     holdout = [_parse(e) for e in data.get("holdout", [])]
     return {"train": panels, "holdout": holdout, "dist_scale": data.get("dist_scale")}
-
-
-class PanelDataset(Dataset):
-    """One panel split, returned as ``uint8`` ``(L, N)`` tokens (no D copy)."""
-
-    def __init__(self, panel: Panel, split: str = "train") -> None:
-        self.panel = panel
-        self.tokens = np.load(str(panel.store / f"{split}.npy"), mmap_mode="r")
-        self.pairwise = np.load(panel.phylo / "pairwise.npy").astype("float32")
-        self.split = split
-        self.n_species = self.tokens.shape[2]
-        self.length = self.tokens.shape[1]
-        if self.pairwise.shape != (self.n_species, self.n_species):
-            raise ValueError(
-                f"{panel.name}: pairwise {self.pairwise.shape} != N {self.n_species}"
-            )
-
-    def __len__(self) -> int:
-        return self.tokens.shape[0]
-
-    def __getitem__(self, index: int) -> dict[str, Any]:
-        # Keep uint8 through DataLoader IPC / /dev/shm; cast .long() on GPU.
-        tokens = np.array(self.tokens[index], dtype=np.uint8, copy=True)
-        present = (tokens != GAP).any(axis=0)
-        return {
-            "tokens": torch.from_numpy(tokens),
-            "present": torch.from_numpy(present),
-            "panel_id": self.panel.name,
-        }

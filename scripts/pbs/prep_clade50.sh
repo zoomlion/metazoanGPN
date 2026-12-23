@@ -45,7 +45,7 @@ export OMP_NUM_THREADS=16
 
 echo "[$(date)] START ${CLADE} (host=$(hostname) workers=$WORKERS SRC_CNE=$SRC_CNE)"
 mkdir -p "$WORK/exon" "$WORK/align" "$WORK/genomic" "$WORK/tree_4d" "$WORK/cnex_out" \
-  "data-root/raw/${CLADE}_exon" "data-root/raw/${CLADE}_exon64" "data-root/raw/${CLADE}_ext64" \
+  "data-root/raw/${CLADE}_exon" "data-root/raw/${CLADE}_exon64" "data-root/raw/${CLADE}_cne64" \
   "configs/specs" "data-root/prepared-phylo-dist/${CLADE}_exon64" "data-root/windows" \
   "$SHARED/Pep" logs
 
@@ -78,7 +78,7 @@ if [ ! -s "$MERS" ] && [ ! -s "$WORK/cnex_out/assemble/Homo_sapiens/contigs.fa" 
   ls -lh "$MERS"
 fi
 
-if [ ! -s "data-root/raw/${CLADE}_ext64/elements.fas" ]; then
+if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
   if [ ! -s "$WORK/cnex_done" ]; then
     echo "[$(date)] --- step 1b: CNEX pipeline"
     LIST="$WORK/cnex_genomes.txt"
@@ -105,7 +105,7 @@ if [ ! -s "data-root/raw/${CLADE}_ext64/elements.fas" ]; then
   "$PY" scripts/cnex_to_elements.py \
     --assemble "$WORK/cnex_out/assemble" \
     --species "$WORK/species.txt" \
-    --out "data-root/raw/${CLADE}_ext64/elements.fas" \
+    --out "data-root/raw/${CLADE}_cne64/elements.fas" \
     --min-species "$MIN_CNE_SP" \
     --min-col-species 0 \
     --min-col-frac 0.0 \
@@ -190,12 +190,12 @@ if [ ! -s "$WORK/tree_4d/pairwise_4d.npy" ]; then
     --max-sites 200000
 fi
 
-# ---- 6. Specs + phylo-dist + streaming window export (both exon64 and ext64)
+# ---- 6. Specs + phylo-dist + streaming window export (both exon64 and cne64)
 echo "[$(date)] --- step 6: specs + phylo-dist + elements_to_windows"
 "$PY" -c "
 import json
 sps = [l.strip() for l in open('$WORK/species.txt') if l.strip()]
-for name in ('${CLADE}_exon64', '${CLADE}_ext64'):
+for name in ('${CLADE}_exon64', '${CLADE}_cne64'):
     spec = {'name': name, 'anchor': 'Homo_sapiens', 'species': sps, 'layout': 'packed'}
     json.dump(spec, open(f'configs/specs/{name}.json', 'w'), indent=2)
 "
@@ -210,12 +210,9 @@ cp -f "$WORK/tree_4d/pairwise_4d.npy" "data-root/prepared-phylo-dist/${CLADE}_ex
   --force
 
 "$PY" scripts/elements_to_windows.py \
-  --elements "data-root/raw/${CLADE}_ext64/elements.fas" \
-  --spec "configs/specs/${CLADE}_ext64.json" \
-  --out "data-root/windows/${CLADE}_ext64" \
-  --min-col-species 4 \
-  --min-col-frac 0.25 \
-  --drop-sparse-cols \
+  --elements "data-root/raw/${CLADE}_cne64/elements.fas" \
+  --spec "configs/specs/${CLADE}_cne64.json" \
+  --out "data-root/windows/${CLADE}_cne64" \
   --max-gap-frac "$MAX_CNE_GAP" \
   --force
 
@@ -226,7 +223,7 @@ from pathlib import Path
 og = json.loads(Path("$WORK/exon/orthogroups_report.json").read_text())
 t4 = json.loads(Path("$WORK/tree_4d/4d_sanity.json").read_text())
 ex = json.loads(Path("data-root/windows/${CLADE}_exon64/manifest.json").read_text())
-cn = json.loads(Path("data-root/windows/${CLADE}_ext64/manifest.json").read_text())
+cn = json.loads(Path("data-root/windows/${CLADE}_cne64/manifest.json").read_text())
 qa = {
     "clade": "${CLADE}",
     "n_species": $N_SP,
@@ -236,7 +233,7 @@ qa = {
     "dist_min": t4.get("dist_min"),
     "dist_max": t4.get("dist_max"),
     "exon64": {"train_win": ex["splits"]["train"]["windows"], "mean_gap": ex["mean_gap_frac"], "mean_sp": ex["mean_species_per_col"]},
-    "ext64": {"train_win": cn["splits"]["train"]["windows"], "mean_gap": cn["mean_gap_frac"], "mean_sp": cn["mean_species_per_col"]},
+    "cne64": {"train_win": cn["splits"]["train"]["windows"], "mean_gap": cn["mean_gap_frac"], "mean_sp": cn["mean_species_per_col"]},
 }
 Path("$WORK/qa.json").write_text(json.dumps(qa, indent=2) + "\n")
 print(json.dumps(qa, indent=2))

@@ -23,7 +23,7 @@ Example:
       --assemble data-root/work/Amniota50/cnex_out/assemble \
       --species data-root/work/Amniota50/species.txt \
       --ref-genome data-root/shared_species/rawGenomes/Homo_sapiens.fa.gz \
-      --out data-root/raw/Amniota50_ext64/elements.fas \
+      --out data-root/raw/Amniota50_cne64/elements.fas \
       --workers 32
 """
 

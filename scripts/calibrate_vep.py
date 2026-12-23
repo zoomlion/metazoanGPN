@@ -313,6 +313,28 @@ def cmd_fit(args: argparse.Namespace) -> None:
     order = rng.permutation(n_win)
     packed_windows: list[tuple[int, list[tuple[int, int, int, int]]]] = []
     min_sp = max(2, int(np.ceil(args.min_cov * n_species)))
+    eff_min_ent = float(args.min_entropy)
+    if args.entropy_quantile is not None:
+        q = float(args.entropy_quantile)
+        q_ents: list[float] = []
+        for wi in order[: min(400, n_win)]:
+            w = np.asarray(val[int(wi)], dtype=np.uint8)
+            valid_b = (w >= 1) & (w <= 4)
+            cov = valid_b.sum(axis=1)
+            for col in np.nonzero(cov >= min_sp)[0]:
+                if col < 2 or col >= length - 2:
+                    continue
+                cvec = w[col]
+                counts4 = np.bincount(cvec[cvec <= 4], minlength=5)[1:5].astype(np.float64)
+                nb = counts4.sum()
+                if nb < min_sp:
+                    continue
+                p = counts4 / nb
+                q_ents.append(float(-(np.log(np.clip(p, 1e-12, 1.0)) * p).sum() / np.log(4.0)))
+        if q_ents:
+            q_val = float(np.quantile(np.asarray(q_ents), q))
+            eff_min_ent = min(eff_min_ent, q_val)
+            print(f"entropy_quantile={q:.2f} -> q_val={q_val:.3f}, eff_min_entropy={eff_min_ent:.3f} (cap={args.min_entropy:.3f})", flush=True)
     scanned = 0
     total_sites = 0
     for wi in order:
@@ -335,7 +357,7 @@ def cmd_fit(args: argparse.Namespace) -> None:
                 continue
             p = counts4 / nb
             ent = float(-(np.log(np.clip(p, 1e-12, 1.0)) * p).sum() / np.log(4.0))
-            if ent < args.min_entropy:
+            if ent < eff_min_ent:
                 continue
             sp_ok = np.nonzero(valid_b[col - 2 : col + 3].all(axis=0))[0]
             if sp_ok.size == 0:
@@ -355,7 +377,7 @@ def cmd_fit(args: argparse.Namespace) -> None:
             break
 
     print(
-        f"collected {total_sites:,} neutral sites (H>={args.min_entropy}, cov>={args.min_cov}, "
+        f"collected {total_sites:,} neutral sites (H>={eff_min_ent:.3f}, cov>={args.min_cov}, "
         f"spacing>={args.min_spacing}bp) from {scanned:,} val windows into "
         f"{len(packed_windows):,} packed window-passes ({total_sites/max(1,len(packed_windows)):.1f} sites/pass, {time.time()-t0:.1f}s)",
         flush=True,
@@ -458,6 +480,8 @@ def main() -> None:
     pf.add_argument("--out", type=Path, required=True)
     pf.add_argument("--n-sites", type=int, default=20000)
     pf.add_argument("--min-entropy", type=float, default=0.7)
+    pf.add_argument("--entropy-quantile", type=float, default=None,
+                    help="if set (e.g. 0.80), cap effective min-entropy at min(min-entropy, quantile(H))")
     pf.add_argument("--min-cov", type=float, default=0.5)
     pf.add_argument("--min-spacing", type=int, default=6)
     pf.add_argument("--alpha", type=float, default=10.0, help="5-mer -> 3-mer shrinkage strength")

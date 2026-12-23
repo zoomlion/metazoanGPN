@@ -207,12 +207,15 @@ cp -f "$WORK/tree_4d/pairwise_4d.npy" "data-root/prepared-phylo-dist/${CLADE}_ex
   --elements "data-root/raw/${CLADE}_exon64/elements.fas" \
   --spec "configs/specs/${CLADE}_exon64.json" \
   --out "data-root/windows/${CLADE}_exon64" \
+  --drop-empty-cols \
+  --max-gap-frac 0.85 \
   --force
 
 "$PY" scripts/elements_to_windows.py \
   --elements "data-root/raw/${CLADE}_cne64/elements.fas" \
   --spec "configs/specs/${CLADE}_cne64.json" \
   --out "data-root/windows/${CLADE}_cne64" \
+  --drop-empty-cols \
   --max-gap-frac "$MAX_CNE_GAP" \
   --force
 

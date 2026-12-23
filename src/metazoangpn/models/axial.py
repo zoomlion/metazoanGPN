@@ -280,10 +280,11 @@ def build_col_evo_ctx(
     denom_allow_2d: torch.Tensor,
     dist: torch.Tensor,
     dist_scale: float | None = None,
+    flank_radius: int = 10,
 ) -> torch.Tensor:
-    """Compute 8-dim zero-leak, N-scale-invariant per-column evolutionary profile.
+    """Compute 9-dim zero-leak, N-scale-invariant per-column evolutionary profile.
 
-    Features ``(B, N, L, 8)`` for each species ``i`` and column ``l``, computed
+    Features ``(B, N, L, 9)`` for each species ``i`` and column ``l``, computed
     strictly from allowed far-relative unmasked ACGT keys (excluding self,
     deadzone close relatives, ``GAP``, and all ``MASK_ID``):
       - ``[0:4]``: far-relative base frequencies ``[p_A, p_C, p_G, p_T]``
@@ -291,6 +292,9 @@ def build_col_evo_ctx(
       - ``[5]``  : ``rel_cov`` — observed ACGT / non-MASK real far-relative slots
       - ``[6]``  : ``tree_cov`` — 4d-distance-weighted observed / available support
       - ``[7]``  : ``self_agree`` — query base prob under far relatives (0 at MASK/GAP)
+      - ``[8]``  : ``flank_agree`` — leave-center-out ``±flank_radius`` mean of
+                   ``self_agree`` over unmasked neighbors (detects local pseudo-
+                   alignment in noisy outer intron flanks; strictly zero leak).
 
     Uses ``denom_allow_2d`` (which keeps biologically absent all-gap species while
     excluding deadzone/self/zero-padded slots) so shallow low-coverage windows
@@ -324,7 +328,18 @@ def build_col_evo_ctx(
     tree_cov = d_obs / d_avail.clamp(min=1e-6)
 
     self_agree = (p4 * oh).sum(dim=-1, keepdim=True)  # strictly 0 at MASK_ID and GAP
-    return torch.cat([p4, col_entropy, rel_cov, tree_cov, self_agree], dim=-1)
+    # Leave-center-out rolling mean of self_agree over unmasked +-flank_radius neighbors.
+    # Center weight is 0 so flank_agree[b, i, l] never depends on tokens_bnl[b, i, l].
+    k_size = 2 * flank_radius + 1
+    kernel = torch.ones((1, 1, k_size), dtype=torch.float32, device=tokens_bnl.device)
+    kernel[0, 0, flank_radius] = 0.0
+    sa_flat = self_agree.squeeze(-1).reshape(b * n, 1, l)
+    # Only count unmasked neighbor positions where far relatives were actually observed (n_eff > 0).
+    sa_valid_flat = (obs_f * (n_eff.squeeze(-1) > 0).to(torch.float32)).reshape(b * n, 1, l)
+    fa_sum = F.conv1d(sa_flat, kernel, padding=flank_radius)
+    fa_cnt = F.conv1d(sa_valid_flat, kernel, padding=flank_radius)
+    flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, n, l, 1)
+    return torch.cat([p4, col_entropy, rel_cov, tree_cov, self_agree, flank_agree], dim=-1)
 
 
 class SwiGLU(nn.Module):
@@ -550,7 +565,7 @@ class AxialMSA(nn.Module):
             self.gap_edge_proj = nn.Linear(2, dim)
             nn.init.normal_(self.gap_edge_proj.weight, std=1e-3)
             nn.init.zeros_(self.gap_edge_proj.bias)
-            self.col_evo_proj = nn.Linear(8, dim)
+            self.col_evo_proj = nn.Linear(9, dim)
             nn.init.normal_(self.col_evo_proj.weight, std=1e-3)
             nn.init.zeros_(self.col_evo_proj.bias)
             dist_feat_dim = 5

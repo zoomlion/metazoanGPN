@@ -117,6 +117,8 @@ def main() -> None:
                         help="fraction of present species required per column when --min-col-species > 0")
     parser.add_argument("--drop-sparse-cols", action="store_true",
                         help="drop all sparse columns (use for non-coding CNEs only; do NOT use on coding exons)")
+    parser.add_argument("--drop-empty-cols", action="store_true",
+                        help="drop all-gap (0-base) columns only; safe for coding exons (never removes real bases)")
     parser.add_argument("--max-gap-frac", type=float, default=1.0,
                         help="drop windows whose gap fraction across all N species exceeds this (e.g. 0.70)")
     parser.add_argument("--seed", type=int, default=42)
@@ -195,6 +197,13 @@ def main() -> None:
             block[:, col] = LUT[raw]
         n_present = int((block != 0).any(axis=0).sum())
 
+        if args.drop_empty_cols:
+            nonempty = (block != 0).any(axis=1)
+            if not nonempty.all():
+                n_cols_dropped += int((~nonempty).sum())
+                block = block[nonempty]
+        if block.shape[0] < window:
+            continue
         if args.min_col_species > 0:
             col_cov = (block != 0).sum(axis=1)
             thr = max(args.min_col_species, int(np.ceil(args.min_col_frac * n_present)))

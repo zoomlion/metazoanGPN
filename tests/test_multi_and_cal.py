@@ -550,7 +550,7 @@ def test_col_evo_ctx_zero_leak_and_scale_invariance():
     denom_allow = (slot_valid[:, None, :] & dz) & (~eye)
 
     ctx = build_col_evo_ctx(tok, allowed_off, denom_allow, pw, dist_scale=1.0)
-    assert ctx.shape == (1, 4, 5, 8) and torch.isfinite(ctx).all()
+    assert ctx.shape == (1, 4, 5, 9) and torch.isfinite(ctx).all()
 
     # sp0 col 0: far={sp2:A, sp3:A} -> p=[1,0,0,0], H=0, rel_cov=1.0, tree_cov=1.0, self_agree=1.0
     assert torch.allclose(ctx[0, 0, 0, :4], torch.tensor([1.0, 0.0, 0.0, 0.0]))
@@ -572,8 +572,17 @@ def test_col_evo_ctx_zero_leak_and_scale_invariance():
     assert torch.isclose(ctx[0, 0, 3, 5], torch.tensor(0.5))
     assert torch.isclose(ctx[0, 0, 3, 6], torch.tensor(1.0 / 3.0), atol=1e-5)
 
-    # sp0 col 4: far={sp2:GAP, sp3:GAP} -> all zeros (no NaN)
-    assert torch.allclose(ctx[0, 0, 4], torch.zeros(8))
+    # sp0 col 4: far={sp2:GAP, sp3:GAP} -> per-col features [0:8] are all zero (no NaN),
+    # while flank_agree[8] summarizes unmasked observed neighbors (col 0: 1.0, col 1: 0.5 -> 0.75)!
+    assert torch.allclose(ctx[0, 0, 4, :8], torch.zeros(8))
+    assert torch.isclose(ctx[0, 0, 4, 8], torch.tensor(0.75), atol=1e-5)
+    # Leave-center-out: sp0 col 0 (self_agree=1.0) has neighbors {col 1: 0.5} -> flank_agree=0.5!
+    # Flipping sp0 col 0's own base must NOT alter sp0 col 0's flank_agree!
+    assert torch.isclose(ctx[0, 0, 0, 8], torch.tensor(0.5), atol=1e-5)
+    tok_c0 = tok.clone()
+    tok_c0[0, 0, 0] = 4  # T (mismatch vs far A/A)
+    ctx_c0 = build_col_evo_ctx(tok_c0, allowed_off, denom_allow, pw, dist_scale=1.0)
+    assert float(ctx_c0[0, 0, 0, 8]) == float(ctx[0, 0, 0, 8])
 
     # 2. ZERO target & deadzone leak: flipping sp1 (deadzone) leaves sp0 row bit-exact identical!
     tok_dz = tok.clone()

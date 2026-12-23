@@ -96,6 +96,10 @@ class BlockReader:
         rows: dict[str, list[bytes]] = {}
         header: str | None = None
         for line in chunk.splitlines():
+            if line.startswith(b"###"):
+                if rows:
+                    break
+                continue
             if line.startswith(b">"):
                 header = line[1:].split(b".", 1)[0].decode("ascii", "replace")
                 rows[header] = []

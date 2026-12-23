@@ -274,3 +274,26 @@ def test_elements_to_windows_min_elem_len_and_drop_empty(tmp_path: Path):
     manifest = json.loads((out_dir / "manifest.json").read_text())
     assert manifest["cols_dropped"] == 4 and manifest["short_padded"] == 1
 
+
+def test_vep_exon_block_reader_stops_at_separator(tmp_path: Path):
+    """Ensure BlockReader never bleeds across an unindexed '###' block."""
+    ve = _load_script("benchmark/scripts/vep_exon.py", "vep_exon")
+    fas = tmp_path / "elements.fas"
+    block1 = "###\n>Homo_sapiens.chr1+:1-10\nACGTACGTAA\n>Mus_musculus.chr1+:1-10\nACGTACGTAT\n"
+    unindexed = "###\n>Mus_musculus.chr2+:1-20\nTTTTTTTTTTTTTTTTTTTT\n"
+    block2 = "###\n>Homo_sapiens.chr1+:100-110\nGGCCGGCCAA\n"
+    fas.write_text(block1 + unindexed + block2)
+
+    off1 = 0
+    off2 = len((block1 + unindexed).encode("ascii"))
+    reader = ve.BlockReader(fas)
+    try:
+        rows = reader.read(off1, off2)
+        assert rows == {
+            "Homo_sapiens": b"ACGTACGTAA",
+            "Mus_musculus": b"ACGTACGTAT",
+        }
+    finally:
+        reader.close()
+
+

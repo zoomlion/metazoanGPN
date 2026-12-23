@@ -637,6 +637,64 @@ def test_col_evo_ctx_zero_leak_and_scale_invariance():
         assert math.isclose(float(c_n[0, 0, 0, 6]), 1.0, abs_tol=1e-6)
 
 
+def test_col_evo_ctx_dirichlet_prior_and_flank_bounds(tmp_path):
+    import json
+    import math
+    import torch
+    from metazoangpn.models.axial import GAP, build_col_evo_ctx, resolve_arch_kwargs
+
+    # 1. Entropy strictly decreases with n_eff under Dirichlet(0.25) prior, and resolves 0/1 singularity.
+    n_sp = 41  # sp0 query + 40 far identical relatives
+    pw = torch.full((1, n_sp, n_sp), 1.0)
+    pw[0].fill_diagonal_(0.0)
+    eye = torch.eye(n_sp, dtype=torch.bool).unsqueeze(0)
+    sv = torch.ones((1, n_sp), dtype=torch.bool)
+    entropies = []
+    for k in (0, 1, 3, 40):
+        tok = torch.full((1, n_sp, 1), GAP, dtype=torch.long)
+        tok[0, 0, 0] = 1  # A
+        if k > 0:
+            tok[0, 1 : 1 + k, 0] = 1  # k identical far relatives
+        pres = (tok != GAP).any(dim=2)
+        c = build_col_evo_ctx(tok, (pres[:, None, :] & (~eye)), (sv[:, None, :] & (~eye)), pw, col_prior=0.25)
+        entropies.append(float(c[0, 0, 0, 4]))
+    assert math.isclose(entropies[0], 1.0, abs_tol=1e-5)
+    assert abs(entropies[1] - 0.7715) < 0.01
+    assert abs(entropies[2] - 0.506) < 0.01
+    assert abs(entropies[3] - 0.085) < 0.01
+    assert entropies[0] > entropies[1] > entropies[2] > entropies[3]
+
+    # 2. flank_agree stays strictly in [0, 1] when 18/20 flanking cols have n_eff == 0!
+    # Regression guard for Dirichlet prior making p4=0.25 on n_eff==0 cols (would overflow to >5 without mask).
+    L = 21
+    tok_sp = torch.full((1, 2, L), GAP, dtype=torch.long)
+    tok_sp[0, 0, :] = 1  # sp0 observed across all 21 cols
+    tok_sp[0, 1, 1] = 1  # sp1 only observed at col 1 -> 18 of 20 neighbors of col 10 have n_eff == 0!
+    pw2 = torch.tensor([[[0.0, 1.0], [1.0, 0.0]]])
+    eye2 = torch.eye(2, dtype=torch.bool).unsqueeze(0)
+    sv2 = torch.ones((1, 2), dtype=torch.bool)
+    pres2 = torch.ones((1, 2), dtype=torch.bool)
+    c_sp = build_col_evo_ctx(tok_sp, pres2[:, None, :] & (~eye2), sv2[:, None, :] & (~eye2), pw2, col_prior=0.25)
+    fa = c_sp[0, 0, :, 8]
+    assert torch.isfinite(fa).all()
+    assert float(fa.min()) >= 0.0 and float(fa.max()) <= 1.0 + 1e-6
+    # At col 10, only col 1 (self_agree = 1.25 / 2.0 = 0.625) has n_eff > 0.
+    assert math.isclose(float(c_sp[0, 0, 10, 8]), 0.625, abs_tol=1e-5)
+    # At col 10 itself (n_eff == 0), self_agree must be strictly 0.0 even with col_prior=0.25!
+    assert float(c_sp[0, 0, 10, 7]) == 0.0
+
+    # 3. col_prior=0.0 preserves legacy v3 output (p4=[0,0,0,0] and H=0 at n_eff==0).
+    c_leg = build_col_evo_ctx(tok_sp, pres2[:, None, :] & (~eye2), sv2[:, None, :] & (~eye2), pw2, col_prior=0.0)
+    assert torch.allclose(c_leg[0, 0, 10, :5], torch.zeros(5))
+
+    # 4. resolve_arch_kwargs defaults to 0.0 and round-trips col_prior=0.25
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_bytes(b"")
+    assert resolve_arch_kwargs(ckpt)["col_prior"] == 0.0
+    (tmp_path / "config.json").write_text(json.dumps({"arch_v3": True, "col_prior": 0.25}))
+    assert resolve_arch_kwargs(ckpt)["col_prior"] == 0.25
+
+
 
 
 

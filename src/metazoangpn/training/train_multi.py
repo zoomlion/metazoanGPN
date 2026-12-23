@@ -360,6 +360,7 @@ def main() -> None:
     parser.add_argument("--multiscale-rope", action="store_true")
     parser.add_argument("--local-homolog-feats", action="store_true")
     parser.add_argument("--col-gate", action="store_true")
+    parser.add_argument("--col-prior", type=float, default=0.0)
     parser.add_argument("--arch-v3", action="store_true")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--compile", action="store_true")
@@ -528,6 +529,7 @@ def main() -> None:
         multiscale_rope=args.multiscale_rope,
         local_homolog_feats=args.local_homolog_feats,
         col_gate=args.col_gate,
+        col_prior=args.col_prior,
         ffn_type=args.ffn_type,
     ).to(device)
     if args.init_from is not None:

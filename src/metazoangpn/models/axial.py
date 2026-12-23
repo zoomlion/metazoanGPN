@@ -83,6 +83,7 @@ def resolve_arch_kwargs(model_path: Path | None) -> dict[str, object]:
         "multiscale_rope": False,
         "local_homolog_feats": False,
         "col_gate": False,
+        "col_prior": 0.0,
         "ffn_type": "gelu",
         "ffn": 2048,
         "dim": 512,
@@ -103,6 +104,8 @@ def resolve_arch_kwargs(model_path: Path | None) -> dict[str, object]:
                 for k in ("fix_gap_pos", "multiscale_rope", "local_homolog_feats", "col_gate"):
                     if k in cfg and cfg[k] is not None:
                         defaults[k] = bool(cfg[k])
+                if cfg.get("col_prior") is not None:
+                    defaults["col_prior"] = float(cfg["col_prior"])
                 if cfg.get("ffn_type") is not None:
                     defaults["ffn_type"] = str(cfg["ffn_type"])
                 for k in ("ffn", "dim", "heads", "layers"):
@@ -281,6 +284,7 @@ def build_col_evo_ctx(
     dist: torch.Tensor,
     dist_scale: float | None = None,
     flank_radius: int = 10,
+    col_prior: float = 0.0,
 ) -> torch.Tensor:
     """Compute 9-dim zero-leak, N-scale-invariant per-column evolutionary profile.
 
@@ -314,7 +318,11 @@ def build_col_evo_ctx(
 
     base_cnt = torch.bmm(allow_f, oh.reshape(b, n, l * 4)).view(b, n, l, 4)
     n_eff = base_cnt.sum(dim=-1, keepdim=True)  # (B, N, L, 1)
-    p4 = base_cnt / n_eff.clamp(min=1.0)
+    if col_prior > 0.0:
+        # Dirichlet(alpha, alpha, alpha, alpha) smoothing (alpha=0.25 ~= 1 uniform outgroup).
+        p4 = (base_cnt + float(col_prior)) / (n_eff + 4.0 * float(col_prior))
+    else:
+        p4 = base_cnt / n_eff.clamp(min=1.0)
     col_entropy = -(p4 * p4.clamp(min=1e-9).log()).sum(dim=-1, keepdim=True) / math.log(4.0)
 
     n_avail = torch.bmm(denom_f, non_mask_f).unsqueeze(-1)  # (B, N, L, 1)
@@ -327,15 +335,16 @@ def build_col_evo_ctx(
     d_avail = torch.bmm(denom_f * d_norm, non_mask_f).unsqueeze(-1)  # (B, N, L, 1)
     tree_cov = d_obs / d_avail.clamp(min=1e-6)
 
-    self_agree = (p4 * oh).sum(dim=-1, keepdim=True)  # strictly 0 at MASK_ID and GAP
+    has_far = (n_eff > 0).to(torch.float32)
+    self_agree = (p4 * oh).sum(dim=-1, keepdim=True) * has_far  # strictly 0 at MASK_ID, GAP, and n_eff==0
     # Leave-center-out rolling mean of self_agree over unmasked +-flank_radius neighbors.
     # Center weight is 0 so flank_agree[b, i, l] never depends on tokens_bnl[b, i, l].
     k_size = 2 * flank_radius + 1
     kernel = torch.ones((1, 1, k_size), dtype=torch.float32, device=tokens_bnl.device)
     kernel[0, 0, flank_radius] = 0.0
-    sa_flat = self_agree.squeeze(-1).reshape(b * n, 1, l)
     # Only count unmasked neighbor positions where far relatives were actually observed (n_eff > 0).
-    sa_valid_flat = (obs_f * (n_eff.squeeze(-1) > 0).to(torch.float32)).reshape(b * n, 1, l)
+    sa_valid_flat = (obs_f * has_far.squeeze(-1)).reshape(b * n, 1, l)
+    sa_flat = self_agree.squeeze(-1).reshape(b * n, 1, l) * sa_valid_flat
     fa_sum = F.conv1d(sa_flat, kernel, padding=flank_radius)
     fa_cnt = F.conv1d(sa_valid_flat, kernel, padding=flank_radius)
     flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, n, l, 1)
@@ -545,6 +554,7 @@ class AxialMSA(nn.Module):
         multiscale_rope: bool = False,
         local_homolog_feats: bool = False,
         col_gate: bool = False,
+        col_prior: float = 0.0,
         ffn_type: str = "gelu",
     ) -> None:
         super().__init__()
@@ -553,6 +563,7 @@ class AxialMSA(nn.Module):
         self.stats_dropout = float(stats_dropout)
         self.fix_gap_pos = bool(fix_gap_pos)
         self.local_homolog_feats = bool(local_homolog_feats)
+        self.col_prior = float(col_prior)
         if self.stats_dim > 0:
             # Pure ID-free genomic composition vector (GC, CpG O/E, 16-dim 2-mer).
             # Small init ensures near-identity perturbation at start of training.
@@ -634,7 +645,10 @@ class AxialMSA(nn.Module):
             allowed_off_2d = base_allow & (~col_eye_2d)
             slot_valid = (dist.amax(dim=-1) > 0)  # excludes zero-padded dummy species rows
             denom_allow_2d = (slot_valid[:, None, :] & dz_mask) & (~col_eye_2d)
-            col_evo = build_col_evo_ctx(tokens_bnl, allowed_off_2d, denom_allow_2d, dist, dist_scale=dist_scale)
+            col_evo = build_col_evo_ctx(
+                tokens_bnl, allowed_off_2d, denom_allow_2d, dist,
+                dist_scale=dist_scale, col_prior=self.col_prior,
+            )
         allowed = base_allow[:, None, :, :]  # (B, 1, N, N)
         if mask_key_shield:
             allowed = allowed & (tokens != MASK_ID)[:, :, None, :]  # (B, L, N, N)

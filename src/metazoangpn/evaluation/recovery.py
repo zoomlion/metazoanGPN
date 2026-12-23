@@ -82,6 +82,7 @@ def main() -> None:
         multiscale_rope=bool(arch["multiscale_rope"]),
         local_homolog_feats=bool(arch["local_homolog_feats"]),
         col_gate=bool(arch["col_gate"]),
+        col_prior=float(arch["col_prior"]),
         ffn_type=str(arch["ffn_type"]),
     )
     load_state(args.model, model)

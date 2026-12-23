@@ -312,6 +312,7 @@ def cmd_fit(args: argparse.Namespace) -> None:
         multiscale_rope=bool(arch["multiscale_rope"]),
         local_homolog_feats=bool(arch["local_homolog_feats"]),
         col_gate=bool(arch["col_gate"]),
+        col_prior=float(arch["col_prior"]),
         ffn_type=str(arch["ffn_type"]),
     )
     state = torch.load(args.model, map_location="cpu", weights_only=False)

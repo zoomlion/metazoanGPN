@@ -446,6 +446,8 @@ def main() -> None:
                         help="window-local unmasked pairwise identity/overlap + gap-edge features")
     parser.add_argument("--col-gate", action="store_true",
                         help="AlphaFold2-style sigmoid output gate on ColumnAttention")
+    parser.add_argument("--col-prior", type=float, default=0.0,
+                        help="Dirichlet pseudo-count per base in col_evo_ctx (0.25 recommended for v4; 0.0 keeps legacy v3)")
     parser.add_argument("--arch-v3", action="store_true",
                         help="enable all v3 upgrades (fix_gap_pos, multiscale_rope, local_homolog_feats, col_gate, swiglu; sets ffn=1280 if default)")
     parser.add_argument("--dist-scale", type=float, default=None,
@@ -660,6 +662,7 @@ def main() -> None:
         multiscale_rope=args.multiscale_rope,
         local_homolog_feats=args.local_homolog_feats,
         col_gate=args.col_gate,
+        col_prior=args.col_prior,
         ffn_type=args.ffn_type,
     ).to(device)
     if args.compile:

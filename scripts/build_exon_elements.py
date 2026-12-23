@@ -346,7 +346,10 @@ def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
             if len(tr) != len(prot) or len(prot) == 0:
                 local["dropped_translation"] += 1
                 continue
-            matches = sum(1 for a, b in zip(tr, prot) if a == b or (a == "X" and b in {"U", "X"}))
+            matches = sum(
+                1 for a, b in zip(tr, prot)
+                if a == b or (a == "X" and b in {"U", "X"}) or (a == "*" and b == "U")
+            )
             if matches / len(prot) < 0.98:
                 local["dropped_translation"] += 1
                 continue

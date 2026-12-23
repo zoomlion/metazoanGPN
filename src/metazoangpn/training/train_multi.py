@@ -355,6 +355,12 @@ def main() -> None:
     parser.add_argument("--dim", type=int, default=512)
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--ffn", type=int, default=2048)
+    parser.add_argument("--ffn-type", choices=("gelu", "swiglu"), default="gelu")
+    parser.add_argument("--fix-gap-pos", action="store_true")
+    parser.add_argument("--multiscale-rope", action="store_true")
+    parser.add_argument("--local-homolog-feats", action="store_true")
+    parser.add_argument("--col-gate", action="store_true")
+    parser.add_argument("--arch-v3", action="store_true")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--val-every", type=int, default=5000)
@@ -506,10 +512,23 @@ def main() -> None:
             flush=True,
         )
 
+    if args.arch_v3:
+        args.fix_gap_pos = True
+        args.multiscale_rope = True
+        args.local_homolog_feats = True
+        args.col_gate = True
+        args.ffn_type = "swiglu"
+        if args.ffn == 2048:
+            args.ffn = 1280
     raw_model = AxialMSA(
         fixed_n, window_len, dim=args.dim, heads=args.heads,
         layers=args.layers, ffn=args.ffn,
         stats_dim=args.stats_dim, stats_dropout=args.stats_dropout,
+        fix_gap_pos=args.fix_gap_pos,
+        multiscale_rope=args.multiscale_rope,
+        local_homolog_feats=args.local_homolog_feats,
+        col_gate=args.col_gate,
+        ffn_type=args.ffn_type,
     ).to(device)
     if args.init_from is not None:
         load_state_weights(args.init_from, raw_model)

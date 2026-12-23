@@ -24,6 +24,7 @@ from metazoangpn.models.axial import (  # noqa: E402
     GAP,
     MASK_ID,
     VOCAB,
+    resolve_arch_kwargs,
     resolve_col_attention_flags,
     resolve_dist_scale,
     resolve_stats_dim,
@@ -183,9 +184,17 @@ def main() -> None:
         else:
             print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
             species_stats_gpu = torch.zeros((len(species), stats_dim), dtype=torch.float32, device=args.device)
+    arch = resolve_arch_kwargs(args.model)
     model = AxialMSA(
-        len(species), args.window, dim=args.dim, heads=args.heads,
-        layers=args.layers, ffn=args.ffn, stats_dim=stats_dim,
+        len(species), args.window,
+        dim=int(arch["dim"]), heads=int(arch["heads"]),
+        layers=int(arch["layers"]), ffn=int(arch["ffn"]),
+        stats_dim=stats_dim,
+        fix_gap_pos=bool(arch["fix_gap_pos"]),
+        multiscale_rope=bool(arch["multiscale_rope"]),
+        local_homolog_feats=bool(arch["local_homolog_feats"]),
+        col_gate=bool(arch["col_gate"]),
+        ffn_type=str(arch["ffn_type"]),
     )
     model.load_state_dict(torch.load(args.model, map_location="cpu"))
     model.eval().to(args.device)

@@ -436,6 +436,18 @@ def main() -> None:
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--dim", type=int, default=512)
     parser.add_argument("--heads", type=int, default=8)
+    parser.add_argument("--ffn", type=int, default=2048)
+    parser.add_argument("--ffn-type", choices=("gelu", "swiglu"), default="gelu")
+    parser.add_argument("--fix-gap-pos", action="store_true",
+                        help="keep GAP tokens at their real ungapped neighbor coord instead of pos=0")
+    parser.add_argument("--multiscale-rope", action="store_true",
+                        help="half heads base=64 (1-12bp codon/motif), half base=1024 (12-128bp)")
+    parser.add_argument("--local-homolog-feats", action="store_true",
+                        help="window-local unmasked pairwise identity/overlap + gap-edge features")
+    parser.add_argument("--col-gate", action="store_true",
+                        help="AlphaFold2-style sigmoid output gate on ColumnAttention")
+    parser.add_argument("--arch-v3", action="store_true",
+                        help="enable all v3 upgrades (fix_gap_pos, multiscale_rope, local_homolog_feats, col_gate, swiglu; sets ffn=1280 if default)")
     parser.add_argument("--dist-scale", type=float, default=None,
                         help="fixed phylogenetic distance scale (default: DEFAULT_DIST_SCALE=1.0)")
     parser.add_argument("--max-species", type=int, default=0,
@@ -632,10 +644,23 @@ def main() -> None:
             flush=True,
         )
 
+    if args.arch_v3:
+        args.fix_gap_pos = True
+        args.multiscale_rope = True
+        args.local_homolog_feats = True
+        args.col_gate = True
+        args.ffn_type = "swiglu"
+        if args.ffn == 2048:
+            args.ffn = 1280
     raw_model = AxialMSA(
         n_species, dataset.windows.shape[1], dim=args.dim,
-        heads=args.heads, layers=args.layers,
+        heads=args.heads, layers=args.layers, ffn=args.ffn,
         stats_dim=args.stats_dim, stats_dropout=args.stats_dropout,
+        fix_gap_pos=args.fix_gap_pos,
+        multiscale_rope=args.multiscale_rope,
+        local_homolog_feats=args.local_homolog_feats,
+        col_gate=args.col_gate,
+        ffn_type=args.ffn_type,
     ).to(device)
     if args.compile:
         torch.set_float32_matmul_precision("high")

@@ -206,13 +206,19 @@ def make_clean_query_masks(
         first = 0
         chosen = [first]
     else:
+        dz_mat = (
+            build_deadzone_mask(pw, deadzone_tau, present=any_present.unsqueeze(0))[0]
+            if deadzone_tau < 0.0
+            else None
+        )
         first = int(present_idx[torch.randint(0, present_idx.numel(), (1,), device=device)].item())
         chosen = [first]
         min_d = pw[:, first].clamp(min=0.0).clone()
         used = torch.zeros(n_species, dtype=torch.bool, device=device)
         used[first] = True
+        outside_dz = dz_mat[first].clone() if dz_mat is not None else torch.ones(n_species, dtype=torch.bool, device=device)
         while len(chosen) < k_eff:
-            eligible = (~used) & (min_d >= eff_min_dist) & any_present
+            eligible = (~used) & (min_d >= eff_min_dist) & any_present & outside_dz
             if not eligible.any():
                 break
             weights = torch.where(eligible, min_d.pow(2), torch.zeros_like(min_d))
@@ -223,6 +229,8 @@ def make_clean_query_masks(
             chosen.append(pick)
             used[pick] = True
             min_d = torch.minimum(min_d, pw[:, pick].clamp(min=0.0))
+            if dz_mat is not None:
+                outside_dz = outside_dz & dz_mat[pick]
 
     q_idx = torch.tensor(chosen, dtype=torch.long, device=device)
     q_valid = tokens[:, :, q_idx] != GAP  # (B, L, k)

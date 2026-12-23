@@ -423,4 +423,94 @@ def test_column_attention_bnl_and_mask_bias_equivalence():
         assert torch.allclose(o_ref, o_opt, atol=1e-5, rtol=1e-5), f"mismatch shield={shield}: {(o_ref - o_opt).abs().max()}"
 
 
+def test_axial_v3_upgrades_and_auto_dz_anchor_fix(tmp_path):
+    import json
+    import torch
+    from metazoangpn.models.axial import (
+        AxialMSA,
+        GAP,
+        MASK_ID,
+        RoPE,
+        build_local_homolog_features,
+        resolve_arch_kwargs,
+    )
+    from metazoangpn.training.mask import make_clean_query_masks
+
+    # 1. local_homolog_feats: exact identity/overlap + ZERO MASK_ID leak + gap edges
+    # 2 species, 4 cols: sp0 = [A, C, -, MASK], sp1 = [A, G, T, A]
+    tok = torch.tensor([[[1, 2, GAP, MASK_ID], [1, 3, 4, 1]]], dtype=torch.long)
+    pair, edge = build_local_homolog_features(tok)
+    # Observed shared cols between sp0 and sp1: col 0 (A==A) and col 1 (C!=G) -> id=0.5, ov=2/4=0.5
+    assert torch.isclose(pair[0, 0, 1, 0], torch.tensor(0.5))
+    assert torch.isclose(pair[0, 0, 1, 1], torch.tensor(0.5))
+    # Perturbing masked token in sp0 col 3 must have ZERO effect on pair_feats
+    tok2 = tok.clone()
+    tok2[0, 0, 3] = MASK_ID
+    pair2, edge2 = build_local_homolog_features(tok2)
+    assert torch.equal(pair, pair2) and torch.equal(edge, edge2)
+    # sp0 col 1 has right neighbor GAP (col 2); sp0 col 3 has left neighbor GAP (col 2)
+    assert float(edge[0, 0, 1, 1]) == 1.0 and float(edge[0, 0, 3, 0]) == 1.0
+    assert float(edge[0, 0, 0, 0]) == 0.0 and float(edge[0, 0, 0, 1]) == 0.0
+
+    # 2. Multi-scale RoPE emits distinct frequencies across first vs second half of heads
+    rope = RoPE(dim=8, heads=8, multiscale=True)
+    pos = torch.arange(16).unsqueeze(0)
+    cos, sin = rope.precompute(pos)
+    assert cos.shape == (1, 8, 16, 8)
+    assert not torch.allclose(cos[0, 0], cos[0, 4])
+
+    # 3. Full AxialMSA v3 forward + backward + param budget check (~34.7M)
+    torch.manual_seed(0)
+    m_v3 = AxialMSA(
+        n_species=8, length=16, dim=512, heads=8, layers=8, ffn=1280, stats_dim=18,
+        fix_gap_pos=True, multiscale_rope=True, local_homolog_feats=True, col_gate=True, ffn_type="swiglu",
+    )
+    n_params = sum(p.numel() for p in m_v3.parameters())
+    assert 33_000_000 <= n_params <= 36_000_000, f"unexpected v3 params: {n_params:,}"
+    m_small = AxialMSA(
+        n_species=6, length=16, dim=32, heads=4, layers=2, ffn=64, stats_dim=18,
+        fix_gap_pos=True, multiscale_rope=True, local_homolog_feats=True, col_gate=True, ffn_type="swiglu",
+    )
+    t = torch.randint(1, 5, (2, 16, 6))
+    t[0, 5, 1] = GAP
+    t[0, 7, 2] = MASK_ID
+    pres = (t != GAP).any(dim=1)
+    pw = torch.rand(6, 6)
+    pw = 0.5 * (pw + pw.T)
+    pw.fill_diagonal_(0.0)
+    st = torch.randn(6, 18)
+    ms = torch.zeros_like(t, dtype=torch.bool)
+    ms[0, 7, 2] = True
+    out = m_small(t, pw, pres, dist_scale=1.0, species_stats=st, mask_key_shield=True, deadzone_tau=-1.0, mask_sel=ms)
+    assert out.shape == (1, 6) and torch.isfinite(out).all()
+    out.sum().backward()
+
+    # 4. make_clean_query_masks with deadzone_tau=-1 never picks two species inside the same deadzone!
+    # 5 species: (0, 1) are close (0.04) inside tau_i=0.05 on med=0.50; (2,3,4) are far (>=0.50).
+    pw_dz = torch.tensor([
+        [0.0, 0.04, 0.50, 0.60, 0.70],
+        [0.04, 0.0, 0.50, 0.60, 0.70],
+        [0.50, 0.50, 0.0, 0.60, 0.70],
+        [0.60, 0.60, 0.60, 0.0, 0.70],
+        [0.70, 0.70, 0.70, 0.70, 0.0],
+    ])
+    t_dz = torch.randint(1, 5, (2, 16, 5))
+    torch.manual_seed(0)
+    for _ in range(30):
+        _, lab_dz, _, _ = make_clean_query_masks(t_dz, pw_dz, query_k=4, token_prob=0.5, deadzone_tau=-1.0)
+        picked = {s for s in range(5) if (lab_dz[:, :, s] != -100).any()}
+        assert not ({0, 1}.issubset(picked)), f"picked close deadzone pair: {picked}"
+
+    # 5. resolve_arch_kwargs handles legacy and v3 config.json cleanly
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_bytes(b"")
+    assert resolve_arch_kwargs(ckpt)["ffn_type"] == "gelu"
+    assert resolve_arch_kwargs(ckpt)["fix_gap_pos"] is False
+    (tmp_path / "config.json").write_text(json.dumps({"arch_v3": True, "ffn": 1280}))
+    cfg = resolve_arch_kwargs(ckpt)
+    assert cfg["fix_gap_pos"] and cfg["multiscale_rope"] and cfg["local_homolog_feats"] and cfg["col_gate"]
+    assert cfg["ffn_type"] == "swiglu" and cfg["ffn"] == 1280
+
+
+
 

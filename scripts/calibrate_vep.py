@@ -33,6 +33,7 @@ from metazoangpn.models.axial import (
     AxialMSA,
     GAP,
     MASK_ID,
+    resolve_arch_kwargs,
     resolve_col_attention_flags,
     resolve_dist_scale,
     resolve_stats_dim,
@@ -301,7 +302,18 @@ def cmd_fit(args: argparse.Namespace) -> None:
             print(f"WARNING: stats_dim={stats_dim} but {st_path} missing; using zeros", flush=True)
             st_gpu = torch.zeros((n_species, stats_dim), dtype=torch.float32, device=device)
 
-    model = AxialMSA(n_species, length, dim=args.dim, heads=args.heads, layers=args.layers, ffn=args.ffn, stats_dim=stats_dim)
+    arch = resolve_arch_kwargs(args.model)
+    model = AxialMSA(
+        n_species, length,
+        dim=int(arch["dim"]), heads=int(arch["heads"]),
+        layers=int(arch["layers"]), ffn=int(arch["ffn"]),
+        stats_dim=stats_dim,
+        fix_gap_pos=bool(arch["fix_gap_pos"]),
+        multiscale_rope=bool(arch["multiscale_rope"]),
+        local_homolog_feats=bool(arch["local_homolog_feats"]),
+        col_gate=bool(arch["col_gate"]),
+        ffn_type=str(arch["ffn_type"]),
+    )
     state = torch.load(args.model, map_location="cpu", weights_only=False)
     if all(k.startswith("module.") for k in state):
         state = {k[len("module."):]: v for k, v in state.items()}

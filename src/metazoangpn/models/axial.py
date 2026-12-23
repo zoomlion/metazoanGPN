@@ -75,6 +75,43 @@ def resolve_col_attention_flags(
     return shield, tau
 
 
+def resolve_arch_kwargs(model_path: Path | None) -> dict[str, object]:
+    """Read optional v3 architecture kwargs from sibling ``config.json`` (legacy defaults)."""
+    defaults: dict[str, object] = {
+        "fix_gap_pos": False,
+        "multiscale_rope": False,
+        "local_homolog_feats": False,
+        "col_gate": False,
+        "ffn_type": "gelu",
+        "ffn": 2048,
+        "dim": 512,
+        "heads": 8,
+        "layers": 8,
+    }
+    if model_path is not None:
+        cfg_path = Path(model_path).parent / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text())
+                if cfg.get("arch_v3"):
+                    defaults["fix_gap_pos"] = True
+                    defaults["multiscale_rope"] = True
+                    defaults["local_homolog_feats"] = True
+                    defaults["col_gate"] = True
+                    defaults["ffn_type"] = "swiglu"
+                for k in ("fix_gap_pos", "multiscale_rope", "local_homolog_feats", "col_gate"):
+                    if k in cfg and cfg[k] is not None:
+                        defaults[k] = bool(cfg[k])
+                if cfg.get("ffn_type") is not None:
+                    defaults["ffn_type"] = str(cfg["ffn_type"])
+                for k in ("ffn", "dim", "heads", "layers"):
+                    if cfg.get(k) is not None:
+                        defaults[k] = int(cfg[k])
+            except Exception:
+                pass
+    return defaults
+
+
 def build_deadzone_mask(
     dist: torch.Tensor,
     tau: float,
@@ -128,14 +165,37 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class RoPE(nn.Module):
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, heads: int = 8, multiscale: bool = False) -> None:
         super().__init__()
-        inv = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
-        self.register_buffer("inv_freq", inv, persistent=False)
+        self.multiscale = bool(multiscale)
+        self.heads = int(heads)
+        if self.multiscale and self.heads >= 2:
+            # First half of heads use high-frequency base=64 (1-12 bp codon/motif phase);
+            # second half use medium-frequency base=1024 (12-128 bp splice/motif coupling).
+            idx = torch.arange(0, dim, 2).float() / dim
+            inv_hi = 1.0 / (64.0 ** idx)
+            inv_lo = 1.0 / (1024.0 ** idx)
+            self.register_buffer("inv_freq_hi", inv_hi, persistent=False)
+            self.register_buffer("inv_freq_lo", inv_lo, persistent=False)
+            self.register_buffer("inv_freq", inv_hi, persistent=False)
+        else:
+            inv = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
+            self.register_buffer("inv_freq", inv, persistent=False)
 
     def precompute(self, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # pos: (B*N, L) -> cos, sin: (B*N, 1, L, d) in float32
-        angles = pos.float()[..., None] * self.inv_freq  # (B*N, L, d/2)
+        # pos: (B*N, L) -> cos, sin: (B*N, 1_or_H, L, d) in float32
+        pos_f = pos.float()[..., None]
+        if self.multiscale and self.heads >= 2:
+            h_hi = self.heads // 2
+            h_lo = self.heads - h_hi
+            ang_hi = pos_f * self.inv_freq_hi
+            ang_lo = pos_f * self.inv_freq_lo
+            cos_hi = torch.cos(ang_hi).repeat_interleave(2, dim=-1)[:, None].expand(-1, h_hi, -1, -1)
+            sin_hi = torch.sin(ang_hi).repeat_interleave(2, dim=-1)[:, None].expand(-1, h_hi, -1, -1)
+            cos_lo = torch.cos(ang_lo).repeat_interleave(2, dim=-1)[:, None].expand(-1, h_lo, -1, -1)
+            sin_lo = torch.sin(ang_lo).repeat_interleave(2, dim=-1)[:, None].expand(-1, h_lo, -1, -1)
+            return torch.cat([cos_hi, cos_lo], dim=1), torch.cat([sin_hi, sin_lo], dim=1)
+        angles = pos_f * self.inv_freq  # (B*N, L, d/2)
         cos = torch.cos(angles).repeat_interleave(2, dim=-1)[:, None]
         sin = torch.sin(angles).repeat_interleave(2, dim=-1)[:, None]
         return cos, sin
@@ -186,13 +246,51 @@ def build_dist_features(dist: torch.Tensor, dist_scale: float | None = None) -> 
     return torch.stack([d_norm, d_norm ** 2, torch.log1p(d_norm * 10.0)], dim=-1)
 
 
+def build_local_homolog_features(tokens_bnl: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute window-local pairwise identity/overlap and gap-edge cues (ZERO target leak).
+
+    Uses strictly unmasked ACGT tokens (1..4); ``MASK_ID=5`` and ``GAP=0`` are excluded.
+    Returns:
+      - ``pair_feats``: ``(B, N, N, 2)`` = ``[local_identity, local_overlap_frac]``
+      - ``gap_edge``  : ``(B, N, L, 2)`` = ``[left_is_gap, right_is_gap]``
+    """
+    b, n, l = tokens_bnl.shape
+    obs = (tokens_bnl >= 1) & (tokens_bnl <= 4)  # excludes GAP and MASK_ID
+    obs_f = obs.to(torch.float32)
+    # Exact pairwise identical-base count via single BMM over 4-channel one-hot
+    oh = F.one_hot(tokens_bnl.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32)  # (B, N, L, 4)
+    oh_flat = oh.reshape(b, n, l * 4)
+    matches = torch.bmm(oh_flat, oh_flat.transpose(1, 2))  # (B, N, N)
+    overlap = torch.bmm(obs_f, obs_f.transpose(1, 2))  # (B, N, N)
+    local_id = matches / overlap.clamp(min=1.0)
+    local_ov = overlap / float(max(1, l))
+    pair_feats = torch.stack([local_id, local_ov], dim=-1)
+
+    is_gap = (tokens_bnl == GAP).to(torch.float32)
+    left_gap = F.pad(is_gap[:, :, :-1], (1, 0), value=0.0)
+    right_gap = F.pad(is_gap[:, :, 1:], (0, 1), value=0.0)
+    gap_edge = torch.stack([left_gap, right_gap], dim=-1)
+    return pair_feats, gap_edge
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden: int) -> None:
+        super().__init__()
+        self.w_gate_up = nn.Linear(dim, hidden * 2)
+        self.w_down = nn.Linear(hidden, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g, u = self.w_gate_up(x).chunk(2, dim=-1)
+        return self.w_down(F.silu(g) * u)
+
+
 class RowAttention(nn.Module):
-    def __init__(self, dim: int, heads: int) -> None:
+    def __init__(self, dim: int, heads: int, multiscale_rope: bool = False) -> None:
         super().__init__()
         self.heads = heads
         self.qkv = nn.Linear(dim, dim * 3)
         self.out = nn.Linear(dim, dim)
-        self.rope = RoPE(dim // heads)
+        self.rope = RoPE(dim // heads, heads=heads, multiscale=multiscale_rope)
 
     def forward(
         self,
@@ -221,15 +319,28 @@ class RowAttention(nn.Module):
 
 
 class ColumnAttention(nn.Module):
-    def __init__(self, dim: int, heads: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        dist_feat_dim: int = 3,
+        col_gate: bool = False,
+    ) -> None:
         super().__init__()
         self.heads = heads
         self.qkv = nn.Linear(dim, dim * 3)
         self.out = nn.Linear(dim, dim)
         self.bias_mlp = nn.Sequential(
-            nn.Linear(3, 64), nn.SiLU(), nn.Linear(64, heads)
+            nn.Linear(dist_feat_dim, 64), nn.SiLU(), nn.Linear(64, heads)
         )
         self.self_bias = nn.Parameter(torch.zeros(heads))
+        if col_gate:
+            self.gate = nn.Linear(dim, dim)
+            # Open-gate init so gradients flow cleanly from step 0.
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, 1.0)
+        else:
+            self.gate = None
 
     def forward(
         self,
@@ -277,20 +388,35 @@ class ColumnAttention(nn.Module):
             out = out.permute(0, 3, 1, 2, 4).reshape(b, n, l, d)
         else:
             out = out.permute(0, 1, 3, 2, 4).reshape(b, l, n, d)
+        if self.gate is not None:
+            out = out * torch.sigmoid(self.gate(x))
         return self.out(out)
 
 
 class Block(nn.Module):
-    def __init__(self, dim: int, heads: int, ffn: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        ffn: int,
+        *,
+        multiscale_rope: bool = False,
+        dist_feat_dim: int = 3,
+        col_gate: bool = False,
+        ffn_type: str = "gelu",
+    ) -> None:
         super().__init__()
         self.row_norm = nn.LayerNorm(dim)
-        self.row_attn = RowAttention(dim, heads)
+        self.row_attn = RowAttention(dim, heads, multiscale_rope=multiscale_rope)
         self.col_norm = nn.LayerNorm(dim)
-        self.col_attn = ColumnAttention(dim, heads)
+        self.col_attn = ColumnAttention(dim, heads, dist_feat_dim=dist_feat_dim, col_gate=col_gate)
         self.ffn_norm = nn.LayerNorm(dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, ffn), nn.GELU(), nn.Linear(ffn, dim)
-        )
+        if ffn_type == "swiglu":
+            self.ffn = SwiGLU(dim, ffn)
+        else:
+            self.ffn = nn.Sequential(
+                nn.Linear(dim, ffn), nn.GELU(), nn.Linear(ffn, dim)
+            )
 
     def forward(
         self,
@@ -346,11 +472,18 @@ class AxialMSA(nn.Module):
         ffn: int = 2048,
         stats_dim: int = 0,
         stats_dropout: float = 0.0,
+        fix_gap_pos: bool = False,
+        multiscale_rope: bool = False,
+        local_homolog_feats: bool = False,
+        col_gate: bool = False,
+        ffn_type: str = "gelu",
     ) -> None:
         super().__init__()
         self.token = nn.Embedding(VOCAB, dim)
         self.stats_dim = int(stats_dim)
         self.stats_dropout = float(stats_dropout)
+        self.fix_gap_pos = bool(fix_gap_pos)
+        self.local_homolog_feats = bool(local_homolog_feats)
         if self.stats_dim > 0:
             # Pure ID-free genomic composition vector (GC, CpG O/E, 16-dim 2-mer).
             # Small init ensures near-identity perturbation at start of training.
@@ -359,8 +492,25 @@ class AxialMSA(nn.Module):
             nn.init.zeros_(self.stats_proj.bias)
         else:
             self.stats_proj = None
+        if self.local_homolog_feats:
+            self.gap_edge_proj = nn.Linear(2, dim)
+            nn.init.normal_(self.gap_edge_proj.weight, std=1e-3)
+            nn.init.zeros_(self.gap_edge_proj.bias)
+            dist_feat_dim = 5
+        else:
+            self.gap_edge_proj = None
+            dist_feat_dim = 3
         self.blocks = nn.ModuleList(
-            [Block(dim, heads, ffn) for _ in range(layers)]
+            [
+                Block(
+                    dim, heads, ffn,
+                    multiscale_rope=multiscale_rope,
+                    dist_feat_dim=dist_feat_dim,
+                    col_gate=col_gate,
+                    ffn_type=ffn_type,
+                )
+                for _ in range(layers)
+            ]
         )
         self.norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, VOCAB)
@@ -389,11 +539,17 @@ class AxialMSA(nn.Module):
 
         flat_tokens = tokens_bnl.reshape(b * n, l)
         valid = flat_tokens != GAP
-        pos = torch.cumsum(valid.long(), dim=1) * valid.long()
+        pos = torch.cumsum(valid.long(), dim=1)
+        if not self.fix_gap_pos:
+            pos = pos * valid.long()
         cos, sin = self.blocks[0].row_attn.rope.precompute(pos)
         row_key_mask = build_row_key_mask(valid, legacy_eye_mask=legacy_eye_mask)
 
         dist_feats = build_dist_features(dist, dist_scale)
+        gap_edge = None
+        if self.local_homolog_feats:
+            pair_local, gap_edge = build_local_homolog_features(tokens_bnl)
+            dist_feats = torch.cat([dist_feats, pair_local.to(dist_feats.dtype)], dim=-1)
         col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
         allowed = present[:, None, None, :].bool()  # (B, 1, 1, N)
         if deadzone_tau != 0.0:
@@ -416,6 +572,8 @@ class AxialMSA(nn.Module):
             .masked_fill_(~col_key, float("-inf"))
             .unsqueeze(2)
         )  # (B, 1_or_L, 1, N, N)
+        if self.gap_edge_proj is not None and gap_edge is not None:
+            x = x + self.gap_edge_proj(gap_edge.to(device=x.device, dtype=x.dtype))
         if self.stats_proj is not None and species_stats is not None:
             st = species_stats.to(device=x.device, dtype=x.dtype)
             if st.dim() == 2:

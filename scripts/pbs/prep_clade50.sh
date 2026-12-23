@@ -26,6 +26,7 @@ export PYTHONPATH=src
 export PATH="/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin:$HOME/.pixi/bin:$PATH"
 PY=.pixi/envs/default/bin/python
 FAMSA=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/famsa
+MAFFT=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/mafft
 FASTTREE=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/FastTreeMP
 MCL=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/mcl
 MMSEQS="${MMSEQS:-mmseqs}"
@@ -113,7 +114,7 @@ if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
     --max-len-ratio 3.0 \
     --max-len 2000 \
     --workers "$WORKERS" \
-    --famsa-bin "$FAMSA" \
+    --aligner mafft --mafft-bin "$MAFFT" --mafft-retree 2 \
     --tmp-dir "$TMP_CNEX" \
     "${REF_ARGS[@]}"
   rm -rf "$TMP_CNEX"
@@ -176,6 +177,7 @@ if [ ! -s "data-root/raw/${CLADE}_exon64/elements.fas" ]; then
     --species "$WORK/species.txt" \
     --work "$WORK/genomic" \
     --workers "$WORKERS" \
+    --aligner mafft --mafft-bin "$MAFFT" --mafft-retree 1 \
     --min-core-ident 0.50 \
     --min-core-cov 0.50 \
     --max-core-len-diff 0 \

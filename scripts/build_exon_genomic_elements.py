@@ -44,28 +44,46 @@ def revcomp(seq: str) -> str:
     return seq.translate(COMPLEMENT)[::-1]
 
 
-def famsa_align(rows: list[tuple[str, str]], work: Path) -> dict[str, str]:
+def align_dna(
+    rows: list[tuple[str, str]],
+    work: Path,
+    aligner: str = "mafft",
+    aligner_bin: str = "mafft",
+    mafft_retree: int = 1,
+) -> dict[str, str]:
+    """Align short DNA intron flanks with MAFFT --nuc (proper nucleotide scoring)."""
     pid = os.getpid()
     tmpdir = work / f"flank_w{pid}"
     tmpdir.mkdir(parents=True, exist_ok=True)
-    src, dst = tmpdir / "in.fa", tmpdir / "out.fa"
+    src = tmpdir / "in.fa"
     src.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
-    proc = subprocess.run(["famsa", "-t", "1", str(src), str(dst)],
-                          capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr[-400:])
+    if aligner == "mafft":
+        proc = subprocess.run(
+            [aligner_bin, "--nuc", "--retree", str(mafft_retree), "--maxiterate", "0", "--quiet", "--thread", "1", str(src)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr[-400:])
+        text = proc.stdout
+    else:
+        dst = tmpdir / "out.fa"
+        proc = subprocess.run([aligner_bin, "-t", "1", str(src), str(dst)],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr[-400:])
+        text = dst.read_text()
     out: dict[str, str] = {}
     name, chunks = None, []
-    for line in dst.read_text().splitlines():
+    for line in text.splitlines():
         if line.startswith(">"):
             if name is not None:
-                out[name] = "".join(chunks)
+                out[name] = "".join(chunks).upper()
             name = line[1:].split()[0]
             chunks = []
         else:
             chunks.append(line.strip())
     if name is not None:
-        out[name] = "".join(chunks)
+        out[name] = "".join(chunks).upper()
     return out
 
 
@@ -288,7 +306,7 @@ def _filter_core_outliers(
 
 
 def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
-    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal = task
+    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal, aligner, aligner_bin, mafft_retree = task
     core, left, right, meta, ext = payload
     core = _filter_core_outliers(core, min_core_ident, min_core_cov)
     if len(core) < 4:
@@ -303,11 +321,11 @@ def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
         if len(set(l_vals)) == 1:
             left_aln = {sp: left[sp] for sp in core}
         else:
-            left_aln = famsa_align([(sp, left[sp]) for sp in core], work)
+            left_aln = align_dna([(sp, left[sp]) for sp in core], work, aligner, aligner_bin, mafft_retree)
         if len(set(r_vals)) == 1:
             right_aln = {sp: right[sp] for sp in core}
         else:
-            right_aln = famsa_align([(sp, right[sp]) for sp in core], work)
+            right_aln = align_dna([(sp, right[sp]) for sp in core], work, aligner, aligner_bin, mafft_retree)
     except Exception:
         return None, {"dropped_align": 1}
     sps_ok = [sp for sp in core if sp in left_aln and sp in right_aln]
@@ -370,6 +388,12 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--min-species", type=int, default=4)
     parser.add_argument("--workers", type=int, default=64)
+    parser.add_argument("--aligner", choices=("mafft", "famsa"), default="mafft",
+                        help="DNA flank aligner (default: mafft --nuc; famsa uses protein MIQS matrix!)")
+    parser.add_argument("--mafft-bin", default="mafft")
+    parser.add_argument("--mafft-retree", type=int, default=1,
+                        help="MAFFT --retree setting for short flanks (1=fastest, 2=balanced)")
+    parser.add_argument("--famsa-bin", default="famsa")
     args = parser.parse_args()
 
     work = args.work
@@ -573,6 +597,9 @@ def main() -> None:
             args.min_core_ident,
             args.min_core_cov,
             args.protect_proximal,
+            args.aligner,
+            args.mafft_bin if args.aligner == "mafft" else args.famsa_bin,
+            args.mafft_retree,
         ))
     n_plans = len(plans)
     plans = []

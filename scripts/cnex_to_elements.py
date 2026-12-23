@@ -181,10 +181,18 @@ def _resolve_species_streaming(payload: tuple[str, str, dict[str, list[tuple[int
 
 
 def _init_worker(
-    famsa_bin: str, tmp_root: str, min_col_species: int, min_col_frac: float, min_species: int
+    aligner: str,
+    aligner_bin: str,
+    mafft_retree: int,
+    tmp_root: str,
+    min_col_species: int,
+    min_col_frac: float,
+    min_species: int,
 ) -> None:
-    global _FAMSA_BIN, _TMP_ROOT, _MIN_COL_SPECIES, _MIN_COL_FRAC, _MIN_SPECIES
-    _FAMSA_BIN = famsa_bin
+    global _ALIGNER, _ALIGNER_BIN, _MAFFT_RETREE, _TMP_ROOT, _MIN_COL_SPECIES, _MIN_COL_FRAC, _MIN_SPECIES
+    _ALIGNER = aligner
+    _ALIGNER_BIN = aligner_bin
+    _MAFFT_RETREE = int(mafft_retree)
     _TMP_ROOT = Path(tmp_root) / f"w_{os.getpid()}"
     _TMP_ROOT.mkdir(parents=True, exist_ok=True)
     _MIN_COL_SPECIES = min_col_species
@@ -212,19 +220,30 @@ def parse_contig_header(header: str) -> tuple[str, str, str, str, str] | None:
 
 def align_block(rows: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
     src = _TMP_ROOT / "in.fa"
-    dst = _TMP_ROOT / "out.fa"
     src.write_text("".join(f">{h}\n{s}\n" for h, s in rows))
-    proc = subprocess.run(
-        [_FAMSA_BIN, "-t", "1", str(src), str(dst)],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return None
+    if _ALIGNER == "mafft":
+        proc = subprocess.run(
+            [_ALIGNER_BIN, "--nuc", "--retree", str(_MAFFT_RETREE), "--maxiterate", "0", "--quiet", "--thread", "1", str(src)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return None
+        text = proc.stdout
+    else:
+        dst = _TMP_ROOT / "out.fa"
+        proc = subprocess.run(
+            [_ALIGNER_BIN, "-t", "1", str(src), str(dst)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return None
+        text = dst.read_text()
     out: list[tuple[str, str]] = []
     name: str | None = None
     chunks: list[str] = []
-    for line in dst.read_text().splitlines():
+    for line in text.splitlines():
         if line.startswith(">"):
             if name is not None:
                 out.append((name, "".join(chunks).upper()))
@@ -279,6 +298,11 @@ def main() -> None:
     parser.add_argument("--index-out", type=Path, default=None,
                         help="optional parquet index output (default: <out_dir>/index.parquet with --ref-genome)")
     parser.add_argument("--workers", type=int, default=32)
+    parser.add_argument("--aligner", choices=("mafft", "famsa"), default="mafft",
+                        help="DNA MSA tool (default: mafft --nuc; famsa uses protein MIQS matrix!)")
+    parser.add_argument("--mafft-bin", default="mafft")
+    parser.add_argument("--mafft-retree", type=int, default=2,
+                        help="MAFFT --retree setting (1=fastest, 2=default balanced)")
     parser.add_argument("--famsa-bin", default="famsa")
     parser.add_argument("--tmp-dir", type=Path, default=Path("/dev/shm/gpn_cnex_aln"))
     parser.add_argument("--limit", type=int, default=None)
@@ -429,7 +453,15 @@ def main() -> None:
             max_workers=args.workers,
             mp_context=ctx,
             initializer=_init_worker,
-            initargs=(args.famsa_bin, str(args.tmp_dir), args.min_col_species, args.min_col_frac, args.min_species),
+            initargs=(
+                args.aligner,
+                args.mafft_bin if args.aligner == "mafft" else args.famsa_bin,
+                args.mafft_retree,
+                str(args.tmp_dir),
+                args.min_col_species,
+                args.min_col_frac,
+                args.min_species,
+            ),
         ) as pool,
     ):
         for done, res in enumerate(pool.map(align_block, blocks, chunksize=64), 1):

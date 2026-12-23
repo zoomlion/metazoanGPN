@@ -364,3 +364,33 @@ def test_deadzone_mask_and_col_attention_mask_key_shield(tmp_path):
     assert resolve_col_attention_flags(ckpt, mask_key_shield=False, deadzone_tau=0.0) == (False, 0.0)
 
 
+def test_column_attention_bnl_and_mask_bias_equivalence():
+    import torch
+    from metazoangpn.models.axial import ColumnAttention, MASK_ID
+
+    torch.manual_seed(0)
+    b, l, n, d = 2, 12, 8, 32
+    ca = ColumnAttention(d, heads=4).eval()
+    x_bln = torch.randn(b, l, n, d)
+    x_bnl = x_bln.permute(0, 2, 1, 3).contiguous()
+    pw = torch.rand(n, n)
+    pw = 0.5 * (pw + pw.T)
+    pw.fill_diagonal_(0.0)
+    present = torch.ones(b, n, dtype=torch.bool)
+    present[0, -1] = False
+    tokens = torch.randint(1, 5, (b, l, n))
+    tokens[1, 3, 2] = MASK_ID
+    eye = torch.eye(n, dtype=torch.bool)[None, None]
+    for shield in (False, True):
+        allowed = present[:, None, None, :]
+        if shield:
+            allowed = allowed & (tokens != MASK_ID)[:, :, None, :]
+        col_key = allowed | eye
+        col_mask_bias = torch.zeros(col_key.shape, dtype=x_bln.dtype).masked_fill_(~col_key, float("-inf")).unsqueeze(2)
+        with torch.no_grad():
+            o_ref = ca(x_bln, pw[None], present, eye=eye, col_key=col_key, bnl_layout=False)
+            o_opt = ca(x_bnl, pw[None], present, eye=eye, col_mask_bias=col_mask_bias, bnl_layout=True).permute(0, 2, 1, 3)
+        assert torch.allclose(o_ref, o_opt, atol=1e-5, rtol=1e-5), f"mismatch shield={shield}: {(o_ref - o_opt).abs().max()}"
+
+
+

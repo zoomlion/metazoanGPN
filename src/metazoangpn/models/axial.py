@@ -227,30 +227,43 @@ class ColumnAttention(nn.Module):
         dist_feats: torch.Tensor | None = None,
         eye: torch.Tensor | None = None,
         col_key: torch.Tensor | None = None,
+        col_mask_bias: torch.Tensor | None = None,
+        bnl_layout: bool = False,
     ):
-        # x: (B, L, N, H); dist: (B, N, N); present: (B, N)
-        b, l, n, d = x.shape
-        qkv = self.qkv(x).view(b, l, n, 3, self.heads, d // self.heads)
-        q, k, v = qkv.permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, L, h, N, dh)
+        # x: (B, N, L, D) when bnl_layout=True, else (B, L, N, D)
+        if bnl_layout:
+            b, n, l, d = x.shape
+            qkv = self.qkv(x).view(b, n, l, 3, self.heads, d // self.heads)
+            q, k, v = qkv.permute(3, 0, 2, 4, 1, 5).unbind(0)  # (B, L, h, N, dh)
+        else:
+            b, l, n, d = x.shape
+            qkv = self.qkv(x).view(b, l, n, 3, self.heads, d // self.heads)
+            q, k, v = qkv.permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, L, h, N, dh)
 
         if dist_feats is None:
             dist_feats = build_dist_features(dist, dist_scale)
         if eye is None:
             eye = torch.eye(n, device=x.device, dtype=torch.bool)[None, None]
-        if col_key is None:
-            # absent species are masked; biological indel gaps are kept as keys
-            col_key = present[:, None, None, :].bool() | eye  # (B, 1, N, N)
 
         bias = self.bias_mlp(dist_feats).permute(0, 3, 1, 2)  # (B, h, N, N)
         bias = bias + self.self_bias[None, :, None, None] * eye
-        if col_key.shape[1] == 1:
-            # keep shape (B, 1, h, N, N) so SDPA broadcasts over L without materialising L copies
-            attn_mask = bias.to(q.dtype).masked_fill(~col_key, float("-inf"))[:, None]
+        if col_mask_bias is not None:
+            # Precomputed single-head additive bias (B, 1_or_L, 1, N, N); fused by Triton.
+            mask_b = col_mask_bias if col_mask_bias.dtype == q.dtype else col_mask_bias.to(q.dtype)
+            attn_mask = bias.to(q.dtype)[:, None] + mask_b
         else:
-            # per-position MASK-key shielding: (B, L, h, N, N)
-            attn_mask = bias.to(q.dtype)[:, None].masked_fill(~col_key[:, :, None, :, :], float("-inf"))
+            if col_key is None:
+                # absent species are masked; biological indel gaps are kept as keys
+                col_key = present[:, None, None, :].bool() | eye  # (B, 1, N, N)
+            if col_key.shape[1] == 1:
+                attn_mask = bias.to(q.dtype).masked_fill(~col_key, float("-inf"))[:, None]
+            else:
+                attn_mask = bias.to(q.dtype)[:, None].masked_fill(~col_key[:, :, None, :, :], float("-inf"))
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-        out = out.permute(0, 1, 3, 2, 4).reshape(b, l, n, d)
+        if bnl_layout:
+            out = out.permute(0, 3, 1, 2, 4).reshape(b, n, l, d)
+        else:
+            out = out.permute(0, 1, 3, 2, 4).reshape(b, l, n, d)
         return self.out(out)
 
 
@@ -280,6 +293,7 @@ class Block(nn.Module):
         dist_feats: torch.Tensor | None = None,
         col_eye: torch.Tensor | None = None,
         col_key: torch.Tensor | None = None,
+        col_mask_bias: torch.Tensor | None = None,
         legacy_eye_mask: bool = False,
     ) -> torch.Tensor:
         b, n, l, d = x.shape
@@ -293,14 +307,16 @@ class Block(nn.Module):
         ).reshape(b, n, l, d)
         x = x + h
         h = self.col_attn(
-            self.col_norm(x).permute(0, 2, 1, 3),
+            self.col_norm(x),
             dist,
             present,
             dist_scale,
             dist_feats=dist_feats,
             eye=col_eye,
             col_key=col_key,
-        ).permute(0, 2, 1, 3)
+            col_mask_bias=col_mask_bias,
+            bnl_layout=True,
+        )
         x = x + h
         x = x + self.ffn(self.ffn_norm(x))
         return x
@@ -374,6 +390,19 @@ class AxialMSA(nn.Module):
         col_key = allowed | col_eye
 
         x = self.token(tokens_bnl)  # (B, N, L, H)
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x.is_cuda and torch.is_autocast_enabled())
+            else x.dtype
+        )
+        # Cast RoPE cos/sin and precompute single-head additive column mask bias ONCE for all blocks.
+        cos = cos.to(compute_dtype)
+        sin = sin.to(compute_dtype)
+        col_mask_bias = (
+            torch.zeros(col_key.shape, dtype=compute_dtype, device=x.device)
+            .masked_fill_(~col_key, float("-inf"))
+            .unsqueeze(2)
+        )  # (B, 1_or_L, 1, N, N)
         if self.stats_proj is not None and species_stats is not None:
             st = species_stats.to(device=x.device, dtype=x.dtype)
             if st.dim() == 2:
@@ -396,6 +425,7 @@ class AxialMSA(nn.Module):
                 dist_feats=dist_feats,
                 col_eye=col_eye,
                 col_key=col_key,
+                col_mask_bias=col_mask_bias,
                 legacy_eye_mask=legacy_eye_mask,
             )
         return x.permute(0, 2, 1, 3)  # (B, L, N, H)

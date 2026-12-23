@@ -330,6 +330,13 @@ def backtranslate(aligned: str, cds: str) -> str | None:
     return "".join(out)
 
 
+def normalize_terminal_stop_x(tr: str, prot: str) -> str:
+    """Strip a single trailing 'X' when ``03.asterisk2X.sh`` converted a stop codon to 'X'."""
+    if prot.endswith("X") and len(prot) == len(tr) + 1:
+        return prot[:-1]
+    return prot
+
+
 def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
     task, work, min_ident, min_cov, aligner, famsa_bin = payload
     human, cds_map, prot_map, meta = task
@@ -340,6 +347,7 @@ def align_group(payload) -> tuple[list[tuple[str, str]] | None, dict, int]:
     for sp, prot in prot_map.items():
         cds = cds_map[sp]
         tr = translate(cds).rstrip("*")
+        prot = normalize_terminal_stop_x(tr, prot)
         if tr != prot:
             # Tolerate rare internal X/U/ambiguous-codon mismatches when length
             # matches exactly and >= 98% of residues agree.

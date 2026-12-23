@@ -366,4 +366,17 @@ def test_exon64_recovers_stop_codon_last_exon_flush(tmp_path: Path):
     assert ">SpA.chr2-:14-42" in text
 
 
+def test_normalize_terminal_stop_x():
+    """Only strip a single trailing 'X' when len(prot) == len(tr) + 1 (03.asterisk2X artifact)."""
+    mod = _load_script("scripts/build_exon_elements.py", "build_exon_elements")
+    # 03.asterisk2X.sh turned terminal stop '*' into 'X' -> len(prot) == len(tr) + 1
+    assert mod.normalize_terminal_stop_x("MAGK", "MAGKX") == "MAGK"
+    # Genuine ambiguous C-terminal codon 'NNN' -> same length, keep trailing 'X'
+    assert mod.normalize_terminal_stop_x("MAGX", "MAGX") == "MAGX"
+    # Already clean protein
+    assert mod.normalize_terminal_stop_x("MAGK", "MAGK") == "MAGK"
+    # Mismatched length unrelated to stop-X -> untouched so QA still drops it
+    assert mod.normalize_terminal_stop_x("MAGK", "MAGKXX") == "MAGKXX"
+
+
 

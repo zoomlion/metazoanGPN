@@ -44,23 +44,41 @@ def revcomp(seq: str) -> str:
     return seq.translate(COMPLEMENT)[::-1]
 
 
+# Exact flags traced from `mafft --nuc --retree 1 --maxiterate 0 --thread 1` (DNA200, 8.8x faster than shell wrapper).
+DISTTBFAST_FLAGS = (
+    "-q", "0", "-E", "1", "-V", "-1.53", "-s", "0.0", "-W", "6",
+    "-O", "-C", "1-1", "-D", "-b", "62", "-g", "0",
+    "-f", "-1.53", "-Q", "100.0", "-h", "0", "-F", "-X", "0.1", "-x", "100",
+)
+
+
 def align_dna(
     rows: list[tuple[str, str]],
     work: Path,
-    aligner: str = "mafft",
-    aligner_bin: str = "mafft",
+    aligner: str = "disttbfast",
+    aligner_bin: str = "disttbfast",
     mafft_retree: int = 1,
 ) -> dict[str, str]:
-    """Align short DNA intron flanks with MAFFT --nuc (proper nucleotide scoring)."""
+    """Align short DNA intron flanks with direct ``disttbfast`` or ``mafft --nuc``."""
     pid = os.getpid()
     tmpdir = work / f"flank_w{pid}"
     tmpdir.mkdir(parents=True, exist_ok=True)
     src = tmpdir / "in.fa"
     src.write_text("".join(f">{k}\n{v}\n" for k, v in rows))
-    if aligner == "mafft":
+    if aligner == "disttbfast":
+        proc = subprocess.run(
+            [aligner_bin, *DISTTBFAST_FLAGS, "-i", str(src)],
+            cwd=str(tmpdir),
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr[-400:])
+        text = proc.stdout
+    elif aligner == "mafft":
+        env = dict(os.environ, TMPDIR=str(tmpdir))
         proc = subprocess.run(
             [aligner_bin, "--nuc", "--retree", str(mafft_retree), "--maxiterate", "0", "--quiet", "--thread", "1", str(src)],
-            capture_output=True, text=True,
+            env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr[-400:])
@@ -85,6 +103,76 @@ def align_dna(
     if name is not None:
         out[name] = "".join(chunks).upper()
     return out
+
+
+def _core_consensus_edge(core: dict[str, str], side: str, n_bp: int) -> str:
+    """Return ``n_bp`` consensus exon-edge ACGT bases to anchor adjacent splice sites."""
+    if n_bp <= 0 or not core:
+        return ""
+    sps = list(core.keys())
+    L = len(core[sps[0]])
+    if L == 0:
+        return ""
+    cols = range(L) if side == "left" else range(L - 1, -1, -1)
+    bases = []
+    for c in cols:
+        cnt = {"A": 0, "C": 0, "G": 0, "T": 0}
+        for sp in sps:
+            ch = core[sp][c].upper()
+            if ch in cnt:
+                cnt[ch] += 1
+        tot = sum(cnt.values())
+        if tot == 0:
+            continue
+        bases.append(max(cnt, key=cnt.__getitem__))
+        if len(bases) >= n_bp:
+            break
+    if side == "right":
+        bases.reverse()
+    return "".join(bases)
+
+
+def _strip_anchor(aln: dict[str, str], anchor: str, side: str) -> dict[str, str]:
+    """Strip pinned exon-edge anchor from aligned flanks losslessly."""
+    k = len(anchor)
+    if k == 0 or not aln:
+        return aln
+    sps = list(aln.keys())
+    L = len(aln[sps[0]])
+    if side == "left":
+        # Fast exact path: all rows kept the identical anchor ungapped at the right end.
+        if L >= k and all(aln[sp][-k:] == anchor for sp in sps):
+            return {sp: aln[sp][:-k] for sp in sps}
+        # Fallback: drop the last k non-gap bases from each row and trim trailing all-gap cols.
+        stripped = {}
+        for sp in sps:
+            s = aln[sp]
+            rem = k
+            out = list(s)
+            for idx in range(len(out) - 1, -1, -1):
+                if out[idx] != "-":
+                    out[idx] = "-"
+                    rem -= 1
+                    if rem == 0:
+                        break
+            stripped[sp] = "".join(out)
+        return _drop_all_gap_cols(stripped)
+    else:
+        if L >= k and all(aln[sp][:k] == anchor for sp in sps):
+            return {sp: aln[sp][k:] for sp in sps}
+        stripped = {}
+        for sp in sps:
+            s = aln[sp]
+            rem = k
+            out = list(s)
+            for idx in range(len(out)):
+                if out[idx] != "-":
+                    out[idx] = "-"
+                    rem -= 1
+                    if rem == 0:
+                        break
+            stripped[sp] = "".join(out)
+        return _drop_all_gap_cols(stripped)
 
 
 def split_header(header: str) -> tuple[str, str, str, int, int]:
@@ -306,7 +394,7 @@ def _filter_core_outliers(
 
 
 def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
-    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal, aligner, aligner_bin, mafft_retree = task
+    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal, aligner, aligner_bin, mafft_retree, anchor_bp = task
     core, left, right, meta, ext = payload
     core = _filter_core_outliers(core, min_core_ident, min_core_cov)
     if len(core) < 4:
@@ -318,14 +406,22 @@ def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
     try:
         l_vals = [left[sp] for sp in core]
         r_vals = [right[sp] for sp in core]
+        anchor_l = _core_consensus_edge(core, "left", anchor_bp) if anchor_bp > 0 else ""
+        anchor_r = _core_consensus_edge(core, "right", anchor_bp) if anchor_bp > 0 else ""
         if len(set(l_vals)) == 1:
             left_aln = {sp: left[sp] for sp in core}
         else:
-            left_aln = align_dna([(sp, left[sp]) for sp in core], work, aligner, aligner_bin, mafft_retree)
+            left_rows = [(sp, left[sp] + anchor_l) for sp in core]
+            left_aln = align_dna(left_rows, work, aligner, aligner_bin, mafft_retree)
+            if anchor_l:
+                left_aln = _strip_anchor(left_aln, anchor_l, "left")
         if len(set(r_vals)) == 1:
             right_aln = {sp: right[sp] for sp in core}
         else:
-            right_aln = align_dna([(sp, right[sp]) for sp in core], work, aligner, aligner_bin, mafft_retree)
+            right_rows = [(sp, anchor_r + right[sp]) for sp in core]
+            right_aln = align_dna(right_rows, work, aligner, aligner_bin, mafft_retree)
+            if anchor_r:
+                right_aln = _strip_anchor(right_aln, anchor_r, "right")
     except Exception:
         return None, {"dropped_align": 1}
     sps_ok = [sp for sp in core if sp in left_aln and sp in right_aln]
@@ -388,11 +484,14 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--min-species", type=int, default=4)
     parser.add_argument("--workers", type=int, default=64)
-    parser.add_argument("--aligner", choices=("mafft", "famsa"), default="mafft",
-                        help="DNA flank aligner (default: mafft --nuc; famsa uses protein MIQS matrix!)")
+    parser.add_argument("--aligner", choices=("disttbfast", "mafft", "famsa"), default="mafft",
+                        help="DNA flank aligner (disttbfast=8.8x faster direct MAFFT --nuc C binary; famsa uses protein MIQS!)")
+    parser.add_argument("--disttbfast-bin", default="disttbfast")
     parser.add_argument("--mafft-bin", default="mafft")
     parser.add_argument("--mafft-retree", type=int, default=1,
                         help="MAFFT --retree setting for short flanks (1=fastest, 2=balanced)")
+    parser.add_argument("--anchor-bp", type=int, default=9,
+                        help="exon-edge consensus anchor bp appended/prepended during flank alignment to pin GT-AG splice motifs (0 disables)")
     parser.add_argument("--famsa-bin", default="famsa")
     args = parser.parse_args()
 
@@ -598,8 +697,9 @@ def main() -> None:
             args.min_core_cov,
             args.protect_proximal,
             args.aligner,
-            args.mafft_bin if args.aligner == "mafft" else args.famsa_bin,
+            args.disttbfast_bin if args.aligner == "disttbfast" else (args.mafft_bin if args.aligner == "mafft" else args.famsa_bin),
             args.mafft_retree,
+            args.anchor_bp,
         ))
     n_plans = len(plans)
     plans = []

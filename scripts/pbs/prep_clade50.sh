@@ -27,6 +27,7 @@ export PATH="/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin:$HOME/.pixi/
 PY=.pixi/envs/default/bin/python
 FAMSA=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/famsa
 MAFFT=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/mafft
+DISTTBFAST=/public/home/zhengjiangmin/miniconda3/envs/of3_env/libexec/mafft/disttbfast
 FASTTREE=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/FastTreeMP
 MCL=/public/home/zhengjiangmin/miniconda3/envs/of3_env/bin/mcl
 MMSEQS="${MMSEQS:-mmseqs}"
@@ -114,7 +115,7 @@ if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
     --max-len-ratio 3.0 \
     --max-len 2000 \
     --workers "$WORKERS" \
-    --aligner mafft --mafft-bin "$MAFFT" --mafft-retree 2 \
+    --aligner disttbfast --disttbfast-bin "$DISTTBFAST" \
     --tmp-dir "$TMP_CNEX" \
     "${REF_ARGS[@]}"
   rm -rf "$TMP_CNEX"
@@ -177,7 +178,8 @@ if [ ! -s "data-root/raw/${CLADE}_exon64/elements.fas" ]; then
     --species "$WORK/species.txt" \
     --work "$WORK/genomic" \
     --workers "$WORKERS" \
-    --aligner mafft --mafft-bin "$MAFFT" --mafft-retree 1 \
+    --aligner disttbfast --disttbfast-bin "$DISTTBFAST" \
+    --anchor-bp 9 \
     --min-core-ident 0.50 \
     --min-core-cov 0.50 \
     --max-core-len-diff 0 \

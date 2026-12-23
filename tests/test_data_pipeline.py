@@ -208,6 +208,18 @@ def test_exon_outlier_filter_and_flank_trim():
     assert trimmed["Bad"].endswith("GCTAGCTAGCTAGC")  # proximal 14 bp intact
     assert sum(1 for c in trimmed["Bad"] if c != "-") >= 14
 
+    # 3. Exon-edge consensus anchor helper + lossless stripping (fast path + gapped fallback)
+    al = be._core_consensus_edge(core, "left", 9)
+    ar = be._core_consensus_edge(core, "right", 9)
+    assert al == "ATGCGTACG" and ar == "GCTAGCGTA"
+    aln_l = {"SpA": "TTTTAG" + al, "SpB": "TT--AG" + al}
+    assert be._strip_anchor(aln_l, al, "left") == {"SpA": "TTTTAG", "SpB": "TT--AG"}
+    aln_r = {"SpA": ar + "GTAAAA", "SpB": ar + "GT--AA"}
+    assert be._strip_anchor(aln_r, ar, "right") == {"SpA": "GTAAAA", "SpB": "GT--AA"}
+    # Fallback when anchor contains an internal gap in one species
+    aln_l_gap = {"SpA": "TTTAG" + al[:4] + "-" + al[4:], "SpB": "TTTAG" + al[:4] + "-" + al[4:]}
+    assert be._strip_anchor(aln_l_gap, al, "left") == {"SpA": "TTTAG", "SpB": "TTTAG"}
+
 
 def test_cnex_resolve_species_streaming_fixes_coords_and_strand(tmp_path: Path):
     sys.path.insert(0, str(ROOT / "scripts"))

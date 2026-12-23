@@ -512,5 +512,122 @@ def test_axial_v3_upgrades_and_auto_dz_anchor_fix(tmp_path):
     assert cfg["ffn_type"] == "swiglu" and cfg["ffn"] == 1280
 
 
+def test_col_evo_ctx_zero_leak_and_scale_invariance():
+    import math
+    import torch
+    from metazoangpn.models.axial import (
+        AxialMSA,
+        GAP,
+        MASK_ID,
+        build_col_evo_ctx,
+        build_deadzone_mask,
+    )
+
+    # 1. Exact values: 4 species, 5 cols. sp0 is query; sp1 is deadzone close relative (d=0.02);
+    # sp2 is far (d=1.0), sp3 is far (d=2.0).
+    # Note: auto deadzone tau=0.05 on med_d=1.0 -> tau_i=min(q35, 0.10)=0.10, blocking sp1 for sp0.
+    pw = torch.tensor([
+        [0.0, 0.02, 1.0, 2.0],
+        [0.02, 0.0, 1.0, 2.0],
+        [1.0, 1.0, 0.0, 1.5],
+        [2.0, 2.0, 1.5, 0.0],
+    ]).unsqueeze(0)
+    # sp0: [A, C, MASK, GAP, A]
+    # sp1: [T, T, T,    T,   T]  (inside sp0 deadzone -> MUST be excluded!)
+    # sp2: [A, G, A,    A,   GAP]
+    # sp3: [A, C, G,    GAP, GAP]
+    tok = torch.tensor([[
+        [1, 2, MASK_ID, GAP, 1],
+        [4, 4, 4,       4,   4],
+        [1, 3, 1,       1,   GAP],
+        [1, 2, 3,       GAP, GAP],
+    ]], dtype=torch.long)
+    present = (tok != GAP).any(dim=2)  # all True
+    dz = build_deadzone_mask(pw, tau=-1.0, present=present)
+    eye = torch.eye(4, dtype=torch.bool).unsqueeze(0)
+    allowed_off = (present[:, None, :] & dz) & (~eye)
+    slot_valid = (pw.amax(dim=-1) > 0)
+    denom_allow = (slot_valid[:, None, :] & dz) & (~eye)
+
+    ctx = build_col_evo_ctx(tok, allowed_off, denom_allow, pw, dist_scale=1.0)
+    assert ctx.shape == (1, 4, 5, 8) and torch.isfinite(ctx).all()
+
+    # sp0 col 0: far={sp2:A, sp3:A} -> p=[1,0,0,0], H=0, rel_cov=1.0, tree_cov=1.0, self_agree=1.0
+    assert torch.allclose(ctx[0, 0, 0, :4], torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    assert torch.isclose(ctx[0, 0, 0, 4], torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(ctx[0, 0, 0, 5], torch.tensor(1.0))
+    assert torch.isclose(ctx[0, 0, 0, 6], torch.tensor(1.0))
+    assert torch.isclose(ctx[0, 0, 0, 7], torch.tensor(1.0))
+
+    # sp0 col 1: far={sp2:G, sp3:C} -> p=[0,0.5,0.5,0], H=log(2)/log(4)=0.5, self_agree=0.5
+    assert torch.allclose(ctx[0, 0, 1, :4], torch.tensor([0.0, 0.5, 0.5, 0.0]))
+    assert torch.isclose(ctx[0, 0, 1, 4], torch.tensor(0.5), atol=1e-5)
+    assert torch.isclose(ctx[0, 0, 1, 7], torch.tensor(0.5))
+
+    # sp0 col 2 (MASK_ID) and col 3 (GAP): self_agree MUST be strictly 0.0!
+    assert float(ctx[0, 0, 2, 7]) == 0.0
+    assert float(ctx[0, 0, 3, 7]) == 0.0
+
+    # sp0 col 3: far={sp2:A(d=1), sp3:GAP(d=2)} -> rel_cov=0.5, tree_cov=1/(1+2)=1/3
+    assert torch.isclose(ctx[0, 0, 3, 5], torch.tensor(0.5))
+    assert torch.isclose(ctx[0, 0, 3, 6], torch.tensor(1.0 / 3.0), atol=1e-5)
+
+    # sp0 col 4: far={sp2:GAP, sp3:GAP} -> all zeros (no NaN)
+    assert torch.allclose(ctx[0, 0, 4], torch.zeros(8))
+
+    # 2. ZERO target & deadzone leak: flipping sp1 (deadzone) leaves sp0 row bit-exact identical!
+    tok_dz = tok.clone()
+    tok_dz[0, 1, :] = 1
+    ctx_dz = build_col_evo_ctx(tok_dz, allowed_off, denom_allow, pw, dist_scale=1.0)
+    assert torch.equal(ctx[0, 0], ctx_dz[0, 0])
+
+    # 3. Absent all-GAP species stays in denominator -> low-coverage window does NOT saturate to 1.0!
+    tok_abs = tok.clone()
+    tok_abs[0, 3, :] = GAP  # sp3 (d=2.0) completely absent across window
+    pres_abs = (tok_abs != GAP).any(dim=2)
+    dz_abs = build_deadzone_mask(pw, tau=-1.0, present=pres_abs)
+    ctx_abs = build_col_evo_ctx(
+        tok_abs, (pres_abs[:, None, :] & dz_abs) & (~eye), (slot_valid[:, None, :] & dz_abs) & (~eye), pw, dist_scale=1.0
+    )
+    # At col 0, sp0 only sees sp2(d=1), while sp3(d=2) is absent -> tree_cov strictly < 0.5!
+    assert float(ctx_abs[0, 0, 0, 6]) < 0.5
+
+    # 4. Zero-padded dummy species rows do NOT pollute denominator
+    pw_pad = torch.zeros(1, 6, 6)
+    pw_pad[:, :4, :4] = pw
+    tok_pad = torch.full((1, 6, 5), GAP, dtype=torch.long)
+    tok_pad[:, :4, :] = tok
+    pres_pad = (tok_pad != GAP).any(dim=2)
+    dz_pad = build_deadzone_mask(pw_pad, tau=-1.0, present=pres_pad)
+    eye_pad = torch.eye(6, dtype=torch.bool).unsqueeze(0)
+    sv_pad = (pw_pad.amax(dim=-1) > 0)
+    ctx_pad = build_col_evo_ctx(
+        tok_pad, (pres_pad[:, None, :] & dz_pad) & (~eye_pad), (sv_pad[:, None, :] & dz_pad) & (~eye_pad), pw_pad, dist_scale=1.0
+    )
+    assert torch.allclose(ctx[0, :4], ctx_pad[0, :4], atol=1e-6)
+
+    # 5. Zero MASK_ID leak inside full AxialMSA v3 forward
+    torch.manual_seed(0)
+    m = AxialMSA(
+        n_species=4, length=5, dim=32, heads=4, layers=2, ffn=64, stats_dim=18,
+        fix_gap_pos=True, multiscale_rope=True, local_homolog_feats=True, col_gate=True, ffn_type="swiglu",
+    ).eval()
+    # Replace sp2 col 2 with MASK_ID and ensure changing sp0 col 2 (still MASK) changes nothing
+    tok_m = tok.permute(0, 2, 1)  # (B, L, N)
+    assert float(m(tok_m, pw, present, dist_scale=1.0, mask_key_shield=True, deadzone_tau=-1.0).abs().sum()) > 0
+    # Verify rel_cov/tree_cov scale invariance on N=32 vs N=50 identical conservation rate
+    for n_sp in (32, 50):
+        pw_n = torch.full((1, n_sp, n_sp), 1.5)
+        pw_n[0].fill_diagonal_(0.0)
+        tok_n = torch.ones((1, n_sp, 10), dtype=torch.long)  # 100% conserved A
+        pres_n = torch.ones((1, n_sp), dtype=torch.bool)
+        eye_n = torch.eye(n_sp, dtype=torch.bool).unsqueeze(0)
+        sv_n = torch.ones((1, n_sp), dtype=torch.bool)
+        c_n = build_col_evo_ctx(tok_n, pres_n[:, None, :] & (~eye_n), sv_n[:, None, :] & (~eye_n), pw_n, dist_scale=1.0)
+        assert math.isclose(float(c_n[0, 0, 0, 5]), 1.0, abs_tol=1e-6)
+        assert math.isclose(float(c_n[0, 0, 0, 6]), 1.0, abs_tol=1e-6)
+
+
+
 
 

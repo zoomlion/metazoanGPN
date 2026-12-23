@@ -9,6 +9,7 @@ distance matrix D plus a learned self-pair bias.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -273,6 +274,59 @@ def build_local_homolog_features(tokens_bnl: torch.Tensor) -> tuple[torch.Tensor
     return pair_feats, gap_edge
 
 
+def build_col_evo_ctx(
+    tokens_bnl: torch.Tensor,
+    allowed_off_2d: torch.Tensor,
+    denom_allow_2d: torch.Tensor,
+    dist: torch.Tensor,
+    dist_scale: float | None = None,
+) -> torch.Tensor:
+    """Compute 8-dim zero-leak, N-scale-invariant per-column evolutionary profile.
+
+    Features ``(B, N, L, 8)`` for each species ``i`` and column ``l``, computed
+    strictly from allowed far-relative unmasked ACGT keys (excluding self,
+    deadzone close relatives, ``GAP``, and all ``MASK_ID``):
+      - ``[0:4]``: far-relative base frequencies ``[p_A, p_C, p_G, p_T]``
+      - ``[4]``  : normalized Shannon entropy ``H / log(4)`` in ``[0, 1]``
+      - ``[5]``  : ``rel_cov`` — observed ACGT / non-MASK real far-relative slots
+      - ``[6]``  : ``tree_cov`` — 4d-distance-weighted observed / available support
+      - ``[7]``  : ``self_agree`` — query base prob under far relatives (0 at MASK/GAP)
+
+    Uses ``denom_allow_2d`` (which keeps biologically absent all-gap species while
+    excluding deadzone/self/zero-padded slots) so shallow low-coverage windows
+    (e.g. 6/49 mammals present) correctly report low ``rel_cov`` and ``tree_cov``
+    instead of saturating to 1.0.  Since ``MASK_ID`` is zeroed in ``oh``, ``obs_f``,
+    and ``non_mask_f``, no ``(B, L, N, N)`` tensor is needed and ``torch.bmm``
+    gives exact equivalence with ``mask_key_shield=True``.
+    """
+    b, n, l = tokens_bnl.shape
+    obs = (tokens_bnl >= 1) & (tokens_bnl <= 4)  # excludes GAP=0 and MASK_ID=5
+    obs_f = obs.to(torch.float32)  # (B, N, L)
+    non_mask_f = (tokens_bnl != MASK_ID).to(torch.float32)  # (B, N, L)
+    oh = F.one_hot(tokens_bnl.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32)  # (B, N, L, 4)
+
+    allow_f = allowed_off_2d.to(torch.float32)  # (B, N, N)
+    denom_f = denom_allow_2d.to(torch.float32)  # (B, N, N)
+
+    base_cnt = torch.bmm(allow_f, oh.reshape(b, n, l * 4)).view(b, n, l, 4)
+    n_eff = base_cnt.sum(dim=-1, keepdim=True)  # (B, N, L, 1)
+    p4 = base_cnt / n_eff.clamp(min=1.0)
+    col_entropy = -(p4 * p4.clamp(min=1e-9).log()).sum(dim=-1, keepdim=True) / math.log(4.0)
+
+    n_avail = torch.bmm(denom_f, non_mask_f).unsqueeze(-1)  # (B, N, L, 1)
+    rel_cov = n_eff / n_avail.clamp(min=1.0)
+
+    dist_f = dist.to(torch.float32)
+    d_denom = dist_scale if dist_scale is not None else dist_f.amax(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
+    d_norm = (dist_f / d_denom).clamp(min=0.0)
+    d_obs = torch.bmm(allow_f * d_norm, obs_f).unsqueeze(-1)  # (B, N, L, 1)
+    d_avail = torch.bmm(denom_f * d_norm, non_mask_f).unsqueeze(-1)  # (B, N, L, 1)
+    tree_cov = d_obs / d_avail.clamp(min=1e-6)
+
+    self_agree = (p4 * oh).sum(dim=-1, keepdim=True)  # strictly 0 at MASK_ID and GAP
+    return torch.cat([p4, col_entropy, rel_cov, tree_cov, self_agree], dim=-1)
+
+
 class SwiGLU(nn.Module):
     def __init__(self, dim: int, hidden: int) -> None:
         super().__init__()
@@ -496,9 +550,13 @@ class AxialMSA(nn.Module):
             self.gap_edge_proj = nn.Linear(2, dim)
             nn.init.normal_(self.gap_edge_proj.weight, std=1e-3)
             nn.init.zeros_(self.gap_edge_proj.bias)
+            self.col_evo_proj = nn.Linear(8, dim)
+            nn.init.normal_(self.col_evo_proj.weight, std=1e-3)
+            nn.init.zeros_(self.col_evo_proj.bias)
             dist_feat_dim = 5
         else:
             self.gap_edge_proj = None
+            self.col_evo_proj = None
             dist_feat_dim = 3
         self.blocks = nn.ModuleList(
             [
@@ -546,14 +604,23 @@ class AxialMSA(nn.Module):
         row_key_mask = build_row_key_mask(valid, legacy_eye_mask=legacy_eye_mask)
 
         dist_feats = build_dist_features(dist, dist_scale)
+        col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
+        col_eye_2d = col_eye.squeeze(1)  # (1, N, N)
+        if deadzone_tau != 0.0:
+            dz_mask = build_deadzone_mask(dist, deadzone_tau, present=present)  # (B, N, N)
+        else:
+            dz_mask = torch.ones((b, n, n), device=tokens.device, dtype=torch.bool)
+        base_allow = present[:, None, :].bool() & dz_mask  # (B, N, N)
         gap_edge = None
+        col_evo = None
         if self.local_homolog_feats:
             pair_local, gap_edge = build_local_homolog_features(tokens_bnl)
             dist_feats = torch.cat([dist_feats, pair_local.to(dist_feats.dtype)], dim=-1)
-        col_eye = torch.eye(n, device=tokens.device, dtype=torch.bool)[None, None]
-        allowed = present[:, None, None, :].bool()  # (B, 1, 1, N)
-        if deadzone_tau != 0.0:
-            allowed = allowed & build_deadzone_mask(dist, deadzone_tau, present=present)[:, None, :, :]
+            allowed_off_2d = base_allow & (~col_eye_2d)
+            slot_valid = (dist.amax(dim=-1) > 0)  # excludes zero-padded dummy species rows
+            denom_allow_2d = (slot_valid[:, None, :] & dz_mask) & (~col_eye_2d)
+            col_evo = build_col_evo_ctx(tokens_bnl, allowed_off_2d, denom_allow_2d, dist, dist_scale=dist_scale)
+        allowed = base_allow[:, None, :, :]  # (B, 1, N, N)
         if mask_key_shield:
             allowed = allowed & (tokens != MASK_ID)[:, :, None, :]  # (B, L, N, N)
         col_key = allowed | col_eye
@@ -574,6 +641,8 @@ class AxialMSA(nn.Module):
         )  # (B, 1_or_L, 1, N, N)
         if self.gap_edge_proj is not None and gap_edge is not None:
             x = x + self.gap_edge_proj(gap_edge.to(device=x.device, dtype=x.dtype))
+        if self.col_evo_proj is not None and col_evo is not None:
+            x = x + self.col_evo_proj(col_evo.to(device=x.device, dtype=x.dtype))
         if self.stats_proj is not None and species_stats is not None:
             st = species_stats.to(device=x.device, dtype=x.dtype)
             if st.dim() == 2:

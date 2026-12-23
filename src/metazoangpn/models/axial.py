@@ -80,16 +80,16 @@ def build_deadzone_mask(
     tau: float,
     present: torch.Tensor | None = None,
     q_max: float = 0.35,
-    auto_ratio: float = 0.25,
-    auto_min: float = 0.02,
-    auto_max: float = 0.10,
+    auto_ratio: float = 0.10,
+    auto_min: float = 0.015,
+    auto_max: float = 0.20,
 ) -> torch.Tensor:
     """Adaptive phylogenetic deadzone mask over present relatives.
 
     - ``tau == 0``: disabled (all True).
-    - ``tau < 0`` (auto mode, e.g. ``-1``):
-      ``tau_{b,i} = clamp(auto_ratio * median_present(d_i), auto_min, auto_max)``
-      (0 when ``n_other <= 1``).
+    - ``tau < 0`` (auto mode, e.g. ``-1``, calibrated for 4d neutral tree scale):
+      ``tau_{b,i} = min(q_{q_max}(d_{b,i}), clamp(auto_ratio * median_present(d_i), auto_min, auto_max))``
+      (0 when ``n_other == 0``).
     - ``tau > 0`` (legacy fixed cap):
       ``tau_{b,i} = min(tau, quantile_{q_max}(d_i))``.
 
@@ -109,18 +109,15 @@ def build_deadzone_mask(
     off = dist.masked_fill(invalid, float("inf"))
     sorted_off = torch.sort(off, dim=-1).values  # (B, N, N)
     n_other = (~invalid).sum(dim=-1)  # (B, N)
+    q_idx = ((n_other - 1).clamp(min=0).float() * float(q_max)).round().long()
+    q_val = sorted_off.gather(-1, q_idx.unsqueeze(-1)).squeeze(-1)
     if tau < 0.0:
         med_idx = ((n_other - 1).clamp(min=0).float() * 0.5).ceil().long()
         med_d = sorted_off.gather(-1, med_idx.unsqueeze(-1)).squeeze(-1)
-        tau_i = torch.where(
-            n_other > 1,
-            (med_d * float(auto_ratio)).clamp(min=float(auto_min), max=float(auto_max)),
-            torch.zeros_like(med_d),
-        )
+        tau_cap = (med_d * float(auto_ratio)).clamp(min=float(auto_min), max=float(auto_max))
     else:
-        q_idx = ((n_other - 1).clamp(min=0).float() * float(q_max)).round().long()
-        q_val = sorted_off.gather(-1, q_idx.unsqueeze(-1)).squeeze(-1)
-        tau_i = torch.where(n_other > 0, q_val.clamp(max=float(tau)), torch.zeros_like(q_val))
+        tau_cap = torch.full_like(q_val, float(tau))
+    tau_i = torch.where(n_other > 0, torch.minimum(q_val, tau_cap), torch.zeros_like(q_val))
     return dist >= tau_i.unsqueeze(-1)
 
 

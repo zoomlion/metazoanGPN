@@ -363,27 +363,32 @@ def test_deadzone_mask_and_col_attention_mask_key_shield(tmp_path):
     assert resolve_col_attention_flags(ckpt) == (True, 0.08)
     assert resolve_col_attention_flags(ckpt, mask_key_shield=False, deadzone_tau=0.0) == (False, 0.0)
 
-    # 6. Auto deadzone mode (tau=-1): clamp(0.25 * median_present, 0.02, 0.10)
-    # Shallow window (med=0.12 -> tau=0.03): d=0.025 blocked, d=0.035 allowed
+    # 6. Auto deadzone mode (tau=-1, 4d-tree scale): min(q35, clamp(0.10 * med_d, 0.015, 0.20))
+    # Shallow 4d window (med=0.50 -> tau=0.05): d=0.04 blocked, d=0.06 allowed
     pw_sh = torch.tensor([
-        [0.0, 0.025, 0.035, 0.12, 0.20],
-        [0.025, 0.0, 0.030, 0.12, 0.20],
-        [0.035, 0.030, 0.0, 0.12, 0.20],
-        [0.12, 0.12, 0.12, 0.0, 0.20],
-        [0.20, 0.20, 0.20, 0.20, 0.0],
+        [0.0, 0.04, 0.06, 0.50, 0.80],
+        [0.04, 0.0, 0.05, 0.50, 0.80],
+        [0.06, 0.05, 0.0, 0.50, 0.80],
+        [0.50, 0.50, 0.50, 0.0, 0.80],
+        [0.80, 0.80, 0.80, 0.80, 0.0],
     ])
     dz_auto = build_deadzone_mask(pw_sh, tau=-1.0)[0]
     assert not bool(dz_auto[0, 1]) and bool(dz_auto[0, 2])
-    # Deep window (med=1.2 -> capped at 0.10): d=0.09 blocked, d=0.11 allowed
+    # Deep 4d window (med=1.9 -> tau=0.19): d=0.15 blocked, d=0.21 allowed
     pw_dp = torch.tensor([
-        [0.0, 0.09, 0.11, 1.2, 2.0],
-        [0.09, 0.0, 0.11, 1.2, 2.0],
-        [0.11, 0.11, 0.0, 1.2, 2.0],
-        [1.2, 1.2, 1.2, 0.0, 2.0],
-        [2.0, 2.0, 2.0, 2.0, 0.0],
+        [0.0, 0.15, 0.21, 1.9, 2.5],
+        [0.15, 0.0, 0.21, 1.9, 2.5],
+        [0.21, 0.21, 0.0, 1.9, 2.5],
+        [1.9, 1.9, 1.9, 0.0, 2.5],
+        [2.5, 2.5, 2.5, 2.5, 0.0],
     ])
     dz_dp = build_deadzone_mask(pw_dp, tau=-1.0)[0]
     assert not bool(dz_dp[0, 1]) and bool(dz_dp[0, 2])
+    # Very deep 4d window (med=3.0 -> capped at 0.20): d=0.19 blocked, d=0.21 allowed
+    pw_vd = pw_dp.clone()
+    pw_vd[0, 3:] = pw_vd[3:, 0] = 3.0
+    dz_vd = build_deadzone_mask(pw_vd, tau=-1.0)[0]
+    assert not bool(dz_vd[0, 1]) and bool(dz_vd[0, 2])
     # Config roundtrip preserves -1.0
     (tmp_path / "config.json").write_text(json.dumps({"mask_key_shield": True, "deadzone_tau": -1.0}))
     assert resolve_col_attention_flags(ckpt) == (True, -1.0)

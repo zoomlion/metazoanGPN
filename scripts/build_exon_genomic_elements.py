@@ -137,23 +137,208 @@ def extract_flanks(genome_path: Path, requests: list[tuple[str, str, int, int]])
     return found
 
 
+def _trim_flank_row_counts(
+    aln: dict[str, str],
+    side: str,
+    thr: float,
+    protect_proximal: int = 14,
+    win: int = 21,
+) -> tuple[dict[str, str], dict[str, int]]:
+    """Trim outer low-agreement pseudo-alignment tails in a flank MSA.
+
+    100% species-symmetric: compares each species against the leave-one-species-out
+    majority consensus column in a sliding ``win``-bp window.  Preserves at least
+    ``protect_proximal`` real bases adjacent to the exon boundary (GT-AG splice
+    donor/acceptor motif).  Returns ``(trimmed_aln, n_trimmed_bases_per_sp)``.
+    """
+    sps = list(aln.keys())
+    if not sps or thr <= 0.0:
+        return aln, {sp: 0 for sp in sps}
+    L = len(aln[sps[0]])
+    if L == 0 or not all(len(aln[sp]) == L for sp in sps):
+        return aln, {sp: 0 for sp in sps}
+    # Map bytes: A/C/G/T -> 0..3, else -> 4
+    arr = np.full((len(sps), L), 4, dtype=np.uint8)
+    for i, sp in enumerate(sps):
+        raw = np.frombuffer(aln[sp].encode("ascii", "replace"), dtype=np.uint8) & 0xDF
+        arr[i, raw == 65] = 0
+        arr[i, raw == 67] = 1
+        arr[i, raw == 71] = 2
+        arr[i, raw == 84] = 3
+    cnts = np.zeros((4, L), dtype=np.int32)
+    for b in range(4):
+        cnts[b] = (arr == b).sum(axis=0)
+    tot = cnts.sum(axis=0)
+    # Leave-one-out consensus: for each row i, subtract its own base count before argmax
+    ker = np.ones(win, dtype=np.float32)
+    out_aln: dict[str, str] = {}
+    n_trim: dict[str, int] = {}
+    for i, sp in enumerate(sps):
+        row_s = aln[sp]
+        row_a = arr[i]
+        is_base = row_a < 4
+        n_real = int(is_base.sum())
+        if n_real <= protect_proximal:
+            out_aln[sp] = row_s
+            n_trim[sp] = 0
+            continue
+        # Leave-one-out counts per column
+        c_loo = cnts.copy()
+        cols_b = np.flatnonzero(is_base)
+        c_loo[row_a[cols_b], cols_b] -= 1
+        tot_loo = tot - is_base.astype(np.int32)
+        valid_col = tot_loo >= 3
+        cons = np.argmax(c_loo, axis=0)
+        eq = ((row_a == cons) & is_base & valid_col).astype(np.float32)
+        va = (is_base & valid_col).astype(np.float32)
+        eq_s = np.convolve(eq, ker, mode="same")
+        va_s = np.convolve(va, ker, mode="same")
+        agree = np.where(va_s >= 3.0, eq_s / np.maximum(1.0, va_s), 1.0)
+        # Walk from outer edge inward up to leaving protect_proximal bases intact
+        chars = list(row_s)
+        trimmed_n = 0
+        if side == "left":
+            # outer edge is col 0; stop when we reach the last protect_proximal real bases
+            max_trim = n_real - protect_proximal
+            seen = 0
+            for c in range(L):
+                if not is_base[c]:
+                    continue
+                if seen >= max_trim or agree[c] >= thr:
+                    break
+                chars[c] = "-"
+                seen += 1
+                trimmed_n += 1
+        else:
+            # outer edge is col L-1
+            max_trim = n_real - protect_proximal
+            seen = 0
+            for c in range(L - 1, -1, -1):
+                if not is_base[c]:
+                    continue
+                if seen >= max_trim or agree[c] >= thr:
+                    break
+                chars[c] = "-"
+                seen += 1
+                trimmed_n += 1
+        out_aln[sp] = "".join(chars)
+        n_trim[sp] = trimmed_n
+    return out_aln, n_trim
+
+
+def _drop_all_gap_cols(seqs: dict[str, str]) -> dict[str, str]:
+    sps = list(seqs.keys())
+    if not sps:
+        return seqs
+    L = len(seqs[sps[0]])
+    if L == 0:
+        return seqs
+    arr = np.frombuffer("".join(seqs[sp] for sp in sps).encode("ascii"), dtype=np.uint8).reshape(len(sps), L)
+    keep = (arr != 45).any(axis=0)  # b'-'
+    if keep.all():
+        return seqs
+    idx = np.flatnonzero(keep)
+    return {sp: arr[i, idx].tobytes().decode("ascii") for i, sp in enumerate(sps)}
+
+
+def _filter_core_outliers(
+    core: dict[str, str],
+    min_ident: float,
+    min_cov: float,
+) -> dict[str, str]:
+    """Drop species whose codon-aligned exon core disagrees with block consensus."""
+    if len(core) < 4 or (min_ident <= 0.0 and min_cov <= 0.0):
+        return core
+    sps = list(core.keys())
+    L = len(core[sps[0]])
+    if L == 0 or not all(len(core[sp]) == L for sp in sps):
+        return {}
+    arr = np.full((len(sps), L), 4, dtype=np.uint8)
+    for i, sp in enumerate(sps):
+        raw = np.frombuffer(core[sp].encode("ascii", "replace"), dtype=np.uint8) & 0xDF
+        arr[i, raw == 65] = 0
+        arr[i, raw == 67] = 1
+        arr[i, raw == 71] = 2
+        arr[i, raw == 84] = 3
+    cnts = np.zeros((4, L), dtype=np.int32)
+    for b in range(4):
+        cnts[b] = (arr == b).sum(axis=0)
+    tot = cnts.sum(axis=0)
+    cons_cols = tot >= max(3, (len(sps) + 1) // 2)
+    if int(cons_cols.sum()) < 3:
+        return core
+    kept: dict[str, str] = {}
+    for i, sp in enumerate(sps):
+        row_a = arr[i]
+        is_base = row_a < 4
+        cb = np.flatnonzero(is_base)
+        # In-place LOO subtract & restore (avoids copying cnts per species).
+        cnts[row_a[cb], cb] -= 1
+        tot_loo = tot - is_base.astype(np.int32)
+        vc = cons_cols & (tot_loo >= 2)
+        pairs = int((is_base & vc).sum())
+        n_vc = int(vc.sum())
+        if pairs > 0 and (pairs / max(1, n_vc)) >= min_cov:
+            cons = np.argmax(cnts, axis=0)
+            ident = int(((row_a == cons) & is_base & vc).sum()) / pairs
+            if ident >= min_ident:
+                kept[sp] = core[sp]
+        cnts[row_a[cb], cb] += 1
+    return kept
+
+
 def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
-    payload, work = task
-    core, left, right, meta = payload
+    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal = task
+    core, left, right, meta, ext = payload
+    core = _filter_core_outliers(core, min_core_ident, min_core_cov)
     if len(core) < 4:
         return None, {"dropped": 1}
+    # Drop columns that became all-gap after removing outlier rows (always keeps core frame-safe).
+    core = _drop_all_gap_cols(core)
+    if len(core[next(iter(core))]) < 3:
+        return None, {"dropped": 1}
     try:
-        left_aln = famsa_align([(sp, left[sp]) for sp in core], work)
-        right_aln = famsa_align([(sp, right[sp]) for sp in core], work)
+        l_vals = [left[sp] for sp in core]
+        r_vals = [right[sp] for sp in core]
+        if len(set(l_vals)) == 1:
+            left_aln = {sp: left[sp] for sp in core}
+        else:
+            left_aln = famsa_align([(sp, left[sp]) for sp in core], work)
+        if len(set(r_vals)) == 1:
+            right_aln = {sp: right[sp] for sp in core}
+        else:
+            right_aln = famsa_align([(sp, right[sp]) for sp in core], work)
     except Exception:
         return None, {"dropped_align": 1}
+    sps_ok = [sp for sp in core if sp in left_aln and sp in right_aln]
+    if len(sps_ok) < 4:
+        return None, {"dropped": 1}
+    l_len = len(left_aln[sps_ok[0]])
+    r_len = len(right_aln[sps_ok[0]])
+    sps_ok = [sp for sp in sps_ok if len(left_aln[sp]) == l_len and len(right_aln[sp]) == r_len]
+    if len(sps_ok) < 4:
+        return None, {"dropped": 1}
+    left_aln = {sp: left_aln[sp] for sp in sps_ok}
+    right_aln = {sp: right_aln[sp] for sp in sps_ok}
+
+    if flank_trim_thr > 0.0:
+        left_aln, trim_l = _trim_flank_row_counts(left_aln, "left", flank_trim_thr, protect_proximal=protect_proximal)
+        right_aln, trim_r = _trim_flank_row_counts(right_aln, "right", flank_trim_thr, protect_proximal=protect_proximal)
+    else:
+        trim_l = {sp: 0 for sp in sps_ok}
+        trim_r = {sp: 0 for sp in sps_ok}
+    left_aln = _drop_all_gap_cols(left_aln)
+    right_aln = _drop_all_gap_cols(right_aln)
 
     blocks = []
-    for sp in core:
-        if sp not in left_aln or sp not in right_aln:
-            continue
+    for sp in sps_ok:
         chrom, strand, lo, hi = meta[sp]
-        blocks.append((f"{sp}.{chrom}{strand}:{lo}-{hi}",
+        tl, tr = trim_l[sp], trim_r[sp]
+        if strand == "+":
+            lo_adj, hi_adj = lo + tl, hi - tr
+        else:
+            lo_adj, hi_adj = lo + tr, hi - tl
+        blocks.append((f"{sp}.{chrom}{strand}:{lo_adj}-{hi_adj}",
                        left_aln[sp] + core[sp] + right_aln[sp]))
     if len(blocks) < 4:
         return None, {"dropped": 1}
@@ -172,6 +357,16 @@ def main() -> None:
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--extend", type=int, default=64)
+    parser.add_argument("--flank-trim-thr", type=float, default=0.0,
+                        help="trim outer low-agreement intron tails (e.g. 0.45) via symmetric 21-bp LOO consensus while keeping exact coords")
+    parser.add_argument("--protect-proximal", type=int, default=14,
+                        help="minimum proximal splice bases preserved per flank when --flank-trim-thr > 0")
+    parser.add_argument("--min-core-ident", type=float, default=0.0,
+                        help="drop species rows whose exon core LOO consensus identity is below this (e.g. 0.50)")
+    parser.add_argument("--min-core-cov", type=float, default=0.0,
+                        help="drop species rows whose exon core consensus coverage is below this (e.g. 0.50)")
+    parser.add_argument("--max-core-len-diff", type=int, default=3,
+                        help="reject flank gluing when |core_nongap - gff_exon_len| exceeds this (fixes wrong-isoform coord mismatches)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--min-species", type=int, default=4)
     parser.add_argument("--workers", type=int, default=64)
@@ -179,7 +374,20 @@ def main() -> None:
 
     work = args.work
     work.mkdir(parents=True, exist_ok=True)
-    genes = pickle.loads((work / "genes.pkl").read_bytes())
+    genes_cache = work / "genes.pkl"
+    if genes_cache.exists():
+        genes = pickle.loads(genes_cache.read_bytes())
+    else:
+        from build_exon_elements import parse_gff
+        species_list = [l.strip() for l in args.species.read_text().splitlines() if l.strip()]
+        gff_dir = args.data / "Gff"
+        genes = {}
+        for sp in species_list:
+            gp = gff_dir / f"{sp}.gff"
+            if gp.exists():
+                genes[sp] = parse_gff(gp)
+                print(f"  parsed {sp}: {len(genes[sp])} transcripts", flush=True)
+        genes_cache.write_bytes(pickle.dumps(genes))
 
     # (species, chrom, start, end) -> transcript id
     index = {sp: {} for sp in genes}
@@ -265,6 +473,10 @@ def main() -> None:
                 if match is None or best_overlap < 0.5:
                     continue
                 gs, ge = s_geo[match]
+                core_seq = seq[col0:col1]
+                core_ng = sum(1 for ch in core_seq if ch != "-")
+                if abs(core_ng - (ge - gs + 1)) > args.max_core_len_diff:
+                    continue
                 ext = args.extend
                 if st == "+":
                     l_lo, l_hi = gs - ext, gs - 1
@@ -274,7 +486,7 @@ def main() -> None:
                     r_lo, r_hi = gs - ext, gs - 1
                 if l_lo < 1 or r_lo < 1:
                     continue
-                core[sp] = seq[col0:col1]
+                core[sp] = core_seq
                 requests[sp].append((f"{elem_key}|{sp}|L", c, l_lo, l_hi))
                 requests[sp].append((f"{elem_key}|{sp}|R", c, r_lo, r_hi))
                 meta[sp] = (c, st, min(l_lo, r_lo), max(l_hi, r_hi))
@@ -334,7 +546,7 @@ def main() -> None:
     requests = defaultdict(list)
     gc.collect()
 
-    aln_work = Path("/dev/shm/gpn_flank_aln") if Path("/dev/shm").is_dir() else work
+    aln_work = Path(f"/dev/shm/gpn_flank_aln_{os.getpid()}") if Path("/dev/shm").is_dir() else work
     aln_work.mkdir(parents=True, exist_ok=True)
 
     # Assemble tasks while popping flanks so peak RAM stays minimal.
@@ -354,7 +566,14 @@ def main() -> None:
             left[sp], right[sp], kept[sp] = lseq, rseq, core[sp]
         if len(kept) < args.min_species:
             continue
-        tasks.append(((kept, left, right, meta), aln_work))
+        tasks.append((
+            (kept, left, right, meta, args.extend),
+            aln_work,
+            args.flank_trim_thr,
+            args.min_core_ident,
+            args.min_core_cov,
+            args.protect_proximal,
+        ))
     n_plans = len(plans)
     plans = []
     flank = {}

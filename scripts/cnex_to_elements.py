@@ -126,6 +126,60 @@ def resolve_exact_coords(
     return None
 
 
+def _resolve_species_streaming(payload: tuple[str, str, dict[str, list[tuple[int, int, str, int, int, str]]], int]):
+    """Stream one species genome (.fa/.fa.gz) once and resolve exact 1-based coords + strand.
+
+    ``queries_by_acc[acc]`` holds ``(bi, ii, seq, approx_start, approx_end, strand)``.
+    Frees each chromosome immediately after matching its queries so peak RAM is 1 chrom.
+    """
+    sp, genome_path, queries_by_acc, pad = payload
+    path = Path(genome_path)
+    opener = gzip.open if str(path).endswith(".gz") else open
+    updates: list[tuple[int, int, str]] = []
+    matched = 0
+    unmatched = 0
+    flipped = 0
+    resolved_accs: set[str] = set()
+    needed = set(queries_by_acc.keys())
+    cur: str | None = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal matched, unmatched, flipped
+        if cur is None or cur not in queries_by_acc:
+            return
+        chrom_seq = "".join(buf).upper()
+        for bi, ii, seq, st, en, strd in queries_by_acc[cur]:
+            hit = resolve_exact_coords(seq, chrom_seq, st, en, strd, pad=pad)
+            if hit is not None:
+                es, ee, est = hit
+                updates.append((bi, ii, f"{sp}.{cur}{est}:{es}-{ee}"))
+                matched += 1
+                if est != strd:
+                    flipped += 1
+            else:
+                unmatched += 1
+        resolved_accs.add(cur)
+
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                flush()
+                if len(resolved_accs) == len(needed):
+                    break
+                tok = line[1:].strip().split()[0]
+                cur = tok if (tok in needed and tok not in resolved_accs) else None
+                buf = []
+            elif cur is not None:
+                buf.append(line.strip())
+    if cur is not None and cur not in resolved_accs:
+        flush()
+
+    for acc in needed - resolved_accs:
+        unmatched += len(queries_by_acc[acc])
+    return sp, updates, matched, unmatched, flipped
+
+
 def _init_worker(
     famsa_bin: str, tmp_root: str, min_col_species: int, min_col_frac: float, min_species: int
 ) -> None:
@@ -218,6 +272,8 @@ def main() -> None:
     parser.add_argument("--max-len", type=int, default=2000)
     parser.add_argument("--ref-genome", type=Path, default=None,
                         help="optional reference genome FASTA(.gz) to reconstruct exact 1-based coordinates")
+    parser.add_argument("--genome-dir", type=Path, default=None,
+                        help="optional directory of <species>.fa.gz to fix exact 1-based coords & strand for ALL species in parallel")
     parser.add_argument("--ref-species", default="Homo_sapiens")
     parser.add_argument("--ref-pad", type=int, default=500)
     parser.add_argument("--index-out", type=Path, default=None,
@@ -293,60 +349,61 @@ def main() -> None:
     if args.limit:
         blocks = blocks[: args.limit]
 
-    # Exact substring coordinate reconstruction for ref_species (lossless, zero alignment).
+    # Exact substring coordinate & strand reconstruction (lossless, streaming 1 chrom/worker).
     ref_total = 0
     ref_exact_matched = 0
     ref_unmatched = 0
+    all_exact_matched = 0
+    all_exact_unmatched = 0
+    all_strand_flipped = 0
     exact_ref_hdrs: set[str] = set()
-    ref_prefix = f"{args.ref_species}."
-    hdr_pat = re.compile(rf"^{re.escape(args.ref_species)}\.([^:+\-]+)([+-]):(\d+)-(\d+)$")
-    if args.ref_genome is not None and args.ref_species in species:
-        needed: set[str] = set()
-        for items in blocks:
-            for h, _ in items:
-                if h.startswith(ref_prefix):
-                    m = hdr_pat.match(h)
-                    if m:
-                        needed.add(m.group(1))
-        if needed:
+    any_hdr_pat = re.compile(r"^([^.]+)\.([^:+\-]+)([+-]):(\d+)-(\d+)$")
+
+    coord_tasks = []
+    if args.genome_dir is not None or args.ref_genome is not None:
+        by_sp: dict[str, dict[str, list[tuple[int, int, str, int, int, str]]]] = defaultdict(lambda: defaultdict(list))
+        for bi, items in enumerate(blocks):
+            for ii, (h, s) in enumerate(items):
+                m = any_hdr_pat.match(h)
+                if not m:
+                    continue
+                sp, acc, strd, st_s, en_s = m.groups()
+                if args.genome_dir is None and sp != args.ref_species:
+                    continue
+                by_sp[sp][acc].append((bi, ii, s, int(st_s), int(en_s), strd))
+        for sp, qmap in by_sp.items():
+            gp = None
+            if sp == args.ref_species and args.ref_genome is not None and args.ref_genome.exists():
+                gp = args.ref_genome
+            elif args.genome_dir is not None:
+                cand = args.genome_dir / f"{sp}.fa.gz"
+                if not cand.exists():
+                    cand = args.genome_dir / f"{sp}.fa"
+                if cand.exists():
+                    gp = cand
+            if gp is not None:
+                coord_tasks.append((sp, str(gp), dict(qmap), args.ref_pad))
+        if coord_tasks:
             t_ref = time.time()
-            ref_seqs = load_ref_chroms(args.ref_genome, needed)
+            n_cw = min(len(coord_tasks), max(1, min(args.workers, 32)))
+            with ProcessPoolExecutor(max_workers=n_cw) as cpool:
+                for sp, updates, m_cnt, u_cnt, f_cnt in cpool.map(_resolve_species_streaming, coord_tasks):
+                    all_exact_matched += m_cnt
+                    all_exact_unmatched += u_cnt
+                    all_strand_flipped += f_cnt
+                    if sp == args.ref_species:
+                        ref_exact_matched += m_cnt
+                        ref_unmatched += u_cnt
+                        ref_total += m_cnt + u_cnt
+                    for bi, ii, new_h in updates:
+                        _, old_s = blocks[bi][ii]
+                        blocks[bi][ii] = (new_h, old_s)
+                        if sp == args.ref_species:
+                            exact_ref_hdrs.add(new_h)
             print(
-                f"loaded {len(ref_seqs)}/{len(needed)} reference chroms from {args.ref_genome} "
-                f"({time.time()-t_ref:.1f}s)",
-                flush=True,
-            )
-            for bi, items in enumerate(blocks):
-                new_items = None
-                for ii, (h, s) in enumerate(items):
-                    if not h.startswith(ref_prefix):
-                        continue
-                    m = hdr_pat.match(h)
-                    if not m:
-                        continue
-                    ref_total += 1
-                    acc, strd, st_s, en_s = m.groups()
-                    chrom_seq = ref_seqs.get(acc)
-                    hit = (
-                        resolve_exact_coords(s, chrom_seq, int(st_s), int(en_s), strd, pad=args.ref_pad)
-                        if chrom_seq is not None else None
-                    )
-                    if hit is not None:
-                        es, ee, est = hit
-                        new_h = f"{args.ref_species}.{acc}{est}:{es}-{ee}"
-                        if new_items is None:
-                            new_items = list(items)
-                        new_items[ii] = (new_h, s)
-                        exact_ref_hdrs.add(new_h)
-                        ref_exact_matched += 1
-                    else:
-                        ref_unmatched += 1
-                if new_items is not None:
-                    blocks[bi] = new_items
-            ref_seqs.clear()
-            print(
-                f"exact ref coords ({args.ref_species}): matched={ref_exact_matched:,}/{ref_total:,} "
-                f"unmatched={ref_unmatched:,}",
+                f"exact coords ({len(coord_tasks)} species, {time.time()-t_ref:.1f}s): "
+                f"matched={all_exact_matched:,} unmatched={all_exact_unmatched:,} strand_fixed={all_strand_flipped:,} "
+                f"| {args.ref_species}={ref_exact_matched:,}/{ref_total:,}",
                 flush=True,
             )
 
@@ -418,10 +475,13 @@ def main() -> None:
         "dropped": dropped,
         "min_species": args.min_species,
         "min_col_species": args.min_col_species,
-        "ref_species": args.ref_species if args.ref_genome else None,
+        "ref_species": args.ref_species if (args.ref_genome or args.genome_dir) else None,
         "ref_total": ref_total,
         "ref_exact_matched": ref_exact_matched,
         "ref_unmatched": ref_unmatched,
+        "all_exact_matched": all_exact_matched,
+        "all_exact_unmatched": all_exact_unmatched,
+        "all_strand_flipped": all_strand_flipped,
         "elapsed_sec": round(time.time() - t0, 2),
         "species_hist": {str(k): v for k, v in sorted(sp_hist.items())},
     }

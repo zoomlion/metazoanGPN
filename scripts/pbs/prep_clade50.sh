@@ -106,6 +106,7 @@ if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
     --assemble "$WORK/cnex_out/assemble" \
     --species "$WORK/species.txt" \
     --out "data-root/raw/${CLADE}_cne64/elements.fas" \
+    --genome-dir "$SHARED/rawGenomes" \
     --min-species "$MIN_CNE_SP" \
     --min-col-species 0 \
     --min-col-frac 0.0 \
@@ -168,15 +169,20 @@ fi
 if [ ! -s "data-root/raw/${CLADE}_exon64/elements.fas" ]; then
   echo "[$(date)] --- step 4: genomic exon elements (+64 bp flanks)"
   cp -f "$WORK/align/genes.pkl" "$WORK/genomic/genes.pkl"
-  rm -rf /dev/shm/gpn_flank_aln
+  rm -rf /dev/shm/gpn_flank_aln*
   "$PY" scripts/build_exon_genomic_elements.py \
     --data "$DATA" \
     --elements "data-root/raw/${CLADE}_exon/elements_exon.fas" \
     --species "$WORK/species.txt" \
     --work "$WORK/genomic" \
     --workers "$WORKERS" \
+    --min-core-ident 0.50 \
+    --min-core-cov 0.50 \
+    --max-core-len-diff 0 \
+    --flank-trim-thr 0.45 \
+    --protect-proximal 14 \
     --out "data-root/raw/${CLADE}_exon64/elements.fas"
-  rm -rf /dev/shm/gpn_flank_aln
+  rm -rf /dev/shm/gpn_flank_aln*
 fi
 
 # ---- 5. 4-fold degenerate neutral tree (FastTreeMP)
@@ -216,6 +222,7 @@ cp -f "$WORK/tree_4d/pairwise_4d.npy" "data-root/prepared-phylo-dist/${CLADE}_ex
   --spec "configs/specs/${CLADE}_cne64.json" \
   --out "data-root/windows/${CLADE}_cne64" \
   --drop-empty-cols \
+  --min-elem-len 64 \
   --max-gap-frac "$MAX_CNE_GAP" \
   --force
 

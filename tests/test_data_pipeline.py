@@ -182,3 +182,83 @@ def test_build_orthogroups_graph_bidirectional_cov(tmp_path: Path):
     assert report["groups_kept"] == 1
     assert report["groups_with_paralog_ambiguity"] == 0
     assert report["dropped_too_large"] == 0
+
+
+def test_exon_outlier_filter_and_flank_trim():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_exon_genomic_elements as be
+
+    # 1. Outlier filter removes wrong-exon row while preserving orthologs
+    core = {
+        "SpA": "ATGCGTACGTAGCTAGCTAGCGTA",
+        "SpB": "ATGCGTACGTAGCTAGCTAGCGTA",
+        "SpC": "ATGCGTACGTAGCTAGCTAGCGTA",
+        "SpD": "ATGCGTACGGAGCTAGCTAGCGTA",
+        "Bad": "CCCCAACCGGTTAATTGGCCAATT",
+    }
+    kept = be._filter_core_outliers(core, min_ident=0.5, min_cov=0.5)
+    assert set(kept.keys()) == {"SpA", "SpB", "SpC", "SpD"}
+
+    # 2. Flank trimmer preserves proximal 14 bases and trims noisy outer tail on Bad
+    good_flank = "ACGTACGTACGTACGTACGTACGT" + "GCTAGCTAGCTAGC"  # 38 bp
+    bad_flank = "TTTTTTTTTTTTTTTTTTTTTTTT" + "GCTAGCTAGCTAGC"  # 24 bp outer mismatch + 14 bp conserved splice
+    aln = {"SpA": good_flank, "SpB": good_flank, "SpC": good_flank, "SpD": good_flank, "Bad": bad_flank}
+    trimmed, n_trim = be._trim_flank_row_counts(aln, "left", thr=0.5, protect_proximal=14, win=11)
+    assert n_trim["SpA"] == 0 and n_trim["Bad"] > 0
+    assert trimmed["Bad"].endswith("GCTAGCTAGCTAGC")  # proximal 14 bp intact
+    assert sum(1 for c in trimmed["Bad"] if c != "-") >= 14
+
+
+def test_cnex_resolve_species_streaming_fixes_coords_and_strand(tmp_path: Path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import cnex_to_elements as ce
+
+    # Reference chr1 has known sequence; contig is on '-' strand (revcomp of ref slice)
+    # while header falsely claims '+' strand and a coarse pre-trim window [1..120].
+    chrom = "N" * 40 + "ATGCGTACGTAGCTAGCTAAGGCC" + "N" * 60  # motif at 1-based [41..64]
+    rc_contig = ce.revcomp("ATGCGTACGTAGCTAGCTAAGGCC")
+    fa = tmp_path / "SpX.fa"
+    fa.write_text(f">chr1\n{chrom}\n")
+    queries = {"chr1": [(0, 0, rc_contig, 1, 120, "+")]}
+    sp, updates, matched, unmatched, flipped = ce._resolve_species_streaming(("SpX", str(fa), queries, 50))
+    assert sp == "SpX" and matched == 1 and unmatched == 0 and flipped == 1
+    assert updates == [(0, 0, "SpX.chr1-:41-64")]
+
+
+def test_elements_to_windows_min_elem_len_and_drop_empty(tmp_path: Path):
+    import numpy as np
+
+    fas = tmp_path / "elements.fas"
+    spec = tmp_path / "spec.json"
+    out_dir = tmp_path / "windows"
+    # 100 bp conserved CNE + 4 all-gap columns (should be dropped, then center-padded to 128!)
+    seq = "A" * 50 + "----" + "C" * 50
+    fas.write_text(
+        "###\n"
+        f">SpA.chr1+:1-100\n{seq}\n"
+        f">SpB.chr1+:1-100\n{seq}\n"
+    )
+    spec.write_text(json.dumps({
+        "name": "TestCNE", "anchor": "SpA", "species": ["SpA", "SpB"], "layout": "packed",
+    }))
+    proc = subprocess.run(
+        [
+            sys.executable, str(ROOT / "scripts/elements_to_windows.py"),
+            "--elements", str(fas), "--spec", str(spec), "--out", str(out_dir),
+            "--window", "128", "--step", "64", "--validation-frac", "0.0",
+            "--drop-empty-cols", "--min-elem-len", "64", "--max-gap-frac", "0.85",
+            "--single-strand", "--force",
+        ],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    arr = np.load(out_dir / "train.npy")
+    assert arr.shape == (1, 128, 2)
+    # 14 GAPs on left, 50 'A'(1), 50 'C'(2), 14 GAPs on right
+    assert (arr[0, :14] == 0).all()
+    assert (arr[0, 14:64] == 1).all()
+    assert (arr[0, 64:114] == 2).all()
+    assert (arr[0, 114:] == 0).all()
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["cols_dropped"] == 4 and manifest["short_padded"] == 1
+

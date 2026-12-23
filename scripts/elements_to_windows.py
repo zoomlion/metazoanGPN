@@ -119,6 +119,8 @@ def main() -> None:
                         help="drop all sparse columns (use for non-coding CNEs only; do NOT use on coding exons)")
     parser.add_argument("--drop-empty-cols", action="store_true",
                         help="drop all-gap (0-base) columns only; safe for coding exons (never removes real bases)")
+    parser.add_argument("--min-elem-len", type=int, default=0,
+                        help="if >0 and < window, center-pad short elements (e.g. 64<=L<128 conserved CNEs) with GAP to window")
     parser.add_argument("--max-gap-frac", type=float, default=1.0,
                         help="drop windows whose gap fraction across all N species exceeds this (e.g. 0.70)")
     parser.add_argument("--seed", type=int, default=42)
@@ -180,10 +182,12 @@ def main() -> None:
     n_seen = 0
     n_win_dropped_gap = 0
     n_cols_dropped = 0
+    n_short_padded = 0
     sum_win_gap = 0.0
     n_win_kept = 0
+    min_req = args.min_elem_len if (0 < args.min_elem_len < window) else window
     for element in iter_alignment_elements(str(args.elements), spec, args.limit):
-        if element.span < window:
+        if element.span < min_req:
             continue
         flip = element.has_ref and element.strand == "-"
         orient = "-" if flip else "+"
@@ -202,41 +206,55 @@ def main() -> None:
             if not nonempty.all():
                 n_cols_dropped += int((~nonempty).sum())
                 block = block[nonempty]
-        if block.shape[0] < window:
+        if block.shape[0] < min_req:
             continue
         if args.min_col_species > 0:
             col_cov = (block != 0).sum(axis=1)
             thr = max(args.min_col_species, int(np.ceil(args.min_col_frac * n_present)))
             valid_cols = np.where(col_cov >= thr)[0]
-            if valid_cols.size < window:
-                n_cols_dropped += element.span - int(valid_cols.size)
+            if valid_cols.size < min_req:
+                n_cols_dropped += block.shape[0] - int(valid_cols.size)
                 continue
             if args.drop_sparse_cols:
-                n_cols_dropped += element.span - int(valid_cols.size)
+                n_cols_dropped += block.shape[0] - int(valid_cols.size)
                 block = block[valid_cols]
             else:
                 lo, hi = int(valid_cols[0]), int(valid_cols[-1]) + 1
-                n_cols_dropped += element.span - (hi - lo)
+                n_cols_dropped += block.shape[0] - (hi - lo)
                 block = block[lo:hi]
         eff_span = block.shape[0]
-        if eff_span < window:
+        if eff_span < min_req:
             continue
 
-        offsets = np.arange(0, eff_span - window + 1, step)
-        # (n_win, n_species, window) -> (n_win, window, n_species)
-        wins = np.lib.stride_tricks.sliding_window_view(block, window, axis=0)[offsets]
-        wins = np.transpose(wins, (0, 2, 1))
-        if args.max_gap_frac < 1.0:
-            win_gaps = (wins == 0).mean(axis=(1, 2))
-            keep_mask = win_gaps <= args.max_gap_frac
-            n_win_dropped_gap += int((~keep_mask).sum())
-            if not keep_mask.any():
+        if eff_span < window:
+            # Measure gap fraction on unpadded element columns so short high-identity CNEs pass fairly.
+            unpadded_gap = float((block == 0).mean())
+            if args.max_gap_frac < 1.0 and unpadded_gap > args.max_gap_frac:
+                n_win_dropped_gap += 1
                 continue
-            wins = wins[keep_mask]
-            offsets = offsets[keep_mask]
-            win_gaps = win_gaps[keep_mask]
+            padded = np.zeros((window, n_species), dtype=np.uint8)
+            pad_l = (window - eff_span) // 2
+            padded[pad_l : pad_l + eff_span] = block
+            wins = padded[None, :, :]  # (1, window, n_species)
+            offsets = np.array([0], dtype=np.int64)
+            win_gaps = np.array([unpadded_gap], dtype=np.float64)
+            n_short_padded += 1
         else:
-            win_gaps = (wins == 0).mean(axis=(1, 2))
+            offsets = np.arange(0, eff_span - window + 1, step)
+            # (n_win, n_species, window) -> (n_win, window, n_species)
+            wins = np.lib.stride_tricks.sliding_window_view(block, window, axis=0)[offsets]
+            wins = np.transpose(wins, (0, 2, 1))
+            if args.max_gap_frac < 1.0:
+                win_gaps = (wins == 0).mean(axis=(1, 2))
+                keep_mask = win_gaps <= args.max_gap_frac
+                n_win_dropped_gap += int((~keep_mask).sum())
+                if not keep_mask.any():
+                    continue
+                wins = wins[keep_mask]
+                offsets = offsets[keep_mask]
+                win_gaps = win_gaps[keep_mask]
+            else:
+                win_gaps = (wins == 0).mean(axis=(1, 2))
         sum_win_gap += float(win_gaps.sum())
         n_win_kept += int(len(win_gaps))
 
@@ -305,6 +323,8 @@ def main() -> None:
         "drop_sparse_cols": args.drop_sparse_cols,
         "max_gap_frac": args.max_gap_frac,
         "cols_dropped": n_cols_dropped,
+        "short_padded": n_short_padded,
+        "min_elem_len": args.min_elem_len,
         "windows_dropped_gap": n_win_dropped_gap,
         "mean_gap_frac": mean_gap,
         "mean_species_per_col": round((1.0 - mean_gap) * n_species, 2),

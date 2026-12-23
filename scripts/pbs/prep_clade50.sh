@@ -138,7 +138,7 @@ if [ ! -s "$WORK/exon/orthogroups.tsv" ]; then
   "$MMSEQS" convertalis "$WORK/exon/allDB" "$WORK/exon/allDB" "$WORK/exon/res" "$WORK/exon/hits.m8" \
     --format-output "query,target,pident,qcov,tcov,bits,evalue" --threads 16
 
-  echo "[$(date)] --- step 2b: build_orthogroups_graph.py (min_cov=0.5, MCL)"
+  echo "[$(date)] --- step 2b: build_orthogroups_graph.py (min_cov=0.5, MCL I=1.4, paralog_ratio=1.25)"
   "$PY" scripts/build_orthogroups_graph.py \
     --hits "$WORK/exon/hits.m8" \
     --out "$WORK/exon/orthogroups.tsv" \
@@ -147,7 +147,8 @@ if [ ! -s "$WORK/exon/orthogroups.tsv" ]; then
     --species "$WORK/species.txt" \
     --min-cov 0.5 \
     --mcl-bin "$MCL" \
-    --mcl-inflation 2.0 \
+    --mcl-inflation 1.4 \
+    --mcl-paralog-ratio 1.25 \
     --threads 16
 fi
 

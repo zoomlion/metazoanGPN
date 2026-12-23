@@ -145,7 +145,10 @@ def main() -> None:
                         help="split/drop clusters larger than this (default: max(80, 2 * n_species))")
     parser.add_argument("--mcl-bin", default="mcl",
                         help="path to mcl binary; disables splitting if not found")
-    parser.add_argument("--mcl-inflation", type=float, default=2.0)
+    parser.add_argument("--mcl-inflation", type=float, default=1.4,
+                        help="initial MCL inflation (1.4 preserves deep 450 Myr bridges; escalates up to 5.0 for oversized clusters)")
+    parser.add_argument("--mcl-paralog-ratio", type=float, default=1.25,
+                        help="only send non-oversized components to MCL when len(members) > ratio * n_species")
     parser.add_argument("--threads", type=int, default=8)
     args = parser.parse_args()
 
@@ -296,7 +299,10 @@ def main() -> None:
         sp_set = {gene_sp[g] for g in members}
         if len(sp_set) < args.min_species:
             continue
-        if mcl_exe and (len(members) > max_component or (len(members) > len(sp_set) and len(members) >= 8)):
+        if mcl_exe and (
+            len(members) > max_component
+            or (len(members) > args.mcl_paralog_ratio * len(sp_set) and len(members) >= 8)
+        ):
             mcl_comp_ids.add(root)
         else:
             direct_clusters.append(members)
@@ -328,7 +334,9 @@ def main() -> None:
             pending = run_mcl(mcl_edges, args.mcl_inflation, args.threads, mcl_exe, tmpdir, "pass0")
             mcl_subclusters = len(pending)
             # Recursively re-split any stubborn oversized cluster with higher inflation.
-            for infl in (3.0, 4.0, 5.0):
+            for infl in (2.0, 3.0, 4.0, 5.0):
+                if infl <= args.mcl_inflation:
+                    continue
                 next_pending: list[list[int]] = []
                 oversized = [c for c in pending if len(c) > max_component]
                 if not oversized:
@@ -425,6 +433,7 @@ def main() -> None:
         },
         "mcl_used": bool(mcl_exe),
         "mcl_inflation": args.mcl_inflation,
+        "mcl_paralog_ratio": args.mcl_paralog_ratio,
         "mcl_split_components": mcl_split_components,
         "mcl_subclusters": mcl_subclusters,
         "max_component": max_component,
@@ -432,6 +441,12 @@ def main() -> None:
         "groups_kept": kept,
         "groups_with_paralog_ambiguity": ambiguous,
         "human_groups": per_species.get("Homo_sapiens", 0),
+        "size_buckets": {
+            "<=12": sum(v for k, v in hist.items() if k <= 12),
+            "13-25": sum(v for k, v in hist.items() if 13 <= k <= 25),
+            "26-39": sum(v for k, v in hist.items() if 26 <= k <= 39),
+            "40+": sum(v for k, v in hist.items() if k >= 40),
+        },
         "species_hist": {str(k): v for k, v in sorted(hist.items())},
         "per_species_groups": {sp: per_species[sp] for sp in species},
         "elapsed_sec": round(time.time() - t0, 2),

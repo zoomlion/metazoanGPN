@@ -297,3 +297,73 @@ def test_vep_exon_block_reader_stops_at_separator(tmp_path: Path):
         reader.close()
 
 
+def test_exon64_recovers_stop_codon_last_exon_flush(tmp_path: Path):
+    """Stop-codon 3-bp strip in elements_exon.fas must not drop last exons or create a 3-bp gap."""
+    import gzip
+    import pickle
+
+    sps = ["SpA", "SpB", "SpC", "SpD"]
+    data_dir = tmp_path / "data"
+    raw_g = data_dir / "rawGenomes"
+    raw_g.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # + strand single-exon gene: 20bp flank + 12bp CDS (incl. TAA stop) + 20bp flank
+    flank_l = "C" * 20
+    cds_plus = "ATGGCAGGGTAA"  # 9bp coding + TAA stop
+    flank_r = "G" * 20
+    chrom_p = flank_l + cds_plus + flank_r  # len 52; exon is 1-based [21..32]
+
+    # - strand single-exon gene: revcomp(flank_l + cds_plus + flank_r)
+    comp = str.maketrans("ACGT", "TGCA")
+    chrom_m = chrom_p.translate(comp)[::-1]  # exon is 1-based [21..32] on '-'
+
+    genes = {}
+    for sp in sps:
+        with gzip.open(raw_g / f"{sp}.fa.gz", "wt") as fh:
+            fh.write(f">chr1\n{chrom_p}\n>chr2\n{chrom_m}\n")
+        genes[sp] = {
+            "t_plus": {
+                "chrom": "chr1", "strand": "+", "gene": "G1", "start": 21, "end": 32,
+                "segs": [(21, 32, 0)],
+            },
+            "t_minus": {
+                "chrom": "chr2", "strand": "-", "gene": "G2", "start": 21, "end": 32,
+                "segs": [(21, 32, 0)],
+            },
+        }
+    (work / "genes.pkl").write_bytes(pickle.dumps(genes))
+    sp_file = tmp_path / "species.txt"
+    sp_file.write_text("\n".join(sps) + "\n")
+
+    # elements_exon.fas has the 3-bp stop codon stripped -> 9bp 'ATGGCAGGG'
+    elem = tmp_path / "elements_exon.fas"
+    lines = ["###"] + [f">{sp}.chr1+:21-32\nATGGCAGGG" for sp in sps]
+    lines += ["###"] + [f">{sp}.chr2-:21-32\nATGGCAGGG" for sp in sps]
+    elem.write_text("\n".join(lines) + "\n")
+
+    out_fas = tmp_path / "out.fas"
+    proc = subprocess.run(
+        [
+            sys.executable, str(ROOT / "scripts/build_exon_genomic_elements.py"),
+            "--data", str(data_dir), "--elements", str(elem),
+            "--species", str(sp_file), "--work", str(work),
+            "--extend", "10", "--max-core-len-diff", "0",
+            "--anchor-bp", "0", "--workers", "1", "--out", str(out_fas),
+        ],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out_fas.read_text().splitlines()
+    assert text.count("###") == 2, f"Expected both + and - last exons, got:\n{text}"
+    expected = ("C" * 10) + "ATGGCAGGGTAA" + ("G" * 7)
+    seqs = [ln for ln in text if ln and not ln.startswith("#") and not ln.startswith(">")]
+    assert len(seqs) == 8
+    assert all(s == expected for s in seqs), f"Expected flush stop codon {expected}, got {seqs[:2]}"
+    # Verify exact 1-based coords: + is [11..39], - is [14..42]
+    assert ">SpA.chr1+:11-39" in text
+    assert ">SpA.chr2-:14-42" in text
+
+
+

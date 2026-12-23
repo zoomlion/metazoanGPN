@@ -52,8 +52,9 @@ mkdir -p "$WORK/exon" "$WORK/align" "$WORK/genomic" "$WORK/tree_4d" "$WORK/cnex_
   "$SHARED/Pep" logs
 
 N_SP=$(wc -l < "$WORK/species.txt")
-MAX_SEQS=$(( N_SP * 3 > 30 ? N_SP * 3 : 30 ))
-echo "species: $N_SP  mmseqs max-seqs: $MAX_SEQS  min_cne_sp: $MIN_CNE_SP  max_cne_gap: $MAX_CNE_GAP"
+MAX_SEQS=$(( N_SP * 8 > 400 ? N_SP * 8 : 400 ))
+MMSEQS_SENS="${MMSEQS_SENS:-4.0}"
+echo "species: $N_SP  mmseqs max-seqs: $MAX_SEQS  s: $MMSEQS_SENS  min_cne_sp: $MIN_CNE_SP  max_cne_gap: $MAX_CNE_GAP"
 
 # ---- 0. Auto-check and repair any truncated .pep directly in shared_species/
 echo "[$(date)] --- step 0: pep sanity gate (min=$MIN_PEP_SEQS)"
@@ -133,7 +134,7 @@ if [ ! -s "$WORK/exon/orthogroups.tsv" ]; then
   rm -rf "$WORK/exon/tmp" "$WORK/exon/res"* "$WORK/exon/allDB"*
   "$MMSEQS" createdb "$WORK/exon/all_proteomes.fa" "$WORK/exon/allDB" --threads 16
   "$MMSEQS" search "$WORK/exon/allDB" "$WORK/exon/allDB" "$WORK/exon/res" "$WORK/exon/tmp" \
-    --threads "$WORKERS" -s 2 --max-seqs "$MAX_SEQS" --min-seq-id 0.4 -c 0.6 --cov-mode 1 -e 1e-5
+    --threads "$WORKERS" -s "$MMSEQS_SENS" --max-seqs "$MAX_SEQS" --min-seq-id 0.35 -c 0.5 --cov-mode 1 -e 1e-5
   "$MMSEQS" convertalis "$WORK/exon/allDB" "$WORK/exon/allDB" "$WORK/exon/res" "$WORK/exon/hits.m8" \
     --format-output "query,target,pident,qcov,tcov,bits,evalue" --threads 16
 

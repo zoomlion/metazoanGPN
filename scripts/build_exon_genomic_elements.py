@@ -562,6 +562,13 @@ def main() -> None:
         anchor_seq = rows[anchor_sp]
         h_entry = genes[anchor_sp][h_ident]
         h_starts, h_ends, _ = exon_offsets(h_entry)
+        # build_exon_elements.py strips the 3-bp terminal stop codon from CDS;
+        # trim those 3 bp from the anchor's last exon so core_bounds() recovers
+        # last exons and single-exon genes instead of returning None!
+        anchor_ng = sum(1 for ch in anchor_seq if ch != "-")
+        if h_ends and h_ends[-1] - anchor_ng == 3 and h_ends[-1] - h_starts[-1] >= 6:
+            h_ends = list(h_ends)
+            h_ends[-1] = anchor_ng
 
         species_rows = {}
         for sp, seq in rows.items():
@@ -598,7 +605,16 @@ def main() -> None:
                 gs, ge = s_geo[match]
                 core_seq = seq[col0:col1]
                 core_ng = sum(1 for ch in core_seq if ch != "-")
-                if abs(core_ng - (ge - gs + 1)) > args.max_core_len_diff:
+                diff_bp = (ge - gs + 1) - core_ng
+                # Mirror the 3-bp terminal stop-codon strip on each species' last
+                # exon so the right flank begins flush at the stop codon (no gap).
+                if match == len(s_geo) - 1 and diff_bp == 3 and (ge - gs + 1) >= 6:
+                    if st == "+":
+                        ge -= 3
+                    else:
+                        gs += 3
+                    diff_bp = 0
+                if abs(diff_bp) > args.max_core_len_diff:
                     continue
                 ext = args.extend
                 if st == "+":
@@ -624,6 +640,9 @@ def main() -> None:
     with args.elements.open() as handle:
         for line in handle:
             if line.startswith("###"):
+                if name is not None:
+                    rows[name] = "".join(chunks)
+                    name, chunks = None, []
                 if rows:
                     finish_block(rows)
                     n_blocks += 1
@@ -642,9 +661,12 @@ def main() -> None:
                 chunks = []
             else:
                 chunks.append(line.strip())
-    if not stopped and rows:
-        finish_block(rows)
-        n_blocks += 1
+    if not stopped:
+        if name is not None:
+            rows[name] = "".join(chunks)
+        if rows:
+            finish_block(rows)
+            n_blocks += 1
 
     print(f"gene blocks: {n_blocks}  planned exons: {len(plans)}  unmatched genes: {unmatched}",
           flush=True)

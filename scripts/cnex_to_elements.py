@@ -446,9 +446,9 @@ def main() -> None:
                 if args.ref_genome is not None:
                     for h, _ in res:
                         if h in exact_ref_hdrs:
-                            m = hdr_pat.match(h)
+                            m = any_hdr_pat.match(h)
                             if m:
-                                acc, strd, st_s, en_s = m.groups()
+                                _, acc, strd, st_s, en_s = m.groups()
                                 index_rows.append(
                                     (refseq_to_chr(acc), int(st_s), int(en_s), strd, block_offset)
                                 )

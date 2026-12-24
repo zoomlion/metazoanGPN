@@ -294,6 +294,73 @@ def align_block(rows: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
     return out
 
 
+def is_low_complexity(seq: str, min_4mer_ratio: float = 0.25) -> bool:
+    """Flag simple tandem repeats (e.g. GTGGTGGTGG / GAAGAGAG) via distinct 4-mer diversity."""
+    s = seq.upper()
+    n = len(s) - 3
+    if n <= 0:
+        return True
+    # Fraction of 'N' / ambiguous bases > 0.2 also unusable
+    if s.count("N") > 0.2 * len(s):
+        return True
+    distinct = len({s[i : i + 4] for i in range(n) if "N" not in s[i : i + 4]})
+    denom = min(n, 256)
+    return (distinct / denom) < min_4mer_ratio
+
+
+def filter_homolog_cluster(
+    items: list[tuple[str, str]],
+    k: int = 11,
+    min_shared: int = 3,
+) -> list[tuple[str, str]]:
+    """Keep only contigs belonging to the largest connected component sharing >= min_shared k-mers.
+
+    Uses an inverted k-mer index so runtime is linear in total sequence length per block.
+    """
+    n = len(items)
+    if n <= 2 or min_shared <= 0:
+        return items
+    inv: dict[str, list[int]] = defaultdict(list)
+    for i, (_, seq) in enumerate(items):
+        s = seq.upper()
+        if len(s) < k:
+            continue
+        seen_k = {s[j : j + k] for j in range(len(s) - k + 1) if "N" not in s[j : j + k]}
+        for km in seen_k:
+            inv[km].append(i)
+    shared: dict[tuple[int, int], int] = defaultdict(int)
+    for idxs in inv.values():
+        m = len(idxs)
+        if m < 2 or m > n:
+            continue
+        for a in range(m):
+            ia = idxs[a]
+            for b in range(a + 1, m):
+                ib = idxs[b]
+                shared[(ia, ib) if ia < ib else (ib, ia)] += 1
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for (ia, ib), cnt in shared.items():
+        if cnt >= min_shared:
+            ra, rb = find(ia), find(ib)
+            if ra != rb:
+                parent[ra] = rb
+    comps: dict[int, list[int]] = defaultdict(list)
+    for i in range(n):
+        comps[find(i)].append(i)
+    best = max(comps.values(), key=len)
+    if len(best) == n:
+        return items
+    keep = set(best)
+    return [items[i] for i in range(n) if i in keep]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assemble", type=Path, required=True)
@@ -304,8 +371,16 @@ def main() -> None:
                         help="DEPRECATED for elements.fas: keep 0 (lossless) so coordinates stay exact; "
                              "pass sparse-col trimming to elements_to_windows.py instead")
     parser.add_argument("--min-col-frac", type=float, default=0.0)
-    parser.add_argument("--max-len-ratio", type=float, default=3.0,
-                        help="skip individual outlier contigs longer than this * median block length (0 disables)")
+    parser.add_argument("--max-len-ratio", type=float, default=2.0,
+                        help="skip outlier contigs longer than max(this*median, median+100) (0 disables)")
+    parser.add_argument("--min-len-ratio", type=float, default=0.5,
+                        help="skip truncated outlier contigs shorter than this*median (0 disables)")
+    parser.add_argument("--min-4mer-ratio", type=float, default=0.25,
+                        help="drop low-complexity repeat contigs below this distinct 4-mer ratio (0 disables)")
+    parser.add_argument("--homolog-k", type=int, default=11,
+                        help="k-mer size for largest homologous cluster filter")
+    parser.add_argument("--homolog-min-shared", type=int, default=3,
+                        help="min shared k-mers to link two contigs in same block (0 disables)")
     parser.add_argument("--min-len", type=int, default=50)
     parser.add_argument("--max-len", type=int, default=2000)
     parser.add_argument("--ref-genome", type=Path, default=None,
@@ -374,17 +449,32 @@ def main() -> None:
         flush()
 
     blocks = []
+    n_lowcomp_dropped = 0
+    n_cluster_dropped = 0
     n_outlier_dropped = 0
     for v in by_cne.values():
         if len(v) < args.min_species:
             continue
         items = list(v.values())
-        if args.max_len_ratio > 0 and len(items) >= 4:
+        if args.min_4mer_ratio > 0:
+            kept = [(h, s) for h, s in items if not is_low_complexity(s, args.min_4mer_ratio)]
+            n_lowcomp_dropped += len(items) - len(kept)
+            items = kept
+        if len(items) < args.min_species:
+            continue
+        if (args.max_len_ratio > 0 or args.min_len_ratio > 0) and len(items) >= 4:
             lens = sorted(len(s) for _, s in items)
             med = lens[len(lens) // 2]
-            cap = max(med * args.max_len_ratio, med + 150)
-            kept = [(h, s) for h, s in items if len(s) <= cap]
+            hi_cap = max(med * args.max_len_ratio, med + 100) if args.max_len_ratio > 0 else float("inf")
+            lo_cap = med * args.min_len_ratio if args.min_len_ratio > 0 else 0.0
+            kept = [(h, s) for h, s in items if lo_cap <= len(s) <= hi_cap]
             n_outlier_dropped += len(items) - len(kept)
+            items = kept
+        if len(items) < args.min_species:
+            continue
+        if args.homolog_min_shared > 0 and len(items) >= 4:
+            kept = filter_homolog_cluster(items, k=args.homolog_k, min_shared=args.homolog_min_shared)
+            n_cluster_dropped += len(items) - len(kept)
             items = kept
         if len(items) >= args.min_species:
             blocks.append(items)
@@ -452,7 +542,8 @@ def main() -> None:
             )
 
     print(
-        f"loaded {n_contigs:,} contigs (dropped {n_outlier_dropped:,} length outliers) "
+        f"loaded {n_contigs:,} contigs (dropped lowcomp={n_lowcomp_dropped:,} "
+        f"unrelated_cluster={n_cluster_dropped:,} len_outlier={n_outlier_dropped:,}) "
         f"-> {len(blocks):,} CNE blocks >= {args.min_species} species ({time.time()-t0:.1f}s)",
         flush=True,
     )

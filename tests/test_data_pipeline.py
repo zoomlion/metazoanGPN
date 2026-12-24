@@ -379,4 +379,26 @@ def test_normalize_terminal_stop_x():
     assert mod.normalize_terminal_stop_x("MAGK", "MAGKXX") == "MAGKXX"
 
 
+def test_cnex_quality_filters():
+    """Verify low-complexity repeat and unrelated-cluster filtering in cnex_to_elements.py."""
+    mod = _load_script("scripts/cnex_to_elements.py", "cnex_to_elements")
+    # 1. Low-complexity simple tandem repeats are flagged; diverse real DNA is kept.
+    assert mod.is_low_complexity("GTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGGTGG")
+    assert mod.is_low_complexity("GAAGAGAGAAAGAGAGAAAGAGAGAAAGAGAGAAAGAGAGAAAGAGAGAAAGAGAG")
+    real_a = "AAGCAACATCCTGACCAATTATCCAAACCATCCAGACATCCCTGAATGGCCAGAGCGTAGCACACGGTCTGTAGGATTAAGAGGTTAACTCCTATAACTT"
+    assert not mod.is_low_complexity(real_a)
+    # 2. Largest homologous 11-mer cluster keeps the 4 true orthologs and drops the 2 unrelated contigs.
+    real_b = "ACACAGAAATGAGTAGGAAGTCCATTGCATTCTTTCATTATTTTTGCTCGTGTTTGCCACTGATCATCCATAAATTGTTGGAAATGAGTGATTGAGGAAG"
+    items = [
+        ("sp1", real_a),
+        ("sp2", real_a[:-3] + "GGG"),
+        ("sp3", real_a[:40] + "A" + real_a[41:]),
+        ("sp4", "CCC" + real_a[3:]),
+        ("bad1", real_b),
+        ("bad2", real_b[:-2] + "TT"),
+    ]
+    kept = mod.filter_homolog_cluster(items, k=11, min_shared=3)
+    assert [h for h, _ in kept] == ["sp1", "sp2", "sp3", "sp4"]
+
+
 

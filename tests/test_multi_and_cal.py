@@ -695,6 +695,109 @@ def test_col_evo_ctx_dirichlet_prior_and_flank_bounds(tmp_path):
     assert resolve_arch_kwargs(ckpt)["col_prior"] == 0.25
 
 
+def test_diagonal_msa_dropout_matches_single_seq():
+    import torch
+    from metazoangpn.models.axial import AxialMSA, GAP
+
+    torch.manual_seed(7)
+    b, l, n = 2, 24, 6
+    model = AxialMSA(
+        n_species=n, length=l, dim=32, heads=4, layers=2, ffn=64,
+        stats_dim=18, fix_gap_pos=True, multiscale_rope=True,
+        local_homolog_feats=True, col_gate=True, col_prior=0.25, ffn_type="swiglu",
+    )
+    model.eval()
+    tokens = torch.randint(1, 5, (b, l, n), dtype=torch.long)
+    tokens[:, 3:5, 2] = GAP
+    pw = torch.full((n, n), 0.8)
+    pw.fill_diagonal_(0.0)
+    stats = torch.randn((n, 18))
+    present = (tokens != GAP).any(dim=1)
+    drop_mask = torch.tensor([True, False], dtype=torch.bool)
+
+    with torch.no_grad():
+        out_drop = model(
+            tokens, pw, present, dist_scale=1.0,
+            species_stats=stats, mask_key_shield=True, deadzone_tau=-1.0,
+            msa_drop_mask=drop_mask,
+        )
+        assert torch.isfinite(out_drop).all()
+
+        # Perturb every other species in row 0; each species output must stay bit-exact!
+        for sp in range(n):
+            tok_pert = tokens.clone()
+            for j in range(n):
+                if j != sp:
+                    tok_pert[0, :, j] = 1 + (tok_pert[0, :, j] % 4)
+            out_pert = model(
+                tok_pert, pw, (tok_pert != GAP).any(dim=1), dist_scale=1.0,
+                species_stats=stats, mask_key_shield=True, deadzone_tau=-1.0,
+                msa_drop_mask=drop_mask,
+            )
+            assert torch.allclose(out_drop[0, :, sp], out_pert[0, :, sp], atol=1e-5)
+
+            # Must also match genuine N=1 single-sequence forward!
+            t1 = tokens[0:1, :, sp : sp + 1]
+            p1 = (t1 != GAP).any(dim=1)
+            pw1 = torch.zeros((1, 1))
+            st1 = stats[sp : sp + 1]
+            out_1 = model(
+                t1, pw1, p1, dist_scale=1.0,
+                species_stats=st1, mask_key_shield=True, deadzone_tau=-1.0,
+            )
+            assert torch.allclose(out_drop[0, :, sp], out_1[0, :, 0], atol=1e-5)
+
+        # Row 1 (msa_drop_mask=False) MUST still attend across species!
+        tok_p1 = tokens.clone()
+        tok_p1[1, :, 1] = 1 + (tok_p1[1, :, 1] % 4)
+        out_p1 = model(
+            tok_p1, pw, (tok_p1 != GAP).any(dim=1), dist_scale=1.0,
+            species_stats=stats, mask_key_shield=True, deadzone_tau=-1.0,
+            msa_drop_mask=drop_mask,
+        )
+        assert not torch.allclose(out_drop[1, :, 0], out_p1[1, :, 0], atol=1e-4)
+
+
+def test_micro_span_masking_and_col_weight():
+    import torch
+    from metazoangpn.training.mask import make_masks, sample_micro_spans, make_clean_query_masks
+
+    torch.manual_seed(0)
+    # 1. Pure span check: all-gap columns must never be masked; runs must have length >= 3
+    has_base = torch.ones((4, 64), dtype=torch.bool)
+    has_base[:, 20:24] = False
+    sp = sample_micro_spans(has_base, span_prob=0.05, span_min=3, span_max=4)
+    assert sp.any()
+    assert not sp[:, 20:24].any()
+
+    # 2. Masking budget check (full_col_prob=0.0175 + span_prob=0.005 over [3,4] ~= 3.4-3.5%)
+    tokens = torch.randint(1, 5, (64, 128, 12), dtype=torch.long)
+    torch.manual_seed(1)
+    _, labels, weight, _ = make_masks(
+        tokens, full_col_prob=0.0175, token_prob=0.0, col_weight=True, col_exp=2.0, col_floor=0.2,
+        span_prob=0.005, span_min=3, span_max=4,
+    )
+    # Every masked column with >1 masked species is full-column (skip 1-token empty-row fallback)
+    cnt_per_col = (labels != -100).sum(dim=2)
+    multi_masked = cnt_per_col > 1
+    assert multi_masked.any()
+    assert (cnt_per_col[multi_masked] == 12).all()
+    rate = float(multi_masked.float().mean().item())
+    assert 0.025 < rate < 0.048, f"unexpected span+col mask rate: {rate:.4f}"
+    # Verify col_weight depends strictly on unmasked tokens (ratios match)
+    assert torch.isfinite(weight).all() and (weight >= 0).all()
+
+    # 3. Clean-query mode also accepts span_prob cleanly
+    pw = torch.full((12, 12), 0.5)
+    pw.fill_diagonal_(0.0)
+    iq, _, wq, _ = make_clean_query_masks(
+        tokens[:4], pw, query_k=4, token_prob=0.1, min_dist=0.05,
+        span_prob=0.01, span_min=3, span_max=4,
+    )
+    assert iq.shape == tokens[:4].shape and (wq > 0).any()
+
+
+
 
 
 

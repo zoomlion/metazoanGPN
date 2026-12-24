@@ -40,7 +40,10 @@ PEP="${DATA}/Pep"
 SHARED="data-root/shared_species"
 WORKERS="${WORKERS:-32}"
 MIN_CNE_SP="${MIN_CNE_SP:-12}"
-MAX_CNE_GAP="${MAX_CNE_GAP:-0.70}"
+MAX_CNE_GAP="${MAX_CNE_GAP:-0.85}"
+MIN_QUERY_SP="${MIN_QUERY_SP:-8}"
+MIN_QUERY_LEN="${MIN_QUERY_LEN:-50}"
+MAX_ASSIGN="${MAX_ASSIGN:-6}"
 MIN_PEP_SEQS="${MIN_PEP_SEQS:-10000}"
 CLEAN_TMP="${CLEAN_TMP:-1}"
 export OMP_NUM_THREADS=16
@@ -54,7 +57,7 @@ mkdir -p "$WORK/exon" "$WORK/align" "$WORK/genomic" "$WORK/tree_4d" "$WORK/cnex_
 N_SP=$(wc -l < "$WORK/species.txt")
 MAX_SEQS=$(( N_SP * 8 > 400 ? N_SP * 8 : 400 ))
 MMSEQS_SENS="${MMSEQS_SENS:-4.0}"
-echo "species: $N_SP  mmseqs max-seqs: $MAX_SEQS  s: $MMSEQS_SENS  min_cne_sp: $MIN_CNE_SP  max_cne_gap: $MAX_CNE_GAP"
+echo "species: $N_SP  mmseqs max-seqs: $MAX_SEQS  s: $MMSEQS_SENS  min_cne_sp: $MIN_CNE_SP  max_cne_gap: $MAX_CNE_GAP  min_query_sp: $MIN_QUERY_SP  max_assign: $MAX_ASSIGN"
 
 # ---- 0. Auto-check and repair any truncated .pep directly in shared_species/
 echo "[$(date)] --- step 0: pep sanity gate (min=$MIN_PEP_SEQS)"
@@ -73,17 +76,52 @@ while read -r sp; do
   fi
 done < "$WORK/species.txt"
 
-# ---- 1. Rebuild clade-specific mertable + CNEX expansion
+# ---- 1. Filter query CNE MSA + rebuild clade-specific mertable + CNEX expansion
+CNEX_FILTER=/public/home/zhengjiangmin/Software/CNEX/src/00.filter_msa.py
+FILTERED_CNE="$WORK/msa.filtered.fa"
 MERS="$WORK/${CLADE}.mertable"
 if [ ! -s "$MERS" ] && [ ! -s "$WORK/cnex_out/assemble/Homo_sapiens/contigs.fa" ]; then
-  echo "[$(date)] --- step 1a: build ${CLADE}.mertable (threads=32)"
-  "$MERTABLE_BIN" "$SRC_CNE" -k 13 -c 4 --min-entropy 1.2 -t 32 -o "$MERS"
+  if [ ! -s "$FILTERED_CNE" ]; then
+    echo "[$(date)] --- step 1a-pre: filter query CNEs (uniq_sp=$MIN_QUERY_SP, min_avg_len=$MIN_QUERY_LEN)"
+    "$PY" "$CNEX_FILTER" "$SRC_CNE" --min-species "$MIN_QUERY_SP" --min-avg-len "$MIN_QUERY_LEN" -o "${FILTERED_CNE}.raw"
+    "$PY" - "${FILTERED_CNE}.raw" "$FILTERED_CNE" "$MIN_QUERY_SP" << 'PY'
+import sys
+src, dst, min_sp = sys.argv[1], sys.argv[2], int(sys.argv[3])
+tot = kept = 0
+buf = []
+sps = set()
+with open(src) as fin, open(dst, "w") as fout:
+    def flush():
+        global tot, kept
+        if not buf:
+            return
+        tot += 1
+        if len(sps) >= min_sp:
+            fout.writelines(buf)
+            fout.write("###\n")
+            kept += 1
+        buf.clear()
+        sps.clear()
+    for line in fin:
+        if line.startswith("###"):
+            flush()
+        else:
+            if line.startswith(">"):
+                sps.add(line[1:].split(".", 1)[0].split("|")[0].strip())
+            buf.append(line)
+    flush()
+print(f"unique_species>={min_sp}: kept {kept:,} / {tot:,} ({100*kept/max(1,tot):.2f}%) -> {dst}", flush=True)
+PY
+    rm -f "${FILTERED_CNE}.raw"
+  fi
+  echo "[$(date)] --- step 1a: build ${CLADE}.mertable (k=13, c=4, threads=32)"
+  "$MERTABLE_BIN" "$FILTERED_CNE" -k 13 -c 4 --min-entropy 1.2 -t 32 -o "$MERS"
   ls -lh "$MERS"
 fi
 
 if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
   if [ ! -s "$WORK/cnex_done" ]; then
-    echo "[$(date)] --- step 1b: CNEX pipeline"
+    echo "[$(date)] --- step 1b: CNEX pipeline (max-assign=$MAX_ASSIGN)"
     LIST="$WORK/cnex_genomes.txt"
     : > "$LIST"
     while read -r sp; do
@@ -92,7 +130,7 @@ if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
       [ -n "$f" ] || { echo "ERROR: missing genome for $sp"; exit 1; }
       echo "$f" >> "$LIST"
     done < "$WORK/species.txt"
-    $CNEX pipeline $(cat "$LIST") --mers "$MERS" --type genome -t 4 -j 8 -o "$WORK/cnex_out" --trim
+    $CNEX pipeline $(cat "$LIST") --mers "$MERS" --max-assign "$MAX_ASSIGN" --type genome -t 4 -j 8 -o "$WORK/cnex_out" --trim
     touch "$WORK/cnex_done"
   else
     echo "[$(date)] --- step 1b: CNEX already done ($WORK/cnex_done), skipping"

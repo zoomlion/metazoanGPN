@@ -24,6 +24,40 @@ import torch.nn.functional as F
 from metazoangpn.models.axial import GAP, MASK_ID, build_deadzone_mask
 
 
+def sample_micro_spans(
+    has_base: torch.Tensor,
+    span_prob: float,
+    span_min: int = 3,
+    span_max: int = 4,
+) -> torch.Tensor:
+    """Sample contiguous full-column micro-spans ``(B, L)`` on pure GPU.
+
+    Draws start positions independently for each length in ``[span_min, span_max]``
+    with probability ``span_prob / (span_max - span_min + 1)`` and dilates them
+    rightward via ``F.conv1d`` (static-shape safe, zero Python row loops).
+    """
+    batch, length = has_base.shape
+    device = has_base.device
+    out = torch.zeros((batch, length), dtype=torch.bool, device=device)
+    if span_prob <= 0.0:
+        return out
+    s_min = max(1, int(span_min))
+    s_max = max(s_min, int(span_max))
+    n_lens = s_max - s_min + 1
+    p_each = float(span_prob) / float(n_lens)
+    for k in range(s_min, s_max + 1):
+        starts = (torch.rand((batch, length), device=device) < p_each) & has_base
+        if k == 1:
+            out |= starts
+            continue
+        kernel = torch.ones((1, 1, k), dtype=torch.float32, device=device)
+        # Left-aligned dilation: a start at t activates [t, t + k - 1].
+        padded = F.pad(starts.to(torch.float32).unsqueeze(1), (k - 1, 0))
+        dilated = F.conv1d(padded, kernel).squeeze(1) > 0
+        out |= dilated & has_base
+    return out
+
+
 def make_masks(
     tokens: torch.Tensor,
     full_col_prob: float,
@@ -40,14 +74,19 @@ def make_masks(
     col_cov_k: float = 4.0,
     pairwise: torch.Tensor | None = None,
     deadzone_tau: float = 0.0,
+    span_prob: float = 0.0,
+    span_min: int = 3,
+    span_max: int = 4,
 ):
     """tokens (B, L, N) -> masked tokens, labels, weights, present."""
     batch, length, n_species = tokens.shape
     device = tokens.device
     present = (tokens != GAP).any(dim=1)  # (B, N)
 
-    full_cols = torch.rand((batch, length), device=device) < full_col_prob
-    full_cols &= (tokens != GAP).any(dim=2)  # columns with at least one base
+    has_base = (tokens != GAP).any(dim=2)  # columns with at least one base
+    full_cols = (torch.rand((batch, length), device=device) < full_col_prob) & has_base
+    if span_prob > 0.0:
+        full_cols |= sample_micro_spans(has_base, span_prob, span_min=span_min, span_max=span_max)
     masked = full_cols[:, :, None].expand(batch, length, n_species).clone()
 
     if neighbors is not None and block_prob > 0.0:
@@ -184,6 +223,9 @@ def make_clean_query_masks(
     col_floor: float = 0.1,
     col_cov_k: float = 4.0,
     deadzone_tau: float = 0.0,
+    span_prob: float = 0.0,
+    span_min: int = 3,
+    span_max: int = 4,
 ):
     """Clean-context multi-far-query masking aligned with VEP inference.
 
@@ -236,8 +278,11 @@ def make_clean_query_masks(
     q_mask = (torch.rand((batch, length, k_eff), device=device) < token_prob) & q_valid
 
     full_cols = None
-    if full_col_prob > 0.0:
-        full_cols = (torch.rand((batch, length), device=device) < full_col_prob) & (tokens != GAP).any(dim=2)
+    if full_col_prob > 0.0 or span_prob > 0.0:
+        has_base = (tokens != GAP).any(dim=2)
+        full_cols = (torch.rand((batch, length), device=device) < full_col_prob) & has_base
+        if span_prob > 0.0:
+            full_cols |= sample_micro_spans(has_base, span_prob, span_min=span_min, span_max=span_max)
         q_mask |= full_cols[:, :, None] & q_valid
 
     # Loss mask: only the selected query species positions (scatter_add avoids duplicate-index overwrite).

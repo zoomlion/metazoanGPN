@@ -610,8 +610,14 @@ class AxialMSA(nn.Module):
         species_stats: torch.Tensor | None = None,
         mask_key_shield: bool = False,
         deadzone_tau: float = 0.0,
+        msa_drop_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the axial backbone with precomputed RoPE/masks/distance features.
+
+        When ``msa_drop_mask`` ``(B,)`` bool is provided, rows marked ``True``
+        block all off-diagonal column attention (diagonal self-only) and zero
+        out ``col_evo_ctx`` cross-species counts, turning every species in the
+        MSA into an independent ``N=1`` single-sequence pass in parallel.
 
         Returns hidden states of shape ``(B, L, N, D)`` (pre-``norm``/``head``).
         Static-shape friendly for ``torch.compile``.
@@ -637,6 +643,10 @@ class AxialMSA(nn.Module):
         else:
             dz_mask = torch.ones((b, n, n), device=tokens.device, dtype=torch.bool)
         base_allow = present[:, None, :].bool() & dz_mask  # (B, N, N)
+        keep_col = None
+        if msa_drop_mask is not None:
+            keep_col = (~msa_drop_mask.to(device=tokens.device, dtype=torch.bool))[:, None, None]
+            base_allow = base_allow & keep_col
         gap_edge = None
         col_evo = None
         if self.local_homolog_feats:
@@ -645,6 +655,8 @@ class AxialMSA(nn.Module):
             allowed_off_2d = base_allow & (~col_eye_2d)
             slot_valid = (dist.amax(dim=-1) > 0)  # excludes zero-padded dummy species rows
             denom_allow_2d = (slot_valid[:, None, :] & dz_mask) & (~col_eye_2d)
+            if keep_col is not None:
+                denom_allow_2d = denom_allow_2d & keep_col
             col_evo = build_col_evo_ctx(
                 tokens_bnl, allowed_off_2d, denom_allow_2d, dist,
                 dist_scale=dist_scale, col_prior=self.col_prior,
@@ -710,6 +722,7 @@ class AxialMSA(nn.Module):
         species_stats: torch.Tensor | None = None,
         mask_key_shield: bool = False,
         deadzone_tau: float = 0.0,
+        msa_drop_mask: torch.Tensor | None = None,
         return_hidden: bool = False,
         mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | int | None = None,
@@ -734,6 +747,7 @@ class AxialMSA(nn.Module):
             species_stats=species_stats,
             mask_key_shield=mask_key_shield,
             deadzone_tau=deadzone_tau,
+            msa_drop_mask=msa_drop_mask,
         )
         if return_hidden:
             return h

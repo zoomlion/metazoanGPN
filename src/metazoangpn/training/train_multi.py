@@ -327,6 +327,12 @@ def main() -> None:
                         help="override exon fraction for all dual-stream panels (default: auto)")
     parser.add_argument("--balanced-loss", action="store_true")
     parser.add_argument("--full-col-prob", type=float, default=0.035)
+    parser.add_argument("--span-prob", type=float, default=0.0,
+                        help="per-column start prob for contiguous full-column micro-spans (e.g. 0.005 with span 3..4)")
+    parser.add_argument("--span-min", type=int, default=3)
+    parser.add_argument("--span-max", type=int, default=4)
+    parser.add_argument("--msa-drop-prob", type=float, default=0.0,
+                        help="fraction of microbatches using diagonal column-dropout (N=1 per species in parallel)")
     parser.add_argument("--token-prob", type=float, default=0.12)
     parser.add_argument("--neighbor-k", type=int, default=0,
                         help="mask anchor + k nearest phylogenetic relatives together (0 = off)")
@@ -618,8 +624,18 @@ def main() -> None:
                 st_step = ps.species_stats
                 nb_step = compute_neighbors(pw_step, args.neighbor_k)
 
+            use_msa_drop = (
+                args.msa_drop_prob > 0.0
+                and float(torch.rand((), generator=q_gen).item()) < args.msa_drop_prob
+            )
+            msa_drop_mask = (
+                torch.full((tokens.shape[0],), use_msa_drop, dtype=torch.bool, device=device)
+                if args.msa_drop_prob > 0.0
+                else None
+            )
             use_clean_q = (
-                args.single_query_prob > 0.0
+                (not use_msa_drop)
+                and args.single_query_prob > 0.0
                 and float(torch.rand((), generator=q_gen).item()) < args.single_query_prob
             )
             if use_clean_q:
@@ -639,6 +655,7 @@ def main() -> None:
                     col_weight=args.col_weight, col_exp=args.col_exp,
                     col_floor=args.col_floor, col_cov_k=args.col_cov_k,
                     pairwise=pw_step, deadzone_tau=args.deadzone_tau,
+                    span_prob=args.span_prob, span_min=args.span_min, span_max=args.span_max,
                 )
 
             sync_ctx = model.no_sync() if ai < args.grad_accum - 1 else nullcontext()
@@ -650,6 +667,7 @@ def main() -> None:
                         species_stats=st_step,
                         mask_key_shield=args.mask_key_shield,
                         deadzone_tau=args.deadzone_tau,
+                        msa_drop_mask=msa_drop_mask,
                         mask_sel=m,
                     )
                     dom_m = domain[:, None, None].expand_as(weight)[m]

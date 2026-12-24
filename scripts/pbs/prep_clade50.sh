@@ -113,7 +113,11 @@ if [ ! -s "data-root/raw/${CLADE}_cne64/elements.fas" ]; then
     --min-species "$MIN_CNE_SP" \
     --min-col-species 0 \
     --min-col-frac 0.0 \
-    --max-len-ratio 3.0 \
+    --max-len-ratio 2.0 \
+    --min-len-ratio 0.5 \
+    --min-4mer-ratio 0.25 \
+    --homolog-k 11 \
+    --homolog-min-shared 3 \
     --max-len 2000 \
     --workers "$WORKERS" \
     --aligner disttbfast --disttbfast-bin "$DISTTBFAST" \

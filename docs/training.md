@@ -6,37 +6,38 @@ This document lists the **complete CLI default parameters** and copy-paste manua
 
 ---
 
-## 1. Quick-Start: Manual Training (`Amniota50`, RTX 3090 24 GB)
+## 1. Quick-Start: Manual Training (`Amniota50`, 4-Track, 4 × RTX 3090 24 GB)
 
-### 3-GPU DDP (recommended default: `clade_row_layers=2`)
+### 4-GPU DDP (recommended default: `clade_row_layers=2`, no `theria160`)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2 PYTHONPATH=src .venv/bin/torchrun --standalone --nproc_per_node=3 \
+CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src .venv/bin/torchrun --standalone --nproc_per_node=4 \
   -m metazoangpn.training.train_clade_axial \
-  --track exon160:data-root/windows/Amniota50_exon160:0.42 \
-  --track cne160:data-root/windows/Amniota50_cne160:0.26 \
-  --track theria160:data-root/windows/Amniota50_theria160:0.16 \
-  --track prom5utr:data-root/windows/Amniota50_prom5utr:0.08 \
-  --track utr3:data-root/windows/Amniota50_utr3:0.08 \
+  --track exon160:data-root/windows/Amniota50_exon160:0.54 \
+  --track cne160:data-root/windows/Amniota50_cne160:0.34 \
+  --track prom5utr:data-root/windows/Amniota50_prom5utr:0.06 \
+  --track utr3:data-root/windows/Amniota50_utr3:0.06 \
   --phylo data-root/prepared-phylo-dist/Amniota50_exon64 \
   --out checkpoints/amniota50_phylo_axial \
   --batch 32 \
   --grad-accum 2 \
-  --steps 40000 \
+  --steps 30000 \
   --lr 2.5e-4 \
   --schedule wsd \
   --warmup 2000 \
   --compile
 ```
 
-- **Effective batch**: `32 × 2 × 3 = 192` windows/step (`40,000 × 192 = 7.68M` windows ≈ `1.49` epochs over `5.17M` windows).
+- **Total training data**: `4,756,494` windows across 4 clean tracks (`exon160`, `cne160`, `prom5utr`, `utr3`; drops sparse `theria160`).
+- **Effective batch**: `32 × 2 × 4 = 256` windows/step (`30,000 × 256 = 7.68M` windows ≈ **`1.61` total epochs**: `exon160 1.31 ep`, `cne160 1.97 ep`, `prom5utr 3.66 ep`, `utr3 3.05 ep`).
+- **Estimated time (`4 × RTX 3090`, `--compile`)**: `~3.8 – 4.8 hours`.
 - **Peak VRAM (`B=32, T=8, N=50 -> C=50`)**: `~19.65 GB` / 24 GB (eager); `--compile` reduces kernel overhead further.
 - **Note on `--revcomp-prob`**: `Amniota50_*` window stores have `"single_strand": false` (already double-stranded), so keep the default `--revcomp-prob 0.0`. Set `--revcomp-prob 0.5` only for single-strand stores.
 
 ### Exact Resume
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2 PYTHONPATH=src .venv/bin/torchrun --standalone --nproc_per_node=3 \
+CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src .venv/bin/torchrun --standalone --nproc_per_node=4 \
   -m metazoangpn.training.train_clade_axial \
   ...same flags... \
   --resume checkpoints/amniota50_phylo_axial/last.pt

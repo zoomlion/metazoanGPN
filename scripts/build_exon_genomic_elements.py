@@ -249,13 +249,19 @@ def _trim_flank_row_counts(
     thr: float,
     protect_proximal: int = 14,
     win: int = 21,
+    min_run: int = 1,
+    row_min_agree: float = 0.0,
+    allow_full_gap: bool = False,
 ) -> tuple[dict[str, str], dict[str, int]]:
     """Trim outer low-agreement pseudo-alignment tails in a flank MSA.
 
     100% species-symmetric: compares each species against the leave-one-species-out
-    majority consensus column in a sliding ``win``-bp window.  Preserves at least
-    ``protect_proximal`` real bases adjacent to the exon boundary (GT-AG splice
-    donor/acceptor motif).  Returns ``(trimmed_aln, n_trimmed_bases_per_sp)``.
+    majority consensus column in a sliding ``win``-bp window.  When ``min_run > 1``,
+    walks inward until encountering ``min_run`` consecutive real bases with window
+    agreement ``>= thr`` (prevents a single lucky coincidence from halting trimming).
+    When ``row_min_agree > 0`` and the surviving bases still fall below
+    ``row_min_agree`` LOO agreement, trims the row down to ``0`` (when
+    ``allow_full_gap=True``) or ``protect_proximal``.
     """
     sps = list(aln.keys())
     if not sps or thr <= 0.0:
@@ -275,20 +281,19 @@ def _trim_flank_row_counts(
     for b in range(4):
         cnts[b] = (arr == b).sum(axis=0)
     tot = cnts.sum(axis=0)
-    # Leave-one-out consensus: for each row i, subtract its own base count before argmax
     ker = np.ones(win, dtype=np.float32)
     out_aln: dict[str, str] = {}
     n_trim: dict[str, int] = {}
+    run_req = max(1, int(min_run))
     for i, sp in enumerate(sps):
         row_s = aln[sp]
         row_a = arr[i]
         is_base = row_a < 4
         n_real = int(is_base.sum())
-        if n_real <= protect_proximal:
+        if n_real <= protect_proximal and not allow_full_gap:
             out_aln[sp] = row_s
             n_trim[sp] = 0
             continue
-        # Leave-one-out counts per column
         c_loo = cnts.copy()
         cols_b = np.flatnonzero(is_base)
         c_loo[row_a[cols_b], cols_b] -= 1
@@ -300,36 +305,122 @@ def _trim_flank_row_counts(
         eq_s = np.convolve(eq, ker, mode="same")
         va_s = np.convolve(va, ker, mode="same")
         agree = np.where(va_s >= 3.0, eq_s / np.maximum(1.0, va_s), 1.0)
-        # Walk from outer edge inward up to leaving protect_proximal bases intact
+
+        # Ordered indices of real-base columns from outer edge inward
+        base_cols = cols_b if side == "left" else cols_b[::-1]
+        max_trim = max(0, n_real - protect_proximal)
+        # Find first sustained homologous run of length run_req with agree >= thr
+        cut_k = max_trim
+        consec = 0
+        for k in range(max_trim + run_req):
+            if k >= n_real:
+                break
+            if agree[base_cols[k]] >= thr:
+                consec += 1
+                if consec >= run_req:
+                    cut_k = min(max_trim, k - run_req + 1)
+                    break
+            else:
+                consec = 0
+        # Check residual agreement on surviving bases; gap out completely diverged rows
+        if row_min_agree > 0.0:
+            rem_cols = base_cols[cut_k:]
+            rem_va = float(va[rem_cols].sum())
+            if rem_va >= 12.0 and (float(eq[rem_cols].sum()) / rem_va) < row_min_agree:
+                cut_k = n_real if allow_full_gap else max_trim
+
         chars = list(row_s)
-        trimmed_n = 0
-        if side == "left":
-            # outer edge is col 0; stop when we reach the last protect_proximal real bases
-            max_trim = n_real - protect_proximal
-            seen = 0
-            for c in range(L):
-                if not is_base[c]:
-                    continue
-                if seen >= max_trim or agree[c] >= thr:
-                    break
-                chars[c] = "-"
-                seen += 1
-                trimmed_n += 1
-        else:
-            # outer edge is col L-1
-            max_trim = n_real - protect_proximal
-            seen = 0
-            for c in range(L - 1, -1, -1):
-                if not is_base[c]:
-                    continue
-                if seen >= max_trim or agree[c] >= thr:
-                    break
-                chars[c] = "-"
-                seen += 1
-                trimmed_n += 1
+        for k in range(cut_k):
+            chars[int(base_cols[k])] = "-"
         out_aln[sp] = "".join(chars)
-        n_trim[sp] = trimmed_n
+        n_trim[sp] = int(cut_k)
     return out_aln, n_trim
+
+
+def clean_and_realign_flank(
+    raw_seqs: dict[str, str],
+    anchor: str,
+    side: str,
+    aln_work: Path,
+    aligner: str,
+    aligner_bin: str,
+    mafft_retree: int,
+    flank_trim_thr: float,
+    protect_proximal: int,
+    *,
+    min_run: int = 8,
+    row_min_agree: float = 0.45,
+    allow_full_gap: bool = False,
+    realign: bool = True,
+) -> tuple[dict[str, str], dict[str, int]]:
+    """Two-pass flank alignment: Pass-1 align -> LOO tail/row trim -> Pass-2 compact realign."""
+    sps = list(raw_seqs.keys())
+    if not sps:
+        return {}, {}
+    vals = [raw_seqs[sp] for sp in sps]
+    if len(set(vals)) == 1:
+        return {sp: raw_seqs[sp] for sp in sps}, {sp: 0 for sp in sps}
+
+    def _run_aln(seqs_d: dict[str, str]) -> dict[str, str]:
+        ks = list(seqs_d.keys())
+        if len(ks) == 1:
+            return dict(seqs_d)
+        if side == "left":
+            rows_in = [(sp, seqs_d[sp] + anchor) for sp in ks]
+        else:
+            rows_in = [(sp, anchor + seqs_d[sp]) for sp in ks]
+        out = align_dna(rows_in, aln_work, aligner, aligner_bin, mafft_retree)
+        if anchor:
+            out = _strip_anchor(out, anchor, side)
+        return out
+
+    aln1 = _run_aln(raw_seqs)
+    sps_ok = [sp for sp in sps if sp in aln1]
+    if not sps_ok:
+        return {}, {}
+    L1 = len(aln1[sps_ok[0]])
+    sps_ok = [sp for sp in sps_ok if len(aln1[sp]) == L1]
+    aln1 = {sp: aln1[sp] for sp in sps_ok}
+
+    if flank_trim_thr <= 0.0:
+        return _drop_all_gap_cols(aln1), {sp: 0 for sp in sps_ok}
+
+    aln1_t, trim_n = _trim_flank_row_counts(
+        aln1, side, flank_trim_thr,
+        protect_proximal=protect_proximal,
+        min_run=min_run,
+        row_min_agree=row_min_agree,
+        allow_full_gap=allow_full_gap,
+    )
+    if not realign or not any(v > 0 for v in trim_n.values()):
+        return _drop_all_gap_cols(aln1_t), trim_n
+
+    # Slice exact untrimmed substrings and re-align so divergent insertions vanish.
+    kept_raw: dict[str, str] = {}
+    for sp in sps_ok:
+        t = trim_n[sp]
+        s = raw_seqs[sp]
+        sub = (s[t:] if side == "left" else s[: max(0, len(s) - t)])
+        if sub:
+            kept_raw[sp] = sub
+    if len(kept_raw) < 2:
+        return _drop_all_gap_cols(aln1_t), trim_n
+
+    try:
+        aln2 = _run_aln(kept_raw)
+        k_ok = [sp for sp in kept_raw if sp in aln2]
+        if len(k_ok) != len(kept_raw):
+            return _drop_all_gap_cols(aln1_t), trim_n
+        L2 = len(aln2[k_ok[0]])
+        if any(len(aln2[sp]) != L2 for sp in k_ok):
+            return _drop_all_gap_cols(aln1_t), trim_n
+        aln2 = _drop_all_gap_cols(aln2)
+        L2 = len(aln2[k_ok[0]])
+        gap_row = "-" * L2
+        final = {sp: (aln2[sp] if sp in aln2 else gap_row) for sp in sps_ok}
+        return final, trim_n
+    except Exception:
+        return _drop_all_gap_cols(aln1_t), trim_n
 
 
 def _drop_all_gap_cols(seqs: dict[str, str]) -> dict[str, str]:
@@ -394,7 +485,7 @@ def _filter_core_outliers(
 
 
 def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
-    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal, aligner, aligner_bin, mafft_retree, anchor_bp = task
+    payload, work, flank_trim_thr, min_core_ident, min_core_cov, protect_proximal, aligner, aligner_bin, mafft_retree, anchor_bp, realign_trimmed = task
     core, left, right, meta, ext = payload
     core = _filter_core_outliers(core, min_core_ident, min_core_cov)
     if len(core) < 4:
@@ -404,24 +495,38 @@ def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
     if len(core[next(iter(core))]) < 3:
         return None, {"dropped": 1}
     try:
-        l_vals = [left[sp] for sp in core]
-        r_vals = [right[sp] for sp in core]
         anchor_l = _core_consensus_edge(core, "left", anchor_bp) if anchor_bp > 0 else ""
         anchor_r = _core_consensus_edge(core, "right", anchor_bp) if anchor_bp > 0 else ""
-        if len(set(l_vals)) == 1:
-            left_aln = {sp: left[sp] for sp in core}
+        if realign_trimmed and flank_trim_thr > 0.0:
+            left_aln, trim_l = clean_and_realign_flank(
+                {sp: left[sp] for sp in core}, anchor_l, "left", work,
+                aligner, aligner_bin, mafft_retree, flank_trim_thr, protect_proximal,
+                min_run=8, row_min_agree=0.45, allow_full_gap=False, realign=True,
+            )
+            right_aln, trim_r = clean_and_realign_flank(
+                {sp: right[sp] for sp in core}, anchor_r, "right", work,
+                aligner, aligner_bin, mafft_retree, flank_trim_thr, protect_proximal,
+                min_run=8, row_min_agree=0.45, allow_full_gap=False, realign=True,
+            )
         else:
-            left_rows = [(sp, left[sp] + anchor_l) for sp in core]
-            left_aln = align_dna(left_rows, work, aligner, aligner_bin, mafft_retree)
-            if anchor_l:
-                left_aln = _strip_anchor(left_aln, anchor_l, "left")
-        if len(set(r_vals)) == 1:
-            right_aln = {sp: right[sp] for sp in core}
-        else:
-            right_rows = [(sp, anchor_r + right[sp]) for sp in core]
-            right_aln = align_dna(right_rows, work, aligner, aligner_bin, mafft_retree)
-            if anchor_r:
-                right_aln = _strip_anchor(right_aln, anchor_r, "right")
+            l_vals = [left[sp] for sp in core]
+            r_vals = [right[sp] for sp in core]
+            if len(set(l_vals)) == 1:
+                left_aln = {sp: left[sp] for sp in core}
+            else:
+                left_rows = [(sp, left[sp] + anchor_l) for sp in core]
+                left_aln = align_dna(left_rows, work, aligner, aligner_bin, mafft_retree)
+                if anchor_l:
+                    left_aln = _strip_anchor(left_aln, anchor_l, "left")
+            if len(set(r_vals)) == 1:
+                right_aln = {sp: right[sp] for sp in core}
+            else:
+                right_rows = [(sp, anchor_r + right[sp]) for sp in core]
+                right_aln = align_dna(right_rows, work, aligner, aligner_bin, mafft_retree)
+                if anchor_r:
+                    right_aln = _strip_anchor(right_aln, anchor_r, "right")
+            trim_l = None
+            trim_r = None
     except Exception:
         return None, {"dropped_align": 1}
     sps_ok = [sp for sp in core if sp in left_aln and sp in right_aln]
@@ -435,12 +540,13 @@ def build_element(task) -> tuple[list[tuple[str, str]] | None, dict]:
     left_aln = {sp: left_aln[sp] for sp in sps_ok}
     right_aln = {sp: right_aln[sp] for sp in sps_ok}
 
-    if flank_trim_thr > 0.0:
-        left_aln, trim_l = _trim_flank_row_counts(left_aln, "left", flank_trim_thr, protect_proximal=protect_proximal)
-        right_aln, trim_r = _trim_flank_row_counts(right_aln, "right", flank_trim_thr, protect_proximal=protect_proximal)
-    else:
-        trim_l = {sp: 0 for sp in sps_ok}
-        trim_r = {sp: 0 for sp in sps_ok}
+    if trim_l is None:
+        if flank_trim_thr > 0.0:
+            left_aln, trim_l = _trim_flank_row_counts(left_aln, "left", flank_trim_thr, protect_proximal=protect_proximal)
+            right_aln, trim_r = _trim_flank_row_counts(right_aln, "right", flank_trim_thr, protect_proximal=protect_proximal)
+        else:
+            trim_l = {sp: 0 for sp in sps_ok}
+            trim_r = {sp: 0 for sp in sps_ok}
     left_aln = _drop_all_gap_cols(left_aln)
     right_aln = _drop_all_gap_cols(right_aln)
 
@@ -492,6 +598,8 @@ def main() -> None:
                         help="MAFFT --retree setting for short flanks (1=fastest, 2=balanced)")
     parser.add_argument("--anchor-bp", type=int, default=9,
                         help="exon-edge consensus anchor bp appended/prepended during flank alignment to pin GT-AG splice motifs (0 disables)")
+    parser.add_argument("--realign-trimmed", action="store_true",
+                        help="two-pass flank cleanup: trim divergent tails with min_run=8 + row_min_agree=0.45 and compact-realign")
     parser.add_argument("--famsa-bin", default="famsa")
     args = parser.parse_args()
 
@@ -722,6 +830,7 @@ def main() -> None:
             args.disttbfast_bin if args.aligner == "disttbfast" else (args.mafft_bin if args.aligner == "mafft" else args.famsa_bin),
             args.mafft_retree,
             args.anchor_bp,
+            args.realign_trimmed,
         ))
     n_plans = len(plans)
     plans = []

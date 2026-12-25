@@ -202,16 +202,16 @@ def pack_clade_tensors(
 
 
 class RMSNorm(nn.Module):
-    """Lightweight RMSNorm for QK-Norm stability in deep transformers."""
+    """Native fused C++/CUDA RMSNorm (eliminates fp32 upcast copies in bf16 training)."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
+        self.dim = int(dim)
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.weight = nn.Parameter(torch.ones(self.dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x.float() * norm).to(x.dtype) * self.weight
+        return F.rms_norm(x, (self.dim,), self.weight.to(x.dtype), self.eps)
 
 
 class DepthwiseGatedConvBlock(nn.Module):
@@ -602,7 +602,7 @@ def build_clade_evo_ctx(
 
 
 class TargetRowAttention(nn.Module):
-    """Per-target Multi-Scale RoPE RowAttention with QK-Norm, G1 SDPA Gate, and Layer-0 V0 Residual."""
+    """Per-target Multi-Scale RoPE RowAttention with fused QKVG, contiguous QK-Norm, and V0 Residual."""
 
     def __init__(
         self,
@@ -615,26 +615,26 @@ class TargetRowAttention(nn.Module):
         value_residual: bool = True,
     ) -> None:
         super().__init__()
+        self.dim = int(dim)
         self.heads = int(heads)
-        self.head_dim = dim // self.heads
+        self.head_dim = self.dim // self.heads
         self.layer_idx = int(layer_idx)
+        self.row_gate = bool(row_gate)
         self.use_value_residual = bool(value_residual) and (self.layer_idx > 0)
-        self.qkv = nn.Linear(dim, dim * 3)
+        # Single fused GEMM for Q, K, V, and optional Qwen G1 SDPA output gate
+        proj_out = (self.dim * 4) if self.row_gate else (self.dim * 3)
+        self.qkvg = nn.Linear(self.dim, proj_out)
+        if self.row_gate:
+            with torch.no_grad():
+                self.qkvg.weight[self.dim * 3 :].zero_()
+                self.qkvg.bias[self.dim * 3 :].fill_(1.0)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         if self.use_value_residual:
-            # Per-head ResFormer V0 mixing logit (init 1.0 => ~73% V_l + 27% V_0)
             self.v_res_logit = nn.Parameter(torch.ones(1, self.heads, 1, 1))
         else:
             self.v_res_logit = None
-        if row_gate:
-            # Qwen NeurIPS'25 Best Paper G1 SDPA output gate (eliminates noncoding attention sinks)
-            self.gate = nn.Linear(dim, dim)
-            nn.init.zeros_(self.gate.weight)
-            nn.init.constant_(self.gate.bias, 1.0)
-        else:
-            self.gate = None
-        self.out = nn.Linear(dim, dim)
+        self.out = nn.Linear(self.dim, self.dim)
         self.rope = RoPE(self.head_dim, heads=self.heads, multiscale=multiscale_rope)
 
     def forward(
@@ -646,31 +646,55 @@ class TargetRowAttention(nn.Module):
         v0: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bt, l, d = x_btld.shape
-        qkv = self.qkv(x_btld).view(bt, l, 3, self.heads, self.head_dim)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # (B*T, h, L, dh)
+        if self.row_gate:
+            qkv, g_raw = self.qkvg(x_btld).split([d * 3, d], dim=-1)
+        else:
+            qkv, g_raw = self.qkvg(x_btld), None
+        q, k, v = qkv.view(bt, l, 3, self.heads, self.head_dim).unbind(2)  # (BT, L, h, dh)
+        # Apply fused RMSNorm on contiguous last-dim layout before head transpose
+        q = self.q_norm(q.contiguous()).transpose(1, 2)
+        k = self.k_norm(k.contiguous()).transpose(1, 2)
+        v = v.transpose(1, 2)
         v0_next = v if v0 is None else v0
         if self.v_res_logit is not None and v0 is not None:
             lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
             v = lam * v + (1.0 - lam) * v0
-        q = self.q_norm(q)
-        k = self.k_norm(k)
         q, k = self.rope(q, k, cos=cos, sin=sin)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         out_flat = out.transpose(1, 2).reshape(bt, l, d)
-        if self.gate is not None:
-            out_flat = out_flat * torch.sigmoid(self.gate(x_btld))
+        if g_raw is not None:
+            out_flat = out_flat * torch.sigmoid(g_raw)
         return self.out(out_flat), v0_next
 
 
-class CladeCrossAttention(nn.Module):
-    """Target (T) -> Clade-Pooled Sources (C) Cross-Attention with DIFF V2 noise cancellation.
+class CladeKVBank(nn.Module):
+    """Shared Clade KV projection + contiguous RMSNorm across a stage of transformer layers.
 
-    When ``diff_cross=True`` (default), uses Microsoft DIFF V2 paired query heads
-    (``2 * cross_heads`` queries sharing ``cross_heads`` clade KV heads with zero
-    extra clade KV memory/compute) and independent per-stream FIRE biases:
-        ``Out_h = Attn(Q_pos, K, V) - sigmoid(lambda_h(x)) * Attn(Q_neg, K, V)``
-    to subtract common-mode phylogenetic GC drift and flank alignment noise.
+    Because ``src_blcd`` is static across layers, sharing 2 stage KV banks
+    (early layers 0..L/2-1, deep layers L/2..L-1; YOCO / CLA style) eliminates
+    6 redundant ``(B, L, C)`` KV projections & 3.5+ GB of duplicate saved
+    activations while keeping 100% independent per-layer queries, FIRE biases,
+    differential noise gates, and output projections.
     """
+
+    def __init__(self, d_src: int, cross_heads: int, head_dim: int) -> None:
+        super().__init__()
+        self.cross_heads = int(cross_heads)
+        self.head_dim = int(head_dim)
+        self.kv_proj = nn.Linear(int(d_src), self.cross_heads * self.head_dim * 2)
+        self.k_norm = RMSNorm(self.head_dim)
+
+    def forward(self, src_blcd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b, l, c, _ = src_blcd.shape
+        h, dh = self.cross_heads, self.head_dim
+        k, v = self.kv_proj(src_blcd).view(b, l, c, 2, h, dh).unbind(3)
+        k = self.k_norm(k.contiguous()).permute(0, 1, 3, 2, 4).contiguous()  # (B, L, h, C, dh)
+        v = v.permute(0, 1, 3, 2, 4).contiguous()                            # (B, L, h, C, dh)
+        return k, v
+
+
+class CladeCrossAttention(nn.Module):
+    """Target (T) -> Clade-Pooled Sources (C) Cross-Attention with fused DIFF V2 noise cancellation."""
 
     def __init__(
         self,
@@ -687,29 +711,29 @@ class CladeCrossAttention(nn.Module):
         self.inner_dim = self.cross_heads * self.head_dim
         self.diff_cross = bool(diff_cross)
         self.q_heads = (2 * self.cross_heads) if self.diff_cross else self.cross_heads
+        self.q_dim = self.q_heads * self.head_dim
         self.scale = self.head_dim ** -0.5
 
-        self.q_proj = nn.Linear(dim, self.q_heads * self.head_dim)
-        self.kv_proj = nn.Linear(int(d_src), self.inner_dim * 2)
+        # Single fused GEMM on target x_btld for Q + optional DIFF-V2 lambda + output gate
+        lam_dim = self.cross_heads if self.diff_cross else 0
+        self.qlg_proj = nn.Linear(dim, self.q_dim + lam_dim + self.inner_dim)
+        with torch.no_grad():
+            if self.diff_cross:
+                self.qlg_proj.weight[self.q_dim : self.q_dim + lam_dim].zero_()
+                self.qlg_proj.bias[self.q_dim : self.q_dim + lam_dim].fill_(-1.2)
+            self.qlg_proj.weight[self.q_dim + lam_dim :].zero_()
+            self.qlg_proj.bias[self.q_dim + lam_dim :].fill_(1.0)
+
         self.q_norm = RMSNorm(self.head_dim)
-        self.k_norm = RMSNorm(self.head_dim)
         self.fire_bias = ContinuousFIREBias(in_extra=extra_pair_dim, heads=self.q_heads, hidden=48)
         self.flank_bias_w = nn.Parameter(torch.zeros(2, self.q_heads))
-        if self.diff_cross:
-            self.diff_lambda = nn.Linear(dim, self.cross_heads)
-            nn.init.zeros_(self.diff_lambda.weight)
-            nn.init.constant_(self.diff_lambda.bias, -1.2)
-        else:
-            self.diff_lambda = None
-        self.gate = nn.Linear(dim, self.inner_dim)
-        nn.init.zeros_(self.gate.weight)
-        nn.init.constant_(self.gate.bias, 1.0)
         self.out = nn.Linear(self.inner_dim, dim)
 
     def forward(
         self,
         x_btld: torch.Tensor,            # (B, T, L, D)
-        src_blcd: torch.Tensor,          # (B, L, C, d_src)
+        k_blhcd: torch.Tensor,           # (B, L, h, C, dh) pre-projected & normalized
+        v_blhcd: torch.Tensor,           # (B, L, h, C, dh)
         tc_dist: torch.Tensor,           # (B, T, C)
         tc_local: torch.Tensor,          # (B, T, C, 2)
         tc_flank: torch.Tensor,          # (B, L, T, C, 2)
@@ -718,41 +742,34 @@ class CladeCrossAttention(nn.Module):
         dist_scale: float = DEFAULT_DIST_SCALE,
     ) -> torch.Tensor:
         b, t, l, _ = x_btld.shape
-        c = src_blcd.shape[2]
+        c = k_blhcd.shape[3]
         h = self.cross_heads
         dh = self.head_dim
 
-        kv = self.kv_proj(src_blcd).view(b, l, c, 2, h, dh)
-        k, v = kv.permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, L, h, C, dh)
-        k = self.k_norm(k)
-
         if self.diff_cross:
-            # Paired DIFF V2 queries (2*T packed along query axis so K/V over C clades are never duplicated)
-            q = self.q_proj(x_btld.permute(0, 2, 1, 3)).view(b, l, t, h, 2, dh)
-            q = self.q_norm(q).permute(0, 1, 3, 4, 2, 5).reshape(b, l, h, 2 * t, dh)
-            scores = (torch.matmul(q, k.transpose(-1, -2)) * self.scale).view(b, l, h, 2, t, c)
+            q_raw, lam_raw, gate_raw = self.qlg_proj(x_btld).split([self.q_dim, h, self.inner_dim], dim=-1)
+            q = self.q_norm(q_raw.view(b, t, l, h, 2, dh)).permute(0, 2, 3, 4, 1, 5).reshape(b, l, h, 2 * t, dh)
+            scores = (torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale).view(b, l, h, 2, t, c)
             bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).view(b, t, c, h, 2).permute(0, 3, 4, 1, 2)[:, None]
             flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).view(b, l, t, c, h, 2).permute(0, 1, 4, 5, 2, 3)
             scores = (scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype).unsqueeze(3)).reshape(b, l, h, 2 * t, c)
-            attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)
-            out_pair = torch.matmul(attn, v).view(b, l, h, 2, t, dh)
-            assert self.diff_lambda is not None
-            lam = torch.sigmoid(self.diff_lambda(x_btld)).permute(0, 2, 3, 1).unsqueeze(-1).to(out_pair.dtype)  # (B, L, h, T, 1)
+            attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+            out_pair = torch.matmul(attn, v_blhcd).view(b, l, h, 2, t, dh)
+            lam = torch.sigmoid(lam_raw).permute(0, 2, 3, 1).unsqueeze(-1).to(out_pair.dtype)  # (B, L, h, T, 1)
             out = out_pair[:, :, :, 0] - lam * out_pair[:, :, :, 1]  # (B, L, h, T, dh)
         else:
-            q = self.q_proj(x_btld.permute(0, 2, 1, 3)).view(b, l, t, h, dh).permute(0, 1, 3, 2, 4)
-            q = self.q_norm(q)
+            q_raw, gate_raw = self.qlg_proj(x_btld).split([self.q_dim, self.inner_dim], dim=-1)
+            q = self.q_norm(q_raw.view(b, t, l, h, dh)).permute(0, 2, 3, 1, 4)
             bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).permute(0, 3, 1, 2)[:, None]
             flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).permute(0, 1, 4, 2, 3)
-            scores = torch.matmul(q, k.transpose(-1, -2)) * self.scale
+            scores = torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale
             scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype)
-            attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)
-            out = torch.matmul(attn, v)
+            attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+            out = torch.matmul(attn, v_blhcd)
 
         out = out.permute(0, 3, 1, 2, 4).reshape(b, t, l, self.inner_dim)
-        # Zero out positions where all source clades were masked (e.g. N=1 or msa_drop_mask=True)
         out = out * has_any_key.permute(0, 2, 1, 3).to(out.dtype)
-        out = out * torch.sigmoid(self.gate(x_btld))
+        out = out * torch.sigmoid(gate_raw)
         return self.out(out)
 
 
@@ -787,7 +804,8 @@ class CladeAxialBlock(nn.Module):
     def forward(
         self,
         x_btld: torch.Tensor,
-        src_blcd: torch.Tensor,
+        k_blhcd: torch.Tensor,
+        v_blhcd: torch.Tensor,
         tc_dist: torch.Tensor,
         tc_local: torch.Tensor,
         tc_flank: torch.Tensor,
@@ -811,7 +829,8 @@ class CladeAxialBlock(nn.Module):
         x_btld = x_btld + row_delta.view(b, t, l, d)
         x_btld = x_btld + self.cross_attn(
             self.cross_norm(x_btld),
-            src_blcd,
+            k_blhcd,
+            v_blhcd,
             tc_dist,
             tc_local,
             tc_flank,
@@ -895,6 +914,10 @@ class CladeAxialMSA(nn.Module):
 
         self.source_encoder = SourceLocalEncoder(d_src=self.d_src, n_blocks=self.src_conv_blocks)
         self.clade_pool = VectorizedCladePool(d_src=self.d_src, pool_heads=self.pool_heads)
+        n_kv_banks = 2 if layers >= 2 else 1
+        self.clade_kv_banks = nn.ModuleList(
+            [CladeKVBank(self.d_src, self.cross_heads, dim // heads) for _ in range(n_kv_banks)]
+        )
 
         self.blocks = nn.ModuleList(
             [
@@ -1040,11 +1063,15 @@ class CladeAxialMSA(nn.Module):
         )  # (B, 1_or_L, 1, T, C)
         has_any_key = has_any_bool.to(compute_dtype)
 
+        kv_stages = [bank(src_clade) for bank in self.clade_kv_banks]
+        mid_layer = max(1, self.layers // 2)
         v0 = None
-        for blk in self.blocks:
+        for idx, blk in enumerate(self.blocks):
+            k_st, v_st = kv_stages[0 if (len(kv_stages) == 1 or idx < mid_layer) else 1]
             x, v0 = blk(
                 x,
-                src_clade,
+                k_st,
+                v_st,
                 tc_dist,
                 tc_local,
                 tc_flank,

@@ -27,6 +27,7 @@ import pandas as pd
 import torch
 
 from metazoangpn.models.axial import (
+    DEFAULT_DIST_SCALE,
     GAP,
     MASK_ID,
     AxialMSA,
@@ -34,6 +35,12 @@ from metazoangpn.models.axial import (
     resolve_col_attention_flags,
     resolve_dist_scale,
     resolve_stats_dim,
+)
+from metazoangpn.models.clade_axial import (
+    build_clade_structure,
+    is_clade_axial_checkpoint,
+    load_clade_axial,
+    pack_clade_tensors,
 )
 
 # Tokenizer vocab: '-'=0, 'A'=1, 'C'=2, 'G'=3, 'T'=4, '?'=5
@@ -230,6 +237,10 @@ def main() -> None:
                         help="adaptive close-relative deadzone tau; default: read from checkpoint config.json")
     parser.add_argument("--species-stats", type=Path, default=None,
                         help="optional (N, D) float32 npy of genomic stats (auto-loaded from phylo/ when stats_dim>0)")
+    parser.add_argument("--msa-drop", action="store_true",
+                        help="CladeAxial v6 only: disable cross-clade MSA (N=1 pure sequence pass for EvoCal)")
+    parser.add_argument("--neutral-alpha", type=float, default=0.0,
+                        help="CladeAxial v6.1 single-pass cLLR: score = LLR_main - neutral_alpha * LLR_neutral")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -254,41 +265,82 @@ def main() -> None:
     )
     variants = variants.iloc[sel_orig_idx].reset_index(drop=True)
 
-    pairwise = torch.tensor(
-        np.load(args.phylo / "pairwise.npy"), dtype=torch.float32, device=args.device
-    )
-    dist_scale = resolve_dist_scale(args.model, args.dist_scale)
-    mask_key_shield, deadzone_tau = resolve_col_attention_flags(
-        args.model, args.mask_key_shield, args.deadzone_tau
-    )
-    stats_dim = resolve_stats_dim(args.model)
+    pw_np = np.load(args.phylo / "pairwise.npy").astype(np.float32)
+    is_v6 = is_clade_axial_checkpoint(args.model)
+    device_obj = torch.device(args.device)
+    ct = None
+    mask_cols_t = None
     species_stats_gpu = None
-    if stats_dim > 0:
-        st_path = args.species_stats or (args.phylo / "species_stats.npy")
-        if st_path.is_file():
-            st_np = np.load(st_path).astype(np.float32)
-            species_stats_gpu = torch.from_numpy(st_np).to(args.device)
-        else:
-            print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
-            species_stats_gpu = torch.zeros((n_species, stats_dim), dtype=torch.float32, device=args.device)
-    arch = resolve_arch_kwargs(args.model)
-    model = AxialMSA(
-        n_species, args.window,
-        dim=int(arch["dim"]), heads=int(arch["heads"]),
-        layers=int(arch["layers"]), ffn=int(arch["ffn"]),
-        stats_dim=stats_dim,
-        fix_gap_pos=bool(arch["fix_gap_pos"]),
-        multiscale_rope=bool(arch["multiscale_rope"]),
-        local_homolog_feats=bool(arch["local_homolog_feats"]),
-        col_gate=bool(arch["col_gate"]),
-        col_prior=float(arch["col_prior"]),
-        ffn_type=str(arch["ffn_type"]),
-    )
-    load_state(args.model, model)
-    model.eval().to(args.device)
+    if is_v6:
+        model, cfg = load_clade_axial(args.model, device_obj)
+        dist_scale = float(args.dist_scale) if args.dist_scale is not None else float(cfg.get("dist_scale", DEFAULT_DIST_SCALE))
+        stats_dim = int(cfg.get("stats_dim", 0))
+        clade_thres = float(cfg.get("clade_thres", 0.20))
+        clade_auto_ratio = float(cfg.get("clade_auto_ratio", 0.20))
+        cs = build_clade_structure(pw_np, clade_thres=clade_thres, auto_ratio=clade_auto_ratio)
+        sp_txt = args.phylo / "species.txt"
+        nwk_p = args.phylo / "4d_tree.nwk"
+        sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else species
+        ct = pack_clade_tensors(
+            cs, device_obj,
+            tree_nwk_path=nwk_p if nwk_p.is_file() else None,
+            species_names=sp_names,
+            pairwise=pw_np,
+            dist_scale=dist_scale,
+        )
+        mask_cols_t = torch.from_numpy(np.where(cs.clade_id == cs.clade_id[query])[0]).to(device=device_obj, dtype=torch.long)
+        if stats_dim > 0:
+            st_path = args.species_stats or (args.phylo / "species_stats.npy")
+            if st_path.is_file():
+                st_np = np.load(st_path).astype(np.float32)
+                species_stats_gpu = torch.from_numpy(st_np[query : query + 1]).to(device_obj)  # (1, D)
+            else:
+                print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
+                species_stats_gpu = torch.zeros((1, stats_dim), dtype=torch.float32, device=device_obj)
+        print(
+            f"[CladeAxial v6] query={args.query_species} (idx={query}) | N={n_species} -> C={cs.n_clades} "
+            f"(eff_thres={cs.eff_thres:.3f}, own_clade_size={len(mask_cols_t)}, msa_drop={args.msa_drop})",
+            flush=True,
+        )
+        pairwise = None
+        mask_key_shield = False
+        deadzone_tau = 0.0
+    else:
+        pairwise = torch.tensor(pw_np, dtype=torch.float32, device=device_obj)
+        dist_scale = resolve_dist_scale(args.model, args.dist_scale)
+        mask_key_shield, deadzone_tau = resolve_col_attention_flags(
+            args.model, args.mask_key_shield, args.deadzone_tau
+        )
+        stats_dim = resolve_stats_dim(args.model)
+        if stats_dim > 0:
+            st_path = args.species_stats or (args.phylo / "species_stats.npy")
+            if st_path.is_file():
+                st_np = np.load(st_path).astype(np.float32)
+                species_stats_gpu = torch.from_numpy(st_np).to(device_obj)
+            else:
+                print(f"WARNING: stats_dim={stats_dim} but {st_path} not found; passing zeros", flush=True)
+                species_stats_gpu = torch.zeros((n_species, stats_dim), dtype=torch.float32, device=device_obj)
+        arch = resolve_arch_kwargs(args.model)
+        model = AxialMSA(
+            n_species, args.window,
+            dim=int(arch["dim"]), heads=int(arch["heads"]),
+            layers=int(arch["layers"]), ffn=int(arch["ffn"]),
+            stats_dim=stats_dim,
+            fix_gap_pos=bool(arch["fix_gap_pos"]),
+            multiscale_rope=bool(arch["multiscale_rope"]),
+            local_homolog_feats=bool(arch["local_homolog_feats"]),
+            col_gate=bool(arch["col_gate"]),
+            col_prior=float(arch["col_prior"]),
+            ffn_type=str(arch["ffn_type"]),
+        )
+        load_state(args.model, model)
+        model.eval().to(device_obj)
     if args.compile and args.device.startswith("cuda"):
         torch.set_float32_matmul_precision("high")
-        model = torch.compile(model, mode="default")
+        if is_v6:
+            model.forward_hidden = torch.compile(model.forward_hidden)  # type: ignore[method-assign]
+        else:
+            model = torch.compile(model, mode="default")
 
     half = args.window // 2
     rev_half = args.window - 1 - half
@@ -342,6 +394,8 @@ def main() -> None:
 
     comp_table = torch.tensor(COMP_LUT, dtype=torch.long, device=args.device)
     out_scores = np.full(n_var, np.nan, dtype=np.float64)
+    has_neutral = bool(is_v6 and getattr(model, "neutral_head", None) is not None)
+    out_neut = np.full(n_var, np.nan, dtype=np.float64) if has_neutral else None
     use_cuda = args.device.startswith("cuda") and torch.cuda.is_available()
     amp_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else nullcontext()
 
@@ -360,7 +414,10 @@ def main() -> None:
             )
             present = (tokens != GAP).any(dim=1)
             inp = tokens.clone()
-            inp[:, half, query] = MASK_ID
+            if is_v6:
+                inp[:, half, mask_cols_t] = MASK_ID
+            else:
+                inp[:, half, query] = MASK_ID
             # Pad the trailing partial batch under --compile so shape stays fixed at 2 * args.batch.
             b_eff = args.batch if (args.compile and b < args.batch) else b
             if b_eff != b:
@@ -374,19 +431,49 @@ def main() -> None:
             pos_both = torch.empty(2 * b_eff, dtype=torch.long, device=args.device)
             pos_both[:b_eff] = half
             pos_both[b_eff:] = rev_half
+            neut_both = None
             with torch.inference_mode(), amp_ctx:
-                logits_both = model(
-                    inp_both,
-                    pairwise,
-                    present_both,
-                    dist_scale=dist_scale,
-                    legacy_eye_mask=args.legacy_eye_mask,
-                    species_stats=species_stats_gpu,
-                    mask_key_shield=mask_key_shield,
-                    deadzone_tau=deadzone_tau,
-                    query_pos=pos_both,
-                    query_species=query,
-                )
+                if is_v6:
+                    tgt_ids = inp_both[:, :, query : query + 1]
+                    tgt_sp = torch.full((2 * b_eff, 1), query, dtype=torch.long, device=device_obj)
+                    tgt_st = species_stats_gpu.unsqueeze(0).expand(2 * b_eff, -1, -1) if species_stats_gpu is not None else None
+                    tgt_mpos = (tgt_ids == MASK_ID)
+                    msa_drop_t = torch.ones((2 * b_eff,), dtype=torch.bool, device=device_obj) if args.msa_drop else None
+                    out_v6 = model(
+                        tgt_ids,
+                        inp_both,
+                        tgt_sp,
+                        ct["clade_id"],
+                        ct["clade_onehot"],
+                        ct["in_clade_dist"],
+                        ct["clade_dist"],
+                        in_clade_min_dist=ct["in_clade_min_dist"],
+                        phylo_pack=ct.get("phylo_pack"),
+                        target_mask_pos=tgt_mpos,
+                        target_stats=tgt_st,
+                        msa_drop_mask=msa_drop_t,
+                        dist_scale=dist_scale,
+                        query_pos=pos_both,
+                        query_target=0,
+                        return_neutral=has_neutral,
+                    )
+                    if has_neutral:
+                        logits_both, neut_both = out_v6
+                    else:
+                        logits_both = out_v6
+                else:
+                    logits_both = model(
+                        inp_both,
+                        pairwise,
+                        present_both,
+                        dist_scale=dist_scale,
+                        legacy_eye_mask=args.legacy_eye_mask,
+                        species_stats=species_stats_gpu,
+                        mask_key_shield=mask_key_shield,
+                        deadzone_tau=deadzone_tau,
+                        query_pos=pos_both,
+                        query_species=query,
+                    )
             logits_both = logits_both.float()
             f = logits_both[:b]
             r = logits_both[b_eff : b_eff + b]
@@ -404,6 +491,17 @@ def main() -> None:
                 (f.gather(1, alt_ids[:, None]).squeeze(1) - f.gather(1, ref_ids[:, None]).squeeze(1))
                 + (r.gather(1, rev_alt[:, None]).squeeze(1) - r.gather(1, rev_ref[:, None]).squeeze(1))
             ) * 0.5
+            if neut_both is not None and out_neut is not None:
+                neut_both = neut_both.float()
+                nf = neut_both[:b]
+                nr = neut_both[b_eff : b_eff + b]
+                n_sc = (
+                    (nf.gather(1, alt_ids[:, None]).squeeze(1) - nf.gather(1, ref_ids[:, None]).squeeze(1))
+                    + (nr.gather(1, rev_alt[:, None]).squeeze(1) - nr.gather(1, rev_ref[:, None]).squeeze(1))
+                ) * 0.5
+                out_neut[batch_ids] = n_sc.cpu().numpy()
+                if args.neutral_alpha != 0.0:
+                    scores = scores - float(args.neutral_alpha) * n_sc
             out_scores[batch_ids] = scores.cpu().numpy()
             if (start // args.batch) % 40 == 0:
                 print(f"  {end}/{n_hits} ({time.time() - t_gpu:.1f}s)", flush=True)
@@ -413,6 +511,8 @@ def main() -> None:
                     if c in variants.columns]].copy()
     out = out.rename(columns={label_col: "label"})
     out["score"] = out_scores
+    if out_neut is not None:
+        out["neutral_score"] = out_neut
     out["ref_match"] = np.isfinite(out_scores)
     out["ref_used"] = refs_used
     out["alt_used"] = alts_used

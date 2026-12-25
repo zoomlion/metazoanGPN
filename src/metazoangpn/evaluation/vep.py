@@ -160,6 +160,8 @@ def main() -> None:
                         help="adaptive close-relative deadzone tau; default: read from checkpoint config.json")
     parser.add_argument("--mask-clade-thres", type=float, default=0.0,
                         help="mask all close relatives with pairwise[query, s] <= this at center pos to prevent 2-hop leak")
+    parser.add_argument("--neutral-alpha", type=float, default=0.0,
+                        help="CladeAxial v6.1 single-pass cLLR: score = LLR_main - neutral_alpha * LLR_neutral")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -187,7 +189,16 @@ def main() -> None:
             clade_thres=float(cfg.get("clade_thres", 0.20)),
             auto_ratio=float(cfg.get("clade_auto_ratio", 0.20)),
         )
-        ct = pack_clade_tensors(cs, torch.device(args.device))
+        sp_txt = args.phylo / "species.txt"
+        nwk_p = args.phylo / "4d_tree.nwk"
+        sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else species
+        ct = pack_clade_tensors(
+            cs, torch.device(args.device),
+            tree_nwk_path=nwk_p if nwk_p.is_file() else None,
+            species_names=sp_names,
+            pairwise=pairwise_np,
+            dist_scale=dist_scale,
+        )
         mask_cols_np = np.where(cs.clade_id == cs.clade_id[query])[0]
         mask_cols_t = torch.from_numpy(mask_cols_np).to(device=args.device, dtype=torch.long)
         species_stats_gpu = None
@@ -325,12 +336,14 @@ def main() -> None:
         pos_both = torch.empty(2 * b_eff, dtype=torch.long, device=args.device)
         pos_both[:b_eff] = half
         pos_both[b_eff:] = rev_half
+        has_neutral = bool(is_v6 and getattr(model, "neutral_head", None) is not None)
+        neut_both = None
         with torch.inference_mode(), amp_ctx:
             if is_v6:
                 tgt_ids = inp_both[:, :, query : query + 1]
                 tgt_sp = torch.full((2 * b_eff, 1), query, dtype=torch.long, device=args.device)
                 tgt_st = species_stats_gpu.unsqueeze(0).expand(2 * b_eff, -1, -1) if species_stats_gpu is not None else None
-                logits_both = model(
+                out_v6 = model(
                     tgt_ids,
                     inp_both,
                     tgt_sp,
@@ -339,12 +352,18 @@ def main() -> None:
                     ct["in_clade_dist"],
                     ct["clade_dist"],
                     in_clade_min_dist=ct["in_clade_min_dist"],
+                    phylo_pack=ct.get("phylo_pack"),
                     target_mask_pos=(tgt_ids == MASK_ID),
                     target_stats=tgt_st,
                     dist_scale=dist_scale,
                     query_pos=pos_both,
                     query_target=0,
+                    return_neutral=has_neutral,
                 )
+                if has_neutral:
+                    logits_both, neut_both = out_v6
+                else:
+                    logits_both = out_v6
             else:
                 logits_both = model(
                     inp_both,
@@ -369,22 +388,35 @@ def main() -> None:
             (f.gather(1, alt_ids[:, None]).squeeze(1) - f.gather(1, ref_ids[:, None]).squeeze(1))
             + (r.gather(1, rev_alt[:, None]).squeeze(1) - r.gather(1, rev_ref[:, None]).squeeze(1))
         ) * 0.5
+        neut_np = None
+        if neut_both is not None:
+            neut_both = neut_both.float()
+            nf = neut_both[:b]
+            nr = neut_both[b_eff : b_eff + b]
+            n_sc = (
+                (nf.gather(1, alt_ids[:, None]).squeeze(1) - nf.gather(1, ref_ids[:, None]).squeeze(1))
+                + (nr.gather(1, rev_alt[:, None]).squeeze(1) - nr.gather(1, rev_ref[:, None]).squeeze(1))
+            ) * 0.5
+            neut_np = n_sc.cpu().numpy()
+            if args.neutral_alpha != 0.0:
+                scores = scores - float(args.neutral_alpha) * n_sc
         scores = scores.cpu().numpy()
         for position in range(b):
             vi = start + position
-            records.append(
-                {
-                    "chrom": chrom_col[vi],
-                    "pos": int(pos_col[vi]),
-                    "ref": refs[position],
-                    "alt": alts[position],
-                    "score": float(scores[position]),
-                    "ref_match": bool(matches[position]),
-                    "element_id": elements[position],
-                    "context_5mer": ctx5s[position],
-                    "orig_idx": int(sel_orig_idx[vi]),
-                }
-            )
+            rec = {
+                "chrom": chrom_col[vi],
+                "pos": int(pos_col[vi]),
+                "ref": refs[position],
+                "alt": alts[position],
+                "score": float(scores[position]),
+                "ref_match": bool(matches[position]),
+                "element_id": elements[position],
+                "context_5mer": ctx5s[position],
+                "orig_idx": int(sel_orig_idx[vi]),
+            }
+            if neut_np is not None:
+                rec["neutral_score"] = float(neut_np[position])
+            records.append(rec)
         print(f"  {end}/{n_var}", flush=True)
 
     out_df = pd.DataFrame(records)

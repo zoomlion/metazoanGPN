@@ -174,10 +174,12 @@ def make_clade_mlm_batch(
     source_drop_prob: float = 0.0,
     source_drop_max_frac: float = 0.35,
     col_weight: bool = True,
-    col_exp: float = 1.0,
-    col_floor: float = 0.5,
+    col_exp: float = 1.5,
+    col_floor: float = 0.35,
     col_cov_k: float = 4.0,
     mask_sources: bool = False,
+    neutral_entropy_min: float = 0.50,
+    neutral_min_clades: int = 8,
 ) -> dict[str, torch.Tensor]:
     """Build a 100% zero-leak clade-masked training batch for ``CladeAxialMSA``.
 
@@ -250,28 +252,43 @@ def make_clade_mlm_batch(
         sp_drop = sp_drop & (~tgt_oh)
         source_ids = source_ids.masked_fill(sp_drop[:, None, :], GAP)
 
-    # Gentle conservation weighting computed strictly on unmasked full-MSA `tokens`
+    # Compute clade-balanced base distribution ONCE for both conservation weighting and neutral mask
+    oh_f = clade_onehot.to(torch.float32)
+    s_obs_full = ((tokens >= 1) & (tokens <= 4)).to(torch.float32)
+    c_obs_full = torch.matmul(s_obs_full, oh_f)  # (B, L, C)
+    c_has_full = (c_obs_full > 0.0).to(torch.float32)
+    c_eff_full = c_has_full.sum(dim=-1)  # (B, L)
+    s_oh_full = F.one_hot(tokens.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * s_obs_full.unsqueeze(-1)
+    c_prob_full = torch.matmul(s_oh_full.permute(0, 1, 3, 2), oh_f) / c_obs_full.clamp(min=1.0).unsqueeze(2)  # (B, L, 4, C)
+    p_clade = c_prob_full.sum(dim=-1) / c_eff_full.clamp(min=1.0).unsqueeze(-1)  # (B, L, 4)
+    ent_clade = -(p_clade * p_clade.clamp(min=1e-9).log()).sum(dim=-1) / math.log(4.0)  # (B, L)
+
+    # Gentle clade-balanced conservation weighting computed strictly on unmasked full-MSA `tokens`
     w_tok = base_mask.float()  # (B, L, T)
     if col_weight:
-        counts = torch.stack([(tokens == base_i).float().sum(dim=2) for base_i in range(1, 5)], dim=-1)
-        n_base = counts.sum(dim=-1)  # (B, L)
-        p = counts / n_base.clamp(min=1.0).unsqueeze(-1)
-        entropy = -(p.clamp(min=1e-9).log() * p).sum(dim=-1) / math.log(4.0)
-        conf = n_base / (n_base + float(col_cov_k))
-        w_col = float(col_floor) + (1.0 - entropy).clamp(min=0.0).pow(float(col_exp)) * conf
+        conf = c_eff_full / (c_eff_full + float(col_cov_k))
+        w_col = float(col_floor) + (1.0 - ent_clade).clamp(min=0.0).pow(float(col_exp)) * conf
         w_tok = w_tok * w_col[:, :, None]
 
     # Normalize per-example target count so every example contributes equally
     t_present = tgt_valid.any(dim=1).float().sum(dim=1).clamp(min=1.0)  # (B,)
     w_tok = w_tok / t_present[:, None, None]
 
+    # Putatively neutral column mask (clade-balanced Shannon entropy >= neutral_entropy_min and >= neutral_min_clades)
+    # Used strictly to supervise NeutralLocalHead (hollow 7-mer, zero leak, disjoint params)
+    col_is_neutral = (ent_clade >= float(neutral_entropy_min)) & (c_eff_full >= float(neutral_min_clades))  # (B, L)
+    tgt_is_acgt = (raw_targets >= 1) & (raw_targets <= 4)  # (B, L, T)
+    neutral_mask = col_is_neutral[:, :, None] & tgt_is_acgt  # (B, L, T)
+
     return {
         "target_ids": target_ids,
+        "raw_targets": raw_targets,
         "source_ids": source_ids,
         "target_species": target_species,
         "target_mask_pos": base_mask,
         "labels": labels,
         "weight": w_tok,
+        "neutral_mask": neutral_mask,
     }
 
 
@@ -299,6 +316,8 @@ def evaluate_tracks(
     per_track: dict[str, float] = {}
     weighted_sum = 0.0
     weight_tot = 0.0
+    neut_loss_sum = 0.0
+    neut_cnt_sum = 0.0
     try:
         for tr in tracks:
             if tr.val_loader is None:
@@ -326,11 +345,13 @@ def evaluate_tracks(
                         col_floor=args.col_floor,
                         col_cov_k=args.col_cov_k,
                         mask_sources=(args.own_clade_mask_mode != "all_pos"),
+                        neutral_entropy_min=args.neutral_entropy_min,
+                        neutral_min_clades=args.neutral_min_clades,
                     )
                     m = mb["weight"] > 0
                     tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                        logits_m = model(
+                        out = model(
                             mb["target_ids"],
                             mb["source_ids"],
                             mb["target_species"],
@@ -339,11 +360,24 @@ def evaluate_tracks(
                             ct["in_clade_dist"],
                             ct["clade_dist"],
                             in_clade_min_dist=ct["in_clade_min_dist"],
+                            phylo_pack=ct.get("phylo_pack"),
                             target_mask_pos=mb["target_mask_pos"],
                             target_stats=tgt_st,
                             dist_scale=args.dist_scale,
                             mask_sel=m,
+                            return_neutral=bool(args.neutral_head),
+                            neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                         )
+                    if args.neutral_head:
+                        logits_m, n_logits = out
+                        if n_logits is not None:
+                            nm = mb["neutral_mask"]
+                            if nm.any():
+                                n_lu = F.cross_entropy(n_logits[nm].float(), mb["raw_targets"][nm], reduction="sum")
+                                neut_loss_sum += float(n_lu.item())
+                                neut_cnt_sum += float(nm.sum().item())
+                    else:
+                        logits_m = out
                     lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                     wm = mb["weight"][m].float()
                     loss_sum += float((lu * wm).sum().item())
@@ -356,6 +390,13 @@ def evaluate_tracks(
             per_track[tr.name] = val_t
             weighted_sum += tr.weight * val_t
             weight_tot += tr.weight
+        if args.neutral_head:
+            if dist.is_initialized():
+                nbuf = torch.tensor([neut_loss_sum, neut_cnt_sum], dtype=torch.float64, device=device)
+                dist.all_reduce(nbuf, op=dist.ReduceOp.SUM)
+                neut_loss_sum, neut_cnt_sum = float(nbuf[0].item()), float(nbuf[1].item())
+            if neut_cnt_sum > 0.0:
+                per_track["neutral7"] = neut_loss_sum / neut_cnt_sum
     finally:
         if compiled_fh is not None:
             target.forward_hidden = compiled_fh
@@ -373,27 +414,43 @@ def main() -> None:
                     help="repeatable name:window_dir[:weight], e.g. exon:data-root/windows/Amniota50_exon160:0.40")
     ap.add_argument("--phylo", type=Path, required=True, help="dir with pairwise.npy and optional species_stats.npy")
     ap.add_argument("--out", type=Path, required=True)
-    # Architecture (default = lean v6-small 33.96M, <v5 34.7M and 5.9x smaller than GPN-Star-V100)
+    # Architecture (default = lean PhyloAxial ~34.2M, 5.8x smaller than 200M GPN-Star-V100)
     ap.add_argument("--dim", type=int, default=512)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--cross-heads", type=int, default=None)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--ffn", type=int, default=1408)
     ap.add_argument("--d-src", type=int, default=192)
-    ap.add_argument("--src-conv-blocks", type=int, default=2)
+    ap.add_argument("--src-conv-blocks", type=int, default=1)
     ap.add_argument("--tgt-conv-blocks", type=int, default=1)
+    ap.add_argument("--clade-row-layers", type=int, default=2,
+                    help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
     ap.add_argument("--own-clade-mask-mode", choices=("masked_pos", "all_pos", "hybrid"), default="all_pos")
     ap.add_argument("--row-gate", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--value-residual", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--diff-cross", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--clade-thres", type=float, default=0.20)
+    ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--col-prior", type=float, default=0.25)
-    ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.20,
-                    help="drop 9-dim clade_evo_ctx to uniform prior on this fraction of steps so CrossAttention never slacks")
+    ap.add_argument("--evo-ctx-version", type=int, choices=(1, 2, 3), default=3,
+                    help="1=legacy 9-dim; 2=17-dim star-tree; 3=13-dim exact multi-rate Felsenstein tree pruning")
+    ap.add_argument("--fire-mode", choices=("log", "linear_log"), default="log",
+                    help="log=pure multi-scale log1p; linear_log=legacy v6")
+    ap.add_argument("--target-gap-proj", action=argparse.BooleanOptionalAction, default=False,
+                    help="legacy target gap-edge projection (False for exact symmetric->100way invariance)")
+    ap.add_argument("--neutral-head", action=argparse.BooleanOptionalAction, default=True,
+                    help="built-in hollow 7-mer NeutralLocalHead trained on high-entropy neutral MSA cols")
+    ap.add_argument("--neutral-entropy-min", type=float, default=0.55,
+                    help="minimum clade-balanced normalized Shannon entropy (>0.50 excludes 2-fold coding sites)")
+    ap.add_argument("--neutral-min-clades", type=int, default=8,
+                    help="minimum observed clades in a column to qualify for NeutralLocalHead supervision")
+    ap.add_argument("--neutral-loss-weight", type=float, default=1.0,
+                    help="loss multiplier for disjoint-parameter NeutralLocalHead")
+    ap.add_argument("--col-prior", type=float, default=0.10)
+    ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.08,
+                    help="drop clade_evo_ctx to uniform prior on this fraction of steps so CrossAttention never slacks")
     ap.add_argument("--no-stats", action="store_true")
     ap.add_argument("--stats-dropout", type=float, default=0.15)
     # Masking & augmentation
@@ -402,16 +459,16 @@ def main() -> None:
     ap.add_argument("--span-prob", type=float, default=0.012)
     ap.add_argument("--span-min", type=int, default=3)
     ap.add_argument("--span-max", type=int, default=4)
-    ap.add_argument("--keep-unmasked-prob", type=float, default=0.10)
-    ap.add_argument("--source-drop-prob", type=float, default=0.30)
+    ap.add_argument("--keep-unmasked-prob", type=float, default=0.05)
+    ap.add_argument("--source-drop-prob", type=float, default=0.15)
     ap.add_argument("--source-drop-max-frac", type=float, default=0.35)
     ap.add_argument("--msa-drop-prob", type=float, default=0.10)
     ap.add_argument("--revcomp-prob", type=float, default=0.0,
                     help="on-the-fly random revcomp prob (use 0.5 for single-strand stores, 0.0 for double-strand)")
     # Loss weighting
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--col-exp", type=float, default=1.0)
-    ap.add_argument("--col-floor", type=float, default=0.5)
+    ap.add_argument("--col-exp", type=float, default=1.5)
+    ap.add_argument("--col-floor", type=float, default=0.35)
     ap.add_argument("--col-cov-k", type=float, default=4.0)
     # Optimization
     ap.add_argument("--steps", type=int, default=0, help="explicit optimizer steps (overrides --epochs if > 0)")
@@ -454,7 +511,16 @@ def main() -> None:
     cs: CladeStructure = build_clade_structure(
         pw_np, clade_thres=args.clade_thres, auto_ratio=args.clade_auto_ratio,
     )
-    ct = pack_clade_tensors(cs, device)
+    sp_txt = args.phylo / "species.txt"
+    nwk_p = args.phylo / "4d_tree.nwk"
+    sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
+    ct = pack_clade_tensors(
+        cs, device,
+        tree_nwk_path=nwk_p if (nwk_p.is_file() and sp_names is not None) else None,
+        species_names=sp_names,
+        pairwise=pw_np,
+        dist_scale=args.dist_scale,
+    )
 
     stats_gpu = None
     stats_dim = 0
@@ -503,13 +569,18 @@ def main() -> None:
         d_src=args.d_src,
         src_conv_blocks=args.src_conv_blocks,
         tgt_conv_blocks=args.tgt_conv_blocks,
+        clade_row_layers=args.clade_row_layers,
         pool_heads=args.pool_heads,
         stats_dim=stats_dim,
         stats_dropout=args.stats_dropout,
         multiscale_rope=True,
         own_clade_mask_mode=args.own_clade_mask_mode,
         clade_evo_ctx=args.clade_evo_ctx,
+        evo_ctx_version=args.evo_ctx_version,
         col_prior=args.col_prior,
+        fire_mode=args.fire_mode,
+        use_target_gap_proj=args.target_gap_proj,
+        neutral_head=args.neutral_head,
         row_gate=args.row_gate,
         value_residual=args.value_residual,
         diff_cross=args.diff_cross,
@@ -570,6 +641,7 @@ def main() -> None:
             "d_src": args.d_src,
             "src_conv_blocks": args.src_conv_blocks,
             "tgt_conv_blocks": args.tgt_conv_blocks,
+            "clade_row_layers": args.clade_row_layers,
             "pool_heads": args.pool_heads,
             "own_clade_mask_mode": args.own_clade_mask_mode,
             "row_gate": args.row_gate,
@@ -593,6 +665,12 @@ def main() -> None:
             "source_drop_prob": args.source_drop_prob,
             "msa_drop_prob": args.msa_drop_prob,
             "clade_evo_ctx": args.clade_evo_ctx,
+            "evo_ctx_version": args.evo_ctx_version,
+            "fire_mode": args.fire_mode,
+            "use_target_gap_proj": args.target_gap_proj,
+            "neutral_head": args.neutral_head,
+            "neutral_entropy_min": args.neutral_entropy_min,
+            "neutral_min_clades": args.neutral_min_clades,
             "col_prior": args.col_prior,
             "evo_ctx_drop_prob": args.evo_ctx_drop_prob,
             "col_weight": args.col_weight,
@@ -608,8 +686,10 @@ def main() -> None:
             "warmup": args.warmup,
         }
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
-            f"[CladeAxial v6] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={cs.n_clades} (thres={cs.eff_thres:.3f}) | "
+            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={cs.n_clades} (thres={cs.eff_thres:.3f}, H_tree={h_tree}) | "
+            f"evo_v={args.evo_ctx_version} clade_row={args.clade_row_layers} fire={args.fire_mode} neut={args.neutral_head} | "
             f"T={args.num_targets} | eff_b={eff_batch} | steps={total_steps:,} ({args.epochs} ep over {tot_train_win:,} win) | "
             f"tracks={[(t.name, round(t.weight,2), t.n_train) for t in tracks]}",
             flush=True,
@@ -677,6 +757,8 @@ def main() -> None:
                 col_floor=args.col_floor,
                 col_cov_k=args.col_cov_k,
                 mask_sources=(args.own_clade_mask_mode != "all_pos"),
+                neutral_entropy_min=args.neutral_entropy_min,
+                neutral_min_clades=args.neutral_min_clades,
             )
             msa_drop = None
             if args.msa_drop_prob > 0.0:
@@ -691,7 +773,7 @@ def main() -> None:
             sync_ctx = model.no_sync() if (world > 1 and micro < args.grad_accum - 1) else nullcontext()
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    logits_m = model(
+                    out = model(
                         mb["target_ids"],
                         mb["source_ids"],
                         mb["target_species"],
@@ -700,18 +782,35 @@ def main() -> None:
                         ct["in_clade_dist"],
                         ct["clade_dist"],
                         in_clade_min_dist=ct["in_clade_min_dist"],
+                        phylo_pack=ct.get("phylo_pack"),
                         target_mask_pos=mb["target_mask_pos"],
                         target_stats=tgt_st,
                         msa_drop_mask=msa_drop,
                         evo_ctx_drop_mask=evo_ctx_drop,
                         dist_scale=args.dist_scale,
                         mask_sel=m,
+                        return_neutral=bool(args.neutral_head),
+                        neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                     )
+                if args.neutral_head:
+                    logits_m, n_logits = out
+                else:
+                    logits_m, n_logits = out, None
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
-                loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
+                main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
+                loss = main_loss
+                if n_logits is not None and args.neutral_loss_weight > 0.0:
+                    nm_f = mb["neutral_mask"].float()
+                    n_lu = F.cross_entropy(
+                        n_logits.reshape(-1, VOCAB).float(),
+                        mb["raw_targets"].reshape(-1),
+                        reduction="none",
+                    ).view_as(nm_f)
+                    neut_loss = (n_lu * nm_f).sum() / nm_f.sum().clamp(min=1.0) + 0.0 * n_logits.float().sum()
+                    loss = main_loss + float(args.neutral_loss_weight) * neut_loss
                 (loss / args.grad_accum).backward()
-            step_loss += float(loss.detach().item()) / args.grad_accum
+            step_loss += float(main_loss.detach().item()) / args.grad_accum
 
         if args.grad_clip > 0:
             nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)

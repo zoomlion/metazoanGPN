@@ -174,12 +174,13 @@ def make_clade_mlm_batch(
     source_drop_prob: float = 0.0,
     source_drop_max_frac: float = 0.35,
     col_weight: bool = True,
-    col_exp: float = 1.5,
-    col_floor: float = 0.35,
+    col_exp: float = 1.0,
+    col_floor: float = 1.5,
     col_cov_k: float = 4.0,
     mask_sources: bool = False,
-    neutral_entropy_min: float = 0.55,
-    neutral_min_clades: int = 8,
+    neutral_entropy_min: float = 0.45,
+    neutral_min_clades: int = 4,
+    neutral_flank_radius: int = 6,
 ) -> dict[str, torch.Tensor]:
     """Build a 100% zero-leak clade-masked training batch for ``CladeAxialMSA``.
 
@@ -252,31 +253,49 @@ def make_clade_mlm_batch(
         sp_drop = sp_drop & (~tgt_oh)
         source_ids = source_ids.masked_fill(sp_drop[:, None, :], GAP)
 
-    # Compute clade-balanced base distribution ONCE for both conservation weighting and neutral mask
+    # Compute clade-balanced base distribution ONCE for both unbiased outgroup weighting and hollow-flank neutral mask
     oh_f = clade_onehot.to(torch.float32)
     s_obs_full = ((tokens >= 1) & (tokens <= 4)).to(torch.float32)
     c_obs_full = torch.matmul(s_obs_full, oh_f)  # (B, L, C)
-    c_has_full = (c_obs_full > 0.0).to(torch.float32)
+    c_has_full = (c_obs_full > 0.0).to(torch.float32)  # (B, L, C)
     c_eff_full = c_has_full.sum(dim=-1)  # (B, L)
     s_oh_full = F.one_hot(tokens.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * s_obs_full.unsqueeze(-1)
     c_prob_full = torch.matmul(s_oh_full.permute(0, 1, 3, 2), oh_f) / c_obs_full.clamp(min=1.0).unsqueeze(2)  # (B, L, 4, C)
-    p_clade = c_prob_full.sum(dim=-1) / c_eff_full.clamp(min=1.0).unsqueeze(-1)  # (B, L, 4)
-    ent_clade = -(p_clade * p_clade.clamp(min=1e-9).log()).sum(dim=-1) / math.log(4.0)  # (B, L)
+    c_prob_sum = c_prob_full.sum(dim=-1)  # (B, L, 4)
 
-    # Gentle clade-balanced conservation weighting computed strictly on unmasked full-MSA `tokens`
+    # Unbiased outgroup-only conservation weighting: strictly excludes each target's own clade
+    # so w_col(X_{-clade(t)}) has 0.0 dependence on target label y (zero Bayes-optimal LLR bias!).
     w_tok = base_mask.float()  # (B, L, T)
     if col_weight:
-        conf = c_eff_full / (c_eff_full + float(col_cov_k))
-        w_col = float(col_floor) + (1.0 - ent_clade).clamp(min=0.0).pow(float(col_exp)) * conf
-        w_tok = w_tok * w_col[:, :, None]
+        tc = clade_id[target_species]  # (B, T)
+        own_h = c_has_full.gather(2, tc[:, None, :].expand(b, l, t))  # (B, L, T)
+        own_p = c_prob_full.gather(3, tc[:, None, None, :].expand(b, l, 4, t)).permute(0, 1, 3, 2)  # (B, L, T, 4)
+        out_ceff = (c_eff_full[:, :, None] - own_h).clamp(min=0.0)  # (B, L, T)
+        out_p = (c_prob_sum[:, :, None, :] - own_p).clamp(min=0.0) / out_ceff.clamp(min=1.0).unsqueeze(-1)
+        ent_out = -(out_p * out_p.clamp(min=1e-9).log()).sum(dim=-1) / math.log(4.0)  # (B, L, T)
+        conf_out = out_ceff / (out_ceff + float(col_cov_k))
+        w_col = float(col_floor) + (1.0 - ent_out).clamp(min=0.0).pow(float(col_exp)) * conf_out
+        w_tok = w_tok * w_col
 
     # Normalize per-example target count so every example contributes equally
     t_present = tgt_valid.any(dim=1).float().sum(dim=1).clamp(min=1.0)  # (B,)
     w_tok = w_tok / t_present[:, None, None]
 
-    # Putatively neutral column mask (clade-balanced Shannon entropy >= neutral_entropy_min and >= neutral_min_clades)
-    # Used strictly to supervise NeutralLocalHead (hollow 7-mer, zero leak, disjoint params)
-    col_is_neutral = (ent_clade >= float(neutral_entropy_min)) & (c_eff_full >= float(neutral_min_clades))  # (B, L)
+    # Putatively neutral column mask using HOLLOW ±r flanking entropy (strictly excluding center col l!).
+    # Eliminates center-column CpG ascertainment bias while naturally selecting intronic/flanking neutral regions.
+    p_clade = c_prob_sum / c_eff_full.clamp(min=1.0).unsqueeze(-1)  # (B, L, 4)
+    ent_clade = -(p_clade * p_clade.clamp(min=1e-9).log()).sum(dim=-1) / math.log(4.0)  # (B, L)
+    if int(neutral_flank_radius) > 0:
+        r_f = int(neutral_flank_radius)
+        win_f = 2 * r_f + 1
+        v_col = (c_eff_full >= float(neutral_min_clades)).to(torch.float32)  # (B, L)
+        ev = ent_clade * v_col
+        f_sum_e = (float(win_f) * F.avg_pool1d(ev.unsqueeze(1), kernel_size=win_f, stride=1, padding=r_f, count_include_pad=True).squeeze(1) - ev).clamp(min=0.0)
+        f_sum_v = (float(win_f) * F.avg_pool1d(v_col.unsqueeze(1), kernel_size=win_f, stride=1, padding=r_f, count_include_pad=True).squeeze(1) - v_col).clamp(min=0.0)
+        flank_ent = f_sum_e / f_sum_v.clamp(min=1.0)
+        col_is_neutral = (flank_ent >= float(neutral_entropy_min)) & (f_sum_v >= float(r_f)) & (c_eff_full >= float(neutral_min_clades))
+    else:
+        col_is_neutral = (ent_clade >= float(neutral_entropy_min)) & (c_eff_full >= float(neutral_min_clades))
     tgt_is_acgt = (raw_targets >= 1) & (raw_targets <= 4)  # (B, L, T)
     neutral_mask = col_is_neutral[:, :, None] & tgt_is_acgt  # (B, L, T)
 
@@ -347,6 +366,7 @@ def evaluate_tracks(
                         mask_sources=(args.own_clade_mask_mode != "all_pos"),
                         neutral_entropy_min=args.neutral_entropy_min,
                         neutral_min_clades=args.neutral_min_clades,
+                        neutral_flank_radius=args.neutral_flank_radius,
                     )
                     m = mb["weight"] > 0
                     tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
@@ -367,6 +387,7 @@ def evaluate_tracks(
                             mask_sel=m,
                             return_neutral=bool(args.neutral_head),
                             neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
+                            is_identity_clade=bool(ct.get("is_identity_clade", False)),
                         )
                     if args.neutral_head:
                         logits_m, n_logits = out
@@ -441,11 +462,15 @@ def main() -> None:
     ap.add_argument("--target-gap-proj", action=argparse.BooleanOptionalAction, default=False,
                     help="legacy target gap-edge projection (False for exact symmetric->100way invariance)")
     ap.add_argument("--neutral-head", action=argparse.BooleanOptionalAction, default=True,
-                    help="built-in hollow 7-mer NeutralLocalHead trained on high-entropy neutral MSA cols")
-    ap.add_argument("--neutral-entropy-min", type=float, default=0.55,
-                    help="minimum clade-balanced normalized Shannon entropy (>0.50 excludes 2-fold coding sites)")
-    ap.add_argument("--neutral-min-clades", type=int, default=8,
+                    help="built-in hollow 7-mer NeutralLocalHead trained on hollow-flank neutral MSA cols")
+    ap.add_argument("--neutral-window-comp", action=argparse.BooleanOptionalAction, default=True,
+                    help="feed hollow window GC% and CpG O/E into NeutralLocalHead (distinguishes methylated DNA vs CpG islands)")
+    ap.add_argument("--neutral-entropy-min", type=float, default=0.45,
+                    help="minimum hollow ±flank clade-balanced Shannon entropy to treat col as putatively neutral")
+    ap.add_argument("--neutral-min-clades", type=int, default=4,
                     help="minimum observed clades in a column to qualify for NeutralLocalHead supervision")
+    ap.add_argument("--neutral-flank-radius", type=int, default=6,
+                    help="hollow flanking radius (bp) for neutral column selection (0=legacy center-col filter)")
     ap.add_argument("--neutral-loss-weight", type=float, default=1.0,
                     help="loss multiplier for disjoint-parameter NeutralLocalHead")
     ap.add_argument("--col-prior", type=float, default=0.10)
@@ -465,10 +490,10 @@ def main() -> None:
     ap.add_argument("--msa-drop-prob", type=float, default=0.10)
     ap.add_argument("--revcomp-prob", type=float, default=0.0,
                     help="on-the-fly random revcomp prob (use 0.5 for single-strand stores, 0.0 for double-strand)")
-    # Loss weighting
+    # Loss weighting (unbiased outgroup-only gentle weighting; floor=1.5/exp=1.0 -> ~1.47x ratio)
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--col-exp", type=float, default=1.5)
-    ap.add_argument("--col-floor", type=float, default=0.35)
+    ap.add_argument("--col-exp", type=float, default=1.0)
+    ap.add_argument("--col-floor", type=float, default=1.5)
     ap.add_argument("--col-cov-k", type=float, default=4.0)
     # Optimization
     ap.add_argument("--steps", type=int, default=0, help="explicit optimizer steps (overrides --epochs if > 0)")
@@ -581,6 +606,7 @@ def main() -> None:
         fire_mode=args.fire_mode,
         use_target_gap_proj=args.target_gap_proj,
         neutral_head=args.neutral_head,
+        neutral_window_comp=args.neutral_window_comp,
         row_gate=args.row_gate,
         value_residual=args.value_residual,
         diff_cross=args.diff_cross,
@@ -669,8 +695,10 @@ def main() -> None:
             "fire_mode": args.fire_mode,
             "use_target_gap_proj": args.target_gap_proj,
             "neutral_head": args.neutral_head,
+            "neutral_window_comp": args.neutral_window_comp,
             "neutral_entropy_min": args.neutral_entropy_min,
             "neutral_min_clades": args.neutral_min_clades,
+            "neutral_flank_radius": args.neutral_flank_radius,
             "col_prior": args.col_prior,
             "evo_ctx_drop_prob": args.evo_ctx_drop_prob,
             "col_weight": args.col_weight,
@@ -759,6 +787,7 @@ def main() -> None:
                 mask_sources=(args.own_clade_mask_mode != "all_pos"),
                 neutral_entropy_min=args.neutral_entropy_min,
                 neutral_min_clades=args.neutral_min_clades,
+                neutral_flank_radius=args.neutral_flank_radius,
             )
             msa_drop = None
             if args.msa_drop_prob > 0.0:
@@ -791,6 +820,7 @@ def main() -> None:
                         mask_sel=m,
                         return_neutral=bool(args.neutral_head),
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
+                        is_identity_clade=bool(ct.get("is_identity_clade", False)),
                     )
                 if args.neutral_head:
                     logits_m, n_logits = out

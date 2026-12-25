@@ -57,7 +57,9 @@ from metazoangpn.models.axial import (
 )
 from metazoangpn.phylo.felsenstein import (
     build_phylo_tree,
+    felsenstein_for_targets,
     felsenstein_inside_outside,
+    felsenstein_single_leaf,
     gather_target_felsenstein,
     pack_phylo_tree,
 )
@@ -206,6 +208,7 @@ def pack_clade_tensors(
         "in_clade_dist": torch.from_numpy(cs.in_clade_dist).to(device=device, dtype=torch.float32),
         "in_clade_min_dist": torch.from_numpy(cs.in_clade_min_dist).to(device=device, dtype=torch.float32),
         "clade_dist": torch.from_numpy(cs.clade_dist).to(device=device, dtype=torch.float32),
+        "is_identity_clade": bool(cs.n_clades == cs.n_species and np.array_equal(cs.clade_id, np.arange(cs.n_species))),
     }
     if cs.n_species <= 1 or (tree_nwk_path is not None and species_names is not None) or pairwise is not None:
         ptree = build_phylo_tree(
@@ -370,16 +373,22 @@ class ContinuousFIREBias(nn.Module):
         dist: torch.Tensor,
         extra: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
+        *,
+        precomp_d: torch.Tensor | None = None,
+        precomp_log3: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``dist: (...,)`` -> ``(..., heads)``."""
-        d = (dist.float() / float(dist_scale)).clamp(min=0.0)
+        d = (dist.float() / float(dist_scale)).clamp(min=0.0) if precomp_d is None else precomp_d
         c = F.softplus(self.c_raw).clamp(min=1e-3)
         f_log = torch.log1p(c * d)
         if self.fire_mode == "log":
-            feats = torch.stack(
-                [torch.log1p(0.5 * d), torch.log1p(2.0 * d), torch.log1p(10.0 * d), f_log],
-                dim=-1,
-            )
+            if precomp_log3 is not None:
+                feats = torch.cat([precomp_log3, f_log.unsqueeze(-1)], dim=-1)
+            else:
+                feats = torch.stack(
+                    [torch.log1p(0.5 * d), torch.log1p(2.0 * d), torch.log1p(10.0 * d), f_log],
+                    dim=-1,
+                )
         else:
             feats = torch.stack([d, f_log], dim=-1)
         if extra is not None:
@@ -421,6 +430,8 @@ class VectorizedCladePool(nn.Module):
         in_clade_dist: torch.Tensor, # (N,) float32
         in_clade_min_dist: torch.Tensor | None = None,  # (N,) float32 nearest-sister dist
         dist_scale: float = DEFAULT_DIST_SCALE,
+        *,
+        is_identity_clade: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(src_clade: (B,L,C,d_src), clade_present: (B,C), clade_has_base: (B,L,C))``."""
         b, l, n, d_src = src_h.shape
@@ -430,6 +441,26 @@ class VectorizedCladePool(nn.Module):
 
         # Distinguish window-present species from completely absent (all-gap) species
         sp_present = (source_ids != GAP).any(dim=1)  # (B, N) bool
+        if is_identity_clade and c == n:
+            # Exact singleton fast-path (e.g. Amniota50 at clade_thres=0.05 -> C==N):
+            # attention weight per clade is identically 1.0 and clade_onehot == I_N.
+            pooled = self.val_proj(src_h)
+            if self.training:
+                # Keep score_proj & in_clade_fire connected with 0.0 weight for DDP find_unused_parameters=False
+                min_d0 = (in_clade_dist[:1] if in_clade_min_dist is None else in_clade_min_dist[:1]).float() / float(dist_scale)
+                min_f0 = torch.log1p(10.0 * min_d0.clamp(min=0.0)) if self.fire_mode == "log" else min_d0
+                dummy = self.score_proj(src_h[:1, :1, :1]).sum() + self.in_clade_fire(
+                    in_clade_dist[:1], extra=min_f0.unsqueeze(-1), dist_scale=dist_scale,
+                ).sum()
+                pooled = pooled + (0.0 * dummy).to(pooled.dtype)
+            clade_present = sp_present
+            pres_frac = sp_present.to(torch.float32)[:, None, :].expand(b, l, n)
+            ng_bool = (source_ids != GAP) & sp_present[:, None, :]
+            ng_frac = ng_bool.to(torch.float32)
+            acgt_frac = (((source_ids >= 1) & (source_ids <= 4)) & sp_present[:, None, :]).to(torch.float32)
+            obs_feat = torch.stack([pres_frac, ng_frac, acgt_frac], dim=-1).to(pooled.dtype)
+            return self.norm(pooled + self.obs_proj(obs_feat)), clade_present, ng_bool
+
         sp_pres_f = sp_present.to(torch.float32)
         c_pres_cnt = torch.matmul(sp_pres_f, clade_onehot)  # (B, C)
         clade_present = c_pres_cnt > 0.5  # (B, C) bool
@@ -532,14 +563,21 @@ class CladeRowBlock(nn.Module):
 
 def hollow_ungapped_flank_sum(
     val_btlk: torch.Tensor,     # (BT, L, K) float32, 0 on GAP positions
-    perm_bt: torch.Tensor,      # (BT, L) long
-    ug_valid_bt: torch.Tensor,  # (BT, L) bool
+    perm_bt: torch.Tensor | None,      # (BT, L) long, or None if target is gap-free
+    ug_valid_bt: torch.Tensor | None,  # (BT, L) bool
     flank_radius: int = 10,
 ) -> torch.Tensor:
     """Hollow ``±flank_radius`` sum strictly on ungapped target bases, scattered back to MSA cols."""
     bt, l, k_ch = val_btlk.shape
     r = int(flank_radius)
     win = 2 * r + 1
+    if perm_bt is None or ug_valid_bt is None:
+        v_flat = val_btlk.transpose(1, 2).reshape(bt * k_ch, 1, l)
+        f_ug = (
+            float(win) * F.avg_pool1d(v_flat, kernel_size=win, stride=1, padding=r, count_include_pad=True)
+            - v_flat
+        ).clamp(min=0.0)
+        return f_ug.view(bt, k_ch, l).transpose(1, 2).contiguous()
     perm_k = perm_bt.unsqueeze(-1).expand(-1, -1, k_ch)
     ug_mask = ug_valid_bt.unsqueeze(-1).to(val_btlk.dtype)
     v_ug = val_btlk.gather(1, perm_k) * ug_mask
@@ -558,10 +596,14 @@ def hollow_ungapped_flank_sum(
 def compute_clade_base_summary(
     source_ids: torch.Tensor,    # (B, L, N)
     clade_onehot: torch.Tensor,  # (N, C)
+    *,
+    is_identity_clade: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Precompute ``(c_base_prob: (B,L,4,C), c_has_obs: (B,L,C))`` once per source window."""
     s_obs = ((source_ids >= 1) & (source_ids <= 4)).to(torch.float32)  # (B, L, N)
     s_oh = F.one_hot(source_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32)  # (B, L, N, 4)
+    if is_identity_clade and clade_onehot.shape[0] == clade_onehot.shape[1]:
+        return (s_oh * s_obs.unsqueeze(-1)).permute(0, 1, 3, 2).contiguous(), s_obs
     oh_f = clade_onehot.to(torch.float32)  # (N, C)
     c_base_cnt = torch.matmul(s_oh.permute(0, 1, 3, 2), oh_f)  # (B, L, 4, C)
     c_obs_cnt = torch.matmul(s_obs, oh_f)                      # (B, L, C)
@@ -581,6 +623,9 @@ def build_target_clade_local_homology(
     ug_valid_bt: torch.Tensor | None = None,
     c_base_prob: torch.Tensor | None = None,  # optional cached (B_src, L, 4, C)
     c_has_obs: torch.Tensor | None = None,    # optional cached (B_src, L, C)
+    *,
+    is_identity_clade: bool = False,
+    target_gap_free: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gap-invariant & mask-rate-invariant window and ``±flank_radius`` target-clade homology.
 
@@ -597,7 +642,7 @@ def build_target_clade_local_homology(
     bt = b * t
     c = clade_onehot.shape[1]
 
-    if perm_bt is None or ug_valid_bt is None:
+    if not target_gap_free and (perm_bt is None or ug_valid_bt is None):
         valid_btl = (target_ids.permute(0, 2, 1).reshape(bt, l) != GAP)
         perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
 
@@ -609,7 +654,9 @@ def build_target_clade_local_homology(
 
     if c_base_prob is None or c_has_obs is None:
         assert source_ids is not None
-        c_base_prob, c_has_obs = compute_clade_base_summary(source_ids, clade_onehot)
+        c_base_prob, c_has_obs = compute_clade_base_summary(
+            source_ids, clade_onehot, is_identity_clade=is_identity_clade,
+        )
 
     # Support zero-copy broadcast when source_cache has B_src=1 and target has B_mut>1 (Jacobian maps!)
     if c_base_prob.shape[0] == 1 and b > 1:
@@ -660,6 +707,7 @@ def build_clade_evo_ctx(
     perm_bt: torch.Tensor | None = None,
     ug_valid_bt: torch.Tensor | None = None,
     version: int = 2,
+    target_gap_free: bool = False,
 ) -> torch.Tensor:
     """Clade-balanced, gap-invariant, outgroup-addition-invariant evolutionary profile.
 
@@ -671,7 +719,7 @@ def build_clade_evo_ctx(
     """
     b, l, t = target_ids.shape
     bt = b * t
-    if perm_bt is None or ug_valid_bt is None:
+    if not target_gap_free and (perm_bt is None or ug_valid_bt is None):
         valid_btl = (target_ids.permute(0, 2, 1).reshape(bt, l) != GAP)
         perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
 
@@ -765,6 +813,7 @@ def build_felsenstein_evo_ctx(
     perm_bt: torch.Tensor | None = None,
     ug_valid_bt: torch.Tensor | None = None,
     cached_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    target_gap_free: bool = False,
 ) -> torch.Tensor:
     """Exact 13-dim Felsenstein multi-rate evolutionary profile ``(B, T, L, 13)``.
 
@@ -781,7 +830,7 @@ def build_felsenstein_evo_ctx(
     b, l, t = target_ids.shape
     bt = b * t
     device = target_ids.device
-    if perm_bt is None or ug_valid_bt is None:
+    if not target_gap_free and (perm_bt is None or ug_valid_bt is None):
         valid_btl = (target_ids.permute(0, 2, 1).reshape(bt, l) != GAP)
         perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
 
@@ -794,46 +843,37 @@ def build_felsenstein_evo_ctx(
 
     if cached_fels is not None:
         logL_t, len_t, obs_t = cached_fels
-        if logL_t.shape[0] == 1 and b > 1:
-            logL_t = logL_t.expand(b, -1, -1, -1, -1)
-            len_t = len_t.expand(b, -1, -1)
-            obs_t = obs_t.expand(b, -1, -1)
-        if drop_b is not None:
-            keep = (~drop_b)[:, None, None]
-            logL_t = torch.where(keep[..., None, None], logL_t, torch.zeros_like(logL_t))
-            len_t = torch.where(keep, len_t, torch.zeros_like(len_t))
-            obs_t = obs_t & keep
     else:
         assert source_ids is not None
-        # When T==1 and clade_id is known (all VEP inference), directly mask own-clade leaves
-        # for 100% exactness even on non-monophyletic clusters; otherwise use LCA exclusion!
-        mask_sp = None
-        leaf_masked = False
-        if t == 1 and clade_id is not None:
-            q_clades = clade_id[target_species[:, 0]]  # (B,)
-            mask_sp = (clade_id[None, :] == q_clades[:, None])  # (B, N)
-            leaf_masked = True
-        down_logL, down_len, down_obs = felsenstein_inside_outside(
-            source_ids, phylo_pack, mask_species=mask_sp, msa_drop_mask=drop_b,
-        )
-        logL_t, len_t, obs_t = gather_target_felsenstein(
-            down_logL, down_len, down_obs, target_species, phylo_pack,
-            already_leaf_masked=leaf_masked,
+        logL_t, len_t, obs_t = felsenstein_for_targets(
+            source_ids, target_species, phylo_pack, clade_id=clade_id, msa_drop_mask=drop_b,
         )
 
-    # 1. Multi-rate Bayesian marginal log-probability (clamped to [-15, 0] / 10 -> linear to 1e-6!)
+    # Compute Felsenstein marginals on the (possibly unexpanded B_src=1) tensor BEFORE expanding to B_mut!
     k_rates = logL_t.shape[3]
-    logL_mix = torch.logsumexp(logL_t, dim=3) - math.log(float(k_rates))  # (B, L, T, 4)
-    log_p4 = F.log_softmax(logL_mix, dim=-1)  # (B, L, T, 4)
-    p4_fels = torch.exp(log_p4)  # (B, L, T, 4)
+    logL_mix = torch.logsumexp(logL_t, dim=3) - math.log(float(k_rates))  # (B_src, L, T, 4)
+    log_p4 = F.log_softmax(logL_mix, dim=-1)                              # (B_src, L, T, 4)
+    p4_fels = torch.exp(log_p4)                                           # (B_src, L, T, 4)
     log_p4_feat = log_p4.clamp(min=-15.0, max=0.0) / 10.0
 
-    # 2. Posterior over evolutionary rates P(r_k | X_{-clade}) — strictly independent of target base
-    site_logL_k = torch.logsumexp(logL_t, dim=-1) - math.log(4.0)  # (B, L, T, K)
-    rate_post = F.softmax(site_logL_k, dim=-1)  # (B, L, T, 6)
+    site_logL_k = torch.logsumexp(logL_t, dim=-1) - math.log(4.0)         # (B_src, L, T, K)
+    rate_post = F.softmax(site_logL_k, dim=-1)                            # (B_src, L, T, 6)
+    log_l_tree = torch.log1p(len_t.clamp(min=0.0)).unsqueeze(-1)          # (B_src, L, T, 1)
 
-    # 3. Exact pruned Steiner subtree length log1p(L_tree)
-    log_l_tree = torch.log1p(len_t.clamp(min=0.0)).unsqueeze(-1)  # (B, L, T, 1)
+    if log_p4_feat.shape[0] == 1 and b > 1:
+        log_p4_feat = log_p4_feat.expand(b, -1, -1, -1)
+        p4_fels = p4_fels.expand(b, -1, -1, -1)
+        rate_post = rate_post.expand(b, -1, -1, -1)
+        log_l_tree = log_l_tree.expand(b, -1, -1, -1)
+        obs_t = obs_t.expand(b, -1, -1)
+    if cached_fels is not None and drop_b is not None:
+        keep = (~drop_b)[:, None, None]
+        keep4 = keep.unsqueeze(-1)
+        log_p4_feat = torch.where(keep4, log_p4_feat, torch.full_like(log_p4_feat, -math.log(4.0) / 10.0))
+        p4_fels = torch.where(keep4, p4_fels, torch.full_like(p4_fels, 0.25))
+        rate_post = torch.where(keep4, rate_post, torch.full_like(rate_post, 1.0 / float(k_rates)))
+        log_l_tree = torch.where(keep4, log_l_tree, torch.zeros_like(log_l_tree))
+        obs_t = obs_t & keep
 
     # 4. Local ungapped target consistency (self_agree + hollow +-10 bp flank_agree)
     has_obs_f = obs_t.to(torch.float32).unsqueeze(-1)  # (B, L, T, 1)
@@ -871,13 +911,22 @@ class NeutralLocalHead(nn.Module):
 
     OFFSETS = (-3, -2, -1, 1, 2, 3)
 
-    def __init__(self, stats_dim: int = 0, emb_dim: int = 24, hidden: int = 256, stats_dropout: float = 0.10) -> None:
+    def __init__(
+        self,
+        stats_dim: int = 0,
+        emb_dim: int = 24,
+        hidden: int = 256,
+        stats_dropout: float = 0.10,
+        use_window_comp: bool = True,
+    ) -> None:
         super().__init__()
         self.stats_dim = int(stats_dim)
         self.emb_dim = int(emb_dim)
         self.stats_dropout = float(stats_dropout)
+        self.use_window_comp = bool(use_window_comp)
         self.embed = nn.Embedding(VOCAB, self.emb_dim)
-        in_dim = len(self.OFFSETS) * self.emb_dim + self.stats_dim
+        comp_dim = 2 if self.use_window_comp else 0
+        in_dim = len(self.OFFSETS) * self.emb_dim + comp_dim + self.stats_dim
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden),
             nn.LayerNorm(hidden),
@@ -894,6 +943,7 @@ class NeutralLocalHead(nn.Module):
         *,
         perm_bt: torch.Tensor | None = None,
         ug_valid_bt: torch.Tensor | None = None,
+        target_gap_free: bool = False,
     ) -> torch.Tensor:
         """Return ``(B, L, T, VOCAB)`` local neutral mutation logits."""
         b, l, t = seq_ids.shape
@@ -901,20 +951,44 @@ class NeutralLocalHead(nn.Module):
         device = seq_ids.device
 
         tok_btl = seq_ids.permute(0, 2, 1).contiguous().reshape(bt, l)  # (BT, L)
-        valid_btl = tok_btl != GAP
-        if perm_bt is None or ug_valid_bt is None:
-            perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
-
-        # Compact to contiguous ungapped target DNA; trailing gap slots forced to GAP=0
-        tok_ug = torch.where(ug_valid_bt, tok_btl.gather(1, perm_bt), torch.zeros_like(tok_btl))  # (BT, L)
         pad = 3
-        tok_pad = F.pad(tok_ug, (pad, pad), value=GAP)  # (BT, L + 6)
+        if target_gap_free:
+            tok_ug = tok_btl
+            tok_pad = F.pad(tok_ug, (pad, pad), value=GAP)  # (BT, L + 6)
+        else:
+            valid_btl = tok_btl != GAP
+            if perm_bt is None or ug_valid_bt is None:
+                perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
+            tok_ug = torch.where(ug_valid_bt, tok_btl.gather(1, perm_bt), torch.zeros_like(tok_btl))  # (BT, L)
+            tok_pad = F.pad(tok_ug, (pad, pad), value=GAP)  # (BT, L + 6)
+
         # Gather the 6 strictly hollow flanking positions [-3, -2, -1, +1, +2, +3]
         flank_toks = torch.stack(
             [tok_pad[:, pad + off : pad + off + l] for off in self.OFFSETS],
             dim=-1,
         )  # (BT, L, 6)
         feats = self.embed(flank_toks).reshape(bt, l, len(self.OFFSETS) * self.emb_dim)
+        if self.use_window_comp:
+            # Strictly hollow ungapped window GC% and CpG O/E (distinguishes methylated DNA vs CpG islands; 0 center leak)
+            with torch.no_grad():
+                is_acgt = ((tok_ug >= 1) & (tok_ug <= 4)).to(torch.float32)
+                is_c = (tok_ug == 2).to(torch.float32)
+                is_g = (tok_ug == 3).to(torch.float32)
+                n_other = (is_acgt.sum(dim=1, keepdim=True) - is_acgt).clamp(min=1.0)
+                c_other = is_c.sum(dim=1, keepdim=True) - is_c
+                g_other = is_g.sum(dim=1, keepdim=True) - is_g
+                local_gc = (c_other + g_other) / n_other
+
+                pair_valid = is_acgt[:, :-1] * is_acgt[:, 1:]
+                pair_cpg = is_c[:, :-1] * is_g[:, 1:]
+                touch_valid = F.pad(pair_valid, (1, 0), value=0.0) + F.pad(pair_valid, (0, 1), value=0.0)
+                touch_cpg = F.pad(pair_cpg, (1, 0), value=0.0) + F.pad(pair_cpg, (0, 1), value=0.0)
+                n_pair_other = (pair_valid.sum(dim=1, keepdim=True) - touch_valid).clamp(min=1.0)
+                cpg_obs = (pair_cpg.sum(dim=1, keepdim=True) - touch_cpg) / n_pair_other
+                exp_cpg = ((c_other / n_other) * (g_other / n_other)).clamp(min=0.01)
+                local_cpg_oe = (cpg_obs / exp_cpg).clamp(min=0.0, max=2.5)
+                w_comp = torch.stack([local_gc, local_cpg_oe], dim=-1)  # (BT, L, 2)
+            feats = torch.cat([feats, w_comp.to(feats.dtype)], dim=-1)
         if self.stats_dim > 0:
             if target_stats is not None:
                 st = target_stats.to(device=device, dtype=feats.dtype).reshape(bt, 1, self.stats_dim)
@@ -925,9 +999,13 @@ class NeutralLocalHead(nn.Module):
                 st = torch.zeros((bt, 1, self.stats_dim), device=device, dtype=feats.dtype)
             feats = torch.cat([feats, st.expand(bt, l, self.stats_dim)], dim=-1)
 
-        logits_ug = self.net(feats) * ug_valid_bt.unsqueeze(-1).to(feats.dtype)  # (BT, L, VOCAB)
-        logits_rec = torch.zeros_like(logits_ug)
-        logits_rec.scatter_(1, perm_bt.unsqueeze(-1).expand(-1, -1, VOCAB), logits_ug)
+        if target_gap_free:
+            logits_rec = self.net(feats)
+        else:
+            assert perm_bt is not None and ug_valid_bt is not None
+            logits_ug = self.net(feats) * ug_valid_bt.unsqueeze(-1).to(feats.dtype)  # (BT, L, VOCAB)
+            logits_rec = torch.zeros_like(logits_ug)
+            logits_rec.scatter_(1, perm_bt.unsqueeze(-1).expand(-1, -1, VOCAB), logits_ug)
         return logits_rec.view(b, t, l, VOCAB).permute(0, 2, 1, 3).contiguous()  # (B, L, T, VOCAB)
 
 
@@ -972,7 +1050,7 @@ class TargetRowAttention(nn.Module):
         x_btld: torch.Tensor,  # (B*T, L, D)
         cos: torch.Tensor,
         sin: torch.Tensor,
-        key_mask: torch.Tensor,
+        key_mask: torch.Tensor | None,
         v0: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bt, l, d = x_btld.shape
@@ -1065,40 +1143,75 @@ class CladeCrossAttention(nn.Module):
     def forward(
         self,
         x_btld: torch.Tensor,            # (B, T, L, D)
-        k_blhcd: torch.Tensor,           # (B, L, h, C, dh) pre-projected & normalized
-        v_blhcd: torch.Tensor,           # (B, L, h, C, dh)
+        k_blhcd: torch.Tensor,           # (B_or_1, L, h, C, dh) pre-projected & normalized
+        v_blhcd: torch.Tensor,           # (B_or_1, L, h, C, dh)
         tc_dist: torch.Tensor,           # (B, T, C)
         tc_local: torch.Tensor,          # (B, T, C, 2)
-        tc_flank: torch.Tensor,          # (B, L, T, C, 2)
+        tc_flank: torch.Tensor,          # (B, L, T, C, 2) (pre-cast to compute_dtype)
         cross_mask_bias: torch.Tensor,   # (B, 1_or_L, 1, T, C) additive (0 or -inf)
         has_any_key: torch.Tensor,       # (B, 1_or_L, T, 1) compute_dtype (0 when all clades blocked)
         dist_scale: float = DEFAULT_DIST_SCALE,
+        *,
+        precomp_d: torch.Tensor | None = None,
+        precomp_log3: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, t, l, _ = x_btld.shape
         c = k_blhcd.shape[3]
         h = self.cross_heads
         dh = self.head_dim
+        shared_kv = (k_blhcd.shape[0] == 1 and b > 1)
 
         if self.diff_cross:
             q_raw, lam_raw, gate_raw = self.qlg_proj(x_btld).split([self.q_dim, h, self.inner_dim], dim=-1)
-            q = self.q_norm(q_raw.view(b, t, l, h, 2, dh)).permute(0, 2, 3, 4, 1, 5).reshape(b, l, h, 2 * t, dh)
-            scores = (torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale).view(b, l, h, 2, t, c)
-            bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).view(b, t, c, h, 2).permute(0, 3, 4, 1, 2)[:, None]
-            flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).view(b, l, t, c, h, 2).permute(0, 1, 4, 5, 2, 3)
-            scores = (scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype).unsqueeze(3)).reshape(b, l, h, 2 * t, c)
-            attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
-            out_pair = torch.matmul(attn, v_blhcd).view(b, l, h, 2, t, dh)
+            q_normed = self.q_norm(q_raw.view(b, t, l, h, 2, dh))  # (B, T, L, h, 2, dh)
+            bias = self.fire_bias(
+                tc_dist, extra=tc_local, dist_scale=dist_scale,
+                precomp_d=precomp_d, precomp_log3=precomp_log3,
+            ).view(b, t, c, h, 2).permute(0, 3, 4, 1, 2)[:, None]
+            flank_b = torch.matmul(
+                tc_flank.to(q_normed.dtype) if tc_flank.dtype != q_normed.dtype else tc_flank,
+                self.flank_bias_w.to(q_normed.dtype),
+            ).view(b, l, t, c, h, 2).permute(0, 1, 4, 5, 2, 3)
+            if shared_kv:
+                # Shared-KV Tensor-Core GEMM: pack B into query axis so K/V are read ONCE from HBM!
+                q_pack = q_normed.permute(2, 3, 0, 4, 1, 5).reshape(1, l, h, b * 2 * t, dh)
+                scores = (torch.matmul(q_pack, k_blhcd.transpose(-1, -2)) * self.scale).view(l, h, b, 2, t, c).permute(2, 0, 1, 3, 4, 5)
+                scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype).unsqueeze(3)
+                attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+                attn_pack = attn.permute(1, 2, 0, 3, 4, 5).reshape(1, l, h, b * 2 * t, c)
+                out_pair = torch.matmul(attn_pack, v_blhcd).view(l, h, b, 2, t, dh).permute(2, 0, 1, 3, 4, 5)
+            else:
+                q = q_normed.permute(0, 2, 3, 4, 1, 5).reshape(b, l, h, 2 * t, dh)
+                scores = (torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale).view(b, l, h, 2, t, c)
+                scores = (scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype).unsqueeze(3)).reshape(b, l, h, 2 * t, c)
+                attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+                out_pair = torch.matmul(attn, v_blhcd).view(b, l, h, 2, t, dh)
             lam = torch.sigmoid(lam_raw).permute(0, 2, 3, 1).unsqueeze(-1).to(out_pair.dtype)  # (B, L, h, T, 1)
             out = out_pair[:, :, :, 0] - lam * out_pair[:, :, :, 1]  # (B, L, h, T, dh)
         else:
             q_raw, gate_raw = self.qlg_proj(x_btld).split([self.q_dim, self.inner_dim], dim=-1)
-            q = self.q_norm(q_raw.view(b, t, l, h, dh)).permute(0, 2, 3, 1, 4)
-            bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).permute(0, 3, 1, 2)[:, None]
-            flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).permute(0, 1, 4, 2, 3)
-            scores = torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale
-            scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype)
-            attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
-            out = torch.matmul(attn, v_blhcd)
+            q_normed = self.q_norm(q_raw.view(b, t, l, h, dh))
+            bias = self.fire_bias(
+                tc_dist, extra=tc_local, dist_scale=dist_scale,
+                precomp_d=precomp_d, precomp_log3=precomp_log3,
+            ).permute(0, 3, 1, 2)[:, None]
+            flank_b = torch.matmul(
+                tc_flank.to(q_normed.dtype) if tc_flank.dtype != q_normed.dtype else tc_flank,
+                self.flank_bias_w.to(q_normed.dtype),
+            ).permute(0, 1, 4, 2, 3)
+            if shared_kv:
+                q_pack = q_normed.permute(2, 3, 0, 1, 4).reshape(1, l, h, b * t, dh)
+                scores = (torch.matmul(q_pack, k_blhcd.transpose(-1, -2)) * self.scale).view(l, h, b, t, c).permute(2, 0, 1, 3, 4)
+                scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype)
+                attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+                attn_pack = attn.permute(1, 2, 0, 3, 4).reshape(1, l, h, b * t, c)
+                out = torch.matmul(attn_pack, v_blhcd).view(l, h, b, t, dh).permute(2, 0, 1, 3, 4)
+            else:
+                q = q_normed.permute(0, 2, 3, 1, 4)
+                scores = torch.matmul(q, k_blhcd.transpose(-1, -2)) * self.scale
+                scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype)
+                attn = torch.softmax(scores.float(), dim=-1).to(v_blhcd.dtype)
+                out = torch.matmul(attn, v_blhcd)
 
         out = out.permute(0, 3, 1, 2, 4).reshape(b, t, l, self.inner_dim)
         out = out * torch.sigmoid(gate_raw)
@@ -1147,11 +1260,13 @@ class CladeAxialBlock(nn.Module):
         *,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        row_key_mask: torch.Tensor,
+        row_key_mask: torch.Tensor | None,
         cross_mask_bias: torch.Tensor,
         has_any_key: torch.Tensor,
         v0: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
+        precomp_d: torch.Tensor | None = None,
+        precomp_log3: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         b, t, l, d = x_btld.shape
         row_delta, v0_next = self.row_attn(
@@ -1172,6 +1287,8 @@ class CladeAxialBlock(nn.Module):
             cross_mask_bias=cross_mask_bias,
             has_any_key=has_any_key,
             dist_scale=dist_scale,
+            precomp_d=precomp_d,
+            precomp_log3=precomp_log3,
         )
         x_btld = x_btld + self.ffn(self.ffn_norm(x_btld))
         return x_btld, v0_next
@@ -1210,6 +1327,7 @@ class CladeAxialMSA(nn.Module):
         fire_mode: str = "log",
         use_target_gap_proj: bool = False,
         neutral_head: bool = True,
+        neutral_window_comp: bool = True,
         row_gate: bool = True,
         value_residual: bool = True,
         diff_cross: bool = True,
@@ -1236,6 +1354,7 @@ class CladeAxialMSA(nn.Module):
         self.fire_mode = str(fire_mode)
         self.use_target_gap_proj = bool(use_target_gap_proj)
         self.use_neutral_head = bool(neutral_head)
+        self.neutral_window_comp = bool(neutral_window_comp)
         self.row_gate = bool(row_gate)
         self.value_residual = bool(value_residual)
         self.diff_cross = bool(diff_cross)
@@ -1284,6 +1403,7 @@ class CladeAxialMSA(nn.Module):
                 emb_dim=24,
                 hidden=256,
                 stats_dropout=min(0.10, self.stats_dropout),
+                use_window_comp=self.neutral_window_comp,
             )
         else:
             self.neutral_head = None
@@ -1324,12 +1444,15 @@ class CladeAxialMSA(nn.Module):
         in_clade_dist: torch.Tensor,
         in_clade_min_dist: torch.Tensor | None,
         dist_scale: float,
+        *,
+        is_identity_clade: bool = False,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         """Run ``SourceLocalEncoder -> VectorizedCladePool -> CladeRowBlocks -> CladeKVBanks``."""
         src_h = self.source_encoder(source_ids)  # (B, L, N, d_src)
         src_clade, clade_present, clade_has_base = self.clade_pool(
             src_h, source_ids, clade_id, clade_onehot, in_clade_dist,
             in_clade_min_dist=in_clade_min_dist, dist_scale=dist_scale,
+            is_identity_clade=is_identity_clade,
         )  # (B, L, C, d_src), (B, C) bool, (B, L, C) bool
 
         if len(self.clade_row_blocks) > 0:
@@ -1366,17 +1489,21 @@ class CladeAxialMSA(nn.Module):
         phylo_pack: dict[str, object] | None = None,
         query_species: int | None = None,  # if set, pre-gathers exact single-query Felsenstein!
         dist_scale: float = DEFAULT_DIST_SCALE,
+        is_identity_clade: bool = False,
     ) -> dict[str, object]:
         """Precompute static source clade KVs, base summary, and Felsenstein tree messages ONCE.
 
         Reuse the returned cache across all ``3 * L = 384`` single-base target perturbations
         in an ``L x L`` Jacobian / nucleotide-dependency map or dense window VEP scan for
-        a ``3-15x`` speedup (exact bit-equivalent to calling full ``forward`` repeatedly).
+        a ``4-10x`` speedup (exact bit-equivalent to calling full ``forward`` repeatedly).
         """
         kv_stages, clade_present = self._encode_clades_and_kv(
             source_ids, clade_id, clade_onehot, in_clade_dist, in_clade_min_dist, dist_scale,
+            is_identity_clade=is_identity_clade,
         )
-        c_base_prob, c_has_obs = compute_clade_base_summary(source_ids, clade_onehot)
+        c_base_prob, c_has_obs = compute_clade_base_summary(
+            source_ids, clade_onehot, is_identity_clade=is_identity_clade,
+        )
         cached_fels = None
         if self.use_clade_evo_ctx and self.evo_ctx_version >= 3:
             if phylo_pack is None:
@@ -1384,12 +1511,8 @@ class CladeAxialMSA(nn.Module):
             if query_species is not None:
                 q_cid = clade_id[int(query_species)]
                 mask_sp = (clade_id == q_cid)
-                down_logL, down_len, down_obs = felsenstein_inside_outside(
-                    source_ids, phylo_pack, mask_species=mask_sp,
-                )
-                tsp = torch.full((source_ids.shape[0], 1), int(query_species), dtype=torch.long, device=source_ids.device)
-                cached_fels = gather_target_felsenstein(
-                    down_logL, down_len, down_obs, tsp, phylo_pack, already_leaf_masked=True,
+                cached_fels = felsenstein_single_leaf(
+                    source_ids, phylo_pack, int(query_species), mask_species=mask_sp,
                 )
             else:
                 down_logL, down_len, down_obs = felsenstein_inside_outside(source_ids, phylo_pack)
@@ -1406,6 +1529,7 @@ class CladeAxialMSA(nn.Module):
             "phylo_pack": phylo_pack,
             "dist_scale": dist_scale,
             "query_species": query_species,
+            "is_identity_clade": is_identity_clade,
             "source_ids": source_ids if (self.use_clade_evo_ctx and self.evo_ctx_version < 3) else None,
         }
 
@@ -1427,6 +1551,9 @@ class CladeAxialMSA(nn.Module):
         evo_ctx_drop_mask: torch.Tensor | None = None,  # (B,) bool: True => drop evo_ctx to uniform prior
         dist_scale: float = DEFAULT_DIST_SCALE,
         source_cache: dict[str, object] | None = None,  # optional cache from encode_source_context()
+        precomputed_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        is_identity_clade: bool = False,
+        target_gap_free: bool = False,
     ) -> torch.Tensor:
         """Return target hidden states ``(B, L, T, D)``."""
         b, l, t = target_ids.shape
@@ -1436,19 +1563,32 @@ class CladeAxialMSA(nn.Module):
 
         # 1. Target embeddings + ungapped local motif/codon conv + ungapped Multi-Scale RoPE
         tok_btl = target_ids.permute(0, 2, 1).contiguous()  # (B, T, L)
-        flat_t = tok_btl.reshape(bt, l)
-        valid_t = flat_t != GAP
-        perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
-        pos_t = torch.cumsum(valid_t.long(), dim=1)  # fixed monotonic gap pos (v3+ winner)
-        cos, sin = self.blocks[0].row_attn.rope.precompute(pos_t)
-        row_key_mask = build_row_key_mask(valid_t, legacy_eye_mask=False)
-
-        x = self.target_embed(tok_btl)  # (B, T, L, D)
-        if len(self.target_local_convs) > 0:
-            x = apply_ungapped_conv_blocks(
-                x.reshape(bt, l, self.dim), valid_t, self.target_local_convs,
-                perm=perm_bt, ug_valid=ug_valid_bt,
-            ).view(b, t, l, self.dim)
+        if target_gap_free:
+            # Gap-free fast path (e.g. multiz100way human VEP & Jacobian):
+            # skip argsort/gather/scatter AND unlock hardware FlashAttention-2 (row_key_mask=None)!
+            perm_bt, ug_valid_bt = None, None
+            pos_t = torch.arange(1, l + 1, device=device, dtype=torch.long).unsqueeze(0).expand(bt, l)
+            cos, sin = self.blocks[0].row_attn.rope.precompute(pos_t)
+            row_key_mask = None
+            x = self.target_embed(tok_btl)  # (B, T, L, D)
+            if len(self.target_local_convs) > 0:
+                x_flat = x.reshape(bt, l, self.dim)
+                for blk in self.target_local_convs:
+                    x_flat = blk(x_flat, valid_mask=None)
+                x = x_flat.view(b, t, l, self.dim)
+        else:
+            flat_t = tok_btl.reshape(bt, l)
+            valid_t = flat_t != GAP
+            perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
+            pos_t = torch.cumsum(valid_t.long(), dim=1)  # fixed monotonic gap pos (v3+ winner)
+            cos, sin = self.blocks[0].row_attn.rope.precompute(pos_t)
+            row_key_mask = build_row_key_mask(valid_t, legacy_eye_mask=False)
+            x = self.target_embed(tok_btl)  # (B, T, L, D)
+            if len(self.target_local_convs) > 0:
+                x = apply_ungapped_conv_blocks(
+                    x.reshape(bt, l, self.dim), valid_t, self.target_local_convs,
+                    perm=perm_bt, ug_valid=ug_valid_bt,
+                ).view(b, t, l, self.dim)
         if self.target_gap_proj is not None:
             is_gap = (tok_btl == GAP).to(torch.float32)
             gap_edge = torch.stack(
@@ -1463,17 +1603,17 @@ class CladeAxialMSA(nn.Module):
                 st = st * keep
             x = x + self.stats_proj(st).unsqueeze(2)
 
-        # 2. Source clade encoding + co-evolution CladeRowBlocks + 2-stage CladeKVBank (or zero-copy cache)
+        # 2. Source clade encoding + co-evolution CladeRowBlocks + 2-stage CladeKVBank (or Shared-KV cache)
         c_base_prob = None
         c_has_obs = None
-        cached_fels = None
+        cached_fels = precomputed_fels
         if source_cache is not None:
             kv_stages = source_cache["kv_stages"]  # type: ignore[assignment]
             clade_present = source_cache["clade_present"]  # type: ignore[assignment]
             c_base_prob = source_cache["c_base_prob"]  # type: ignore[assignment]
             c_has_obs = source_cache["c_has_obs"]  # type: ignore[assignment]
             cf_raw = source_cache["cached_fels"]
-            if cf_raw is not None:
+            if cf_raw is not None and cached_fels is None:
                 if isinstance(cf_raw, tuple) and len(cf_raw) == 4 and cf_raw[0] == "full":
                     _, d_ll, d_len, d_obs = cf_raw
                     if d_ll.shape[0] == 1 and b > 1:
@@ -1485,11 +1625,12 @@ class CladeAxialMSA(nn.Module):
                     cached_fels = cf_raw  # type: ignore[assignment]
             if clade_present.shape[0] == 1 and b > 1:
                 clade_present = clade_present.expand(b, -1)
-                kv_stages = [(k.expand(b, -1, -1, -1, -1), v.expand(b, -1, -1, -1, -1)) for k, v in kv_stages]
+            # Keep kv_stages at B_src=1 so CladeCrossAttention activates the Shared-KV Tensor-Core GEMM!
         else:
             assert source_ids is not None
             kv_stages, clade_present = self._encode_clades_and_kv(
                 source_ids, clade_id, clade_onehot, in_clade_dist, in_clade_min_dist, dist_scale,
+                is_identity_clade=is_identity_clade,
             )
 
         # 3. Target-to-Clade distances, gap-invariant window + ±10 bp flank homology, and evolutionary context
@@ -1499,19 +1640,20 @@ class CladeAxialMSA(nn.Module):
             target_ids, source_ids, clade_onehot, target_mask_pos=m_pos,
             perm_bt=perm_bt, ug_valid_bt=ug_valid_bt,
             c_base_prob=c_base_prob, c_has_obs=c_has_obs,
+            is_identity_clade=is_identity_clade, target_gap_free=target_gap_free,
         )  # (B, T, C, 2), (B, L, T, C, 2)
 
         target_clades = clade_id[target_species]  # (B, T)
         own_clade = F.one_hot(target_clades, num_classes=c).bool()  # (B, T, C)
         if self.evo_ctx_proj is not None:
             if self.evo_ctx_version >= 3:
-                if phylo_pack is None:
+                if phylo_pack is None and cached_fels is None:
                     raise ValueError("evo_ctx_version=3 requires phylo_pack (pass tree_nwk_path or pairwise to pack_clade_tensors)")
                 evo_ctx = build_felsenstein_evo_ctx(
                     target_ids,
                     source_ids,
                     target_species,
-                    phylo_pack,
+                    phylo_pack,  # type: ignore[arg-type]
                     target_mask_pos=m_pos,
                     clade_id=clade_id,
                     msa_drop_mask=msa_drop_mask,
@@ -1519,6 +1661,7 @@ class CladeAxialMSA(nn.Module):
                     perm_bt=perm_bt,
                     ug_valid_bt=ug_valid_bt,
                     cached_fels=cached_fels,
+                    target_gap_free=target_gap_free,
                 )  # (B, T, L, 13)
             else:
                 src_for_evo = source_ids
@@ -1542,6 +1685,7 @@ class CladeAxialMSA(nn.Module):
                     perm_bt=perm_bt,
                     ug_valid_bt=ug_valid_bt,
                     version=self.evo_ctx_version,
+                    target_gap_free=target_gap_free,
                 )  # (B, T, L, 9 or 17)
             x = x + self.evo_ctx_proj(evo_ctx.to(x.dtype))
 
@@ -1586,6 +1730,14 @@ class CladeAxialMSA(nn.Module):
         )  # (B, 1_or_L, 1, T, C)
         has_any_key = has_any_bool.to(compute_dtype)
 
+        # Hoist repeated layer-invariant casts and FIRE fixed log1p basis out of the 8-layer loop
+        tc_flank_d = tc_flank.to(compute_dtype)
+        precomp_d = (tc_dist.float() / float(dist_scale)).clamp(min=0.0)
+        precomp_log3 = (
+            torch.stack([torch.log1p(0.5 * precomp_d), torch.log1p(2.0 * precomp_d), torch.log1p(10.0 * precomp_d)], dim=-1)
+            if self.fire_mode == "log" else None
+        )
+
         mid_layer = max(1, self.layers // 2)
         v0 = None
         for idx, blk in enumerate(self.blocks):
@@ -1596,7 +1748,7 @@ class CladeAxialMSA(nn.Module):
                 v_st,
                 tc_dist,
                 tc_local,
-                tc_flank,
+                tc_flank_d,
                 cos=cos,
                 sin=sin,
                 row_key_mask=row_key_mask,
@@ -1604,6 +1756,8 @@ class CladeAxialMSA(nn.Module):
                 has_any_key=has_any_key,
                 v0=v0,
                 dist_scale=dist_scale,
+                precomp_d=precomp_d,
+                precomp_log3=precomp_log3,
             )
         return x.permute(0, 2, 1, 3).contiguous()  # (B, L, T, D)
 
@@ -1619,10 +1773,11 @@ class CladeAxialMSA(nn.Module):
         query_pos: torch.Tensor | None = None,
         query_target: int = 0,
         return_neutral: bool = False,
+        target_gap_free: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Fast target-only forward reusing ``encode_source_context()`` for Jacobian / dense scans."""
         cached_q = source_cache.get("query_species")
-        if cached_q is not None and (target_species != int(cached_q)).any():  # type: ignore[arg-type]
+        if cached_q is not None and (not torch.compiler.is_compiling()) and (target_species != int(cached_q)).any():  # type: ignore[arg-type]
             raise ValueError(
                 f"source_cache was precomputed for query_species={cached_q}, "
                 f"got mismatched target_species={target_species.unique().tolist()}"
@@ -1644,6 +1799,8 @@ class CladeAxialMSA(nn.Module):
             query_target=query_target,
             return_neutral=return_neutral,
             source_cache=source_cache,
+            is_identity_clade=bool(source_cache.get("is_identity_clade", False)),
+            target_gap_free=target_gap_free,
         )
 
     def forward_neutral(
@@ -1654,11 +1811,12 @@ class CladeAxialMSA(nn.Module):
         mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | None = None,
         query_target: int = 0,
+        target_gap_free: bool = False,
     ) -> torch.Tensor:
         """Compute hollow 7-mer neutral mutability logits (single lightweight pass, 0 leak)."""
         if self.neutral_head is None:
             raise RuntimeError("This checkpoint was built without neutral_head=True")
-        logits = self.neutral_head(seq_ids, target_stats=target_stats)  # (B, L, T, VOCAB)
+        logits = self.neutral_head(seq_ids, target_stats=target_stats, target_gap_free=target_gap_free)  # (B, L, T, VOCAB)
         if mask_sel is not None:
             return logits[mask_sel]
         if query_pos is not None:
@@ -1690,6 +1848,9 @@ class CladeAxialMSA(nn.Module):
         neutral_seq_ids: torch.Tensor | None = None,
         neutral_mask_sel: torch.Tensor | None = None,
         source_cache: dict[str, object] | None = None,
+        precomputed_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        is_identity_clade: bool = False,
+        target_gap_free: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         h = self.forward_hidden(
             target_ids,
@@ -1707,6 +1868,9 @@ class CladeAxialMSA(nn.Module):
             evo_ctx_drop_mask=evo_ctx_drop_mask,
             dist_scale=dist_scale,
             source_cache=source_cache,
+            precomputed_fels=precomputed_fels,
+            is_identity_clade=is_identity_clade,
+            target_gap_free=target_gap_free,
         )
         if mask_sel is not None:
             main_logits = self.head(self.norm(h[mask_sel]))
@@ -1727,6 +1891,7 @@ class CladeAxialMSA(nn.Module):
             mask_sel=neutral_mask_sel,
             query_pos=None if neutral_mask_sel is not None else query_pos,
             query_target=query_target,
+            target_gap_free=target_gap_free,
         )
         return main_logits, n_logits
 
@@ -1769,6 +1934,7 @@ def load_clade_axial(
         fire_mode=str(cfg.get("fire_mode", "linear_log")),
         use_target_gap_proj=bool(cfg.get("use_target_gap_proj", True)),
         neutral_head=bool(cfg.get("neutral_head", False)),
+        neutral_window_comp=bool(cfg.get("neutral_window_comp", False)),
         row_gate=bool(cfg.get("row_gate", True)),
         value_residual=bool(cfg.get("value_residual", True)),
         diff_cross=bool(cfg.get("diff_cross", True)),

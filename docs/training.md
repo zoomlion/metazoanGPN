@@ -21,7 +21,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src .venv/bin/torchrun --standalone --np
   --out checkpoints/amniota50_phylo_axial \
   --batch 32 \
   --grad-accum 2 \
-  --steps 30000 \
+  --steps 40000 \
   --lr 2.5e-4 \
   --schedule wsd \
   --warmup 2000 \
@@ -29,8 +29,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src .venv/bin/torchrun --standalone --np
 ```
 
 - **Total training data**: `4,756,494` windows across 4 clean tracks (`exon160`, `cne160`, `prom5utr`, `utr3`; drops sparse `theria160`).
-- **Effective batch**: `32 × 2 × 4 = 256` windows/step (`30,000 × 256 = 7.68M` windows ≈ **`1.61` total epochs**: `exon160 1.31 ep`, `cne160 1.97 ep`, `prom5utr 3.66 ep`, `utr3 3.05 ep`).
-- **Estimated time (`4 × RTX 3090`, `--compile`)**: `~3.8 – 4.8 hours`.
+- **Effective batch**: `32 × 2 × 4 = 256` windows/step (`40,000 × 256 = 10.24M` windows ≈ **`2.15` total epochs**: `exon160 1.75 ep`, `cne160 2.63 ep`, `prom5utr 4.88 ep`, `utr3 4.07 ep`).
+- **Estimated time (`4 × RTX 3090`, `--compile`)**: `~6.9 – 7.4 hours` (`~415 win/s` total; `~15.44 GB` peak VRAM).
 - **Peak VRAM (`B=32, T=8, N=50 -> C=50`)**: `~19.65 GB` / 24 GB (eager); `--compile` reduces kernel overhead further.
 - **Note on `--revcomp-prob`**: `Amniota50_*` window stores have `"single_strand": false` (already double-stranded), so keep the default `--revcomp-prob 0.0`. Set `--revcomp-prob 0.5` only for single-strand stores.
 
@@ -99,8 +99,10 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 | Flag | Default | Notes |
 |---|---|---|
 | `--neutral-head` / `--no-neutral-head` | `True` | Hollow `[-3,-2,-1,+1,+2,+3]` ungapped 7-mer mutability head (0% center leak). |
-| `--neutral-entropy-min` | `0.55` | Minimum clade-balanced normalized Shannon entropy (`>0.50` excludes 2-fold coding sites). |
-| `--neutral-min-clades` | `8` | Minimum observed clades in a column for neutral supervision. |
+| `--neutral-window-comp` / `--no-neutral-window-comp` | `True` | Appends 2-dim hollow window `GC%` & `CpG O/E` (distinguishes methylated DNA vs CpG islands). |
+| `--neutral-entropy-min` | `0.45` | Minimum hollow `±flank` clade-balanced Shannon entropy (`0` radius falls back to center col). |
+| `--neutral-min-clades` | `4` | Minimum observed clades per column for neutral supervision. |
+| `--neutral-flank-radius` | `6` | Hollow flanking window radius (`±6 bp`, strictly excludes center col to prevent CpG ascertainment bias). |
 | `--neutral-loss-weight` | `1.0` | Loss multiplier (gradients are 100% disjoint from main backbone). |
 
 ### Masking & Regularization
@@ -121,10 +123,10 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--col-weight` / `--no-col-weight` | `True` | Clade-balanced conservation weighting computed on unmasked full MSA. |
-| `--col-exp` | `1.5` | Exponent on `(1 - ent_clade)`. |
-| `--col-floor` | `0.35` | Minimum column loss weight floor. |
-| `--col-cov-k` | `4.0` | Coverage confidence smoothing constant `c_eff / (c_eff + k)`. |
+| `--col-weight` / `--no-col-weight` | `True` | Unbiased outgroup-only conservation weighting (excludes target's own clade -> 0.0 Bayes LLR bias). |
+| `--col-exp` | `1.0` | Exponent on `(1 - ent_out)`. |
+| `--col-floor` | `1.5` | Flattened weight floor (`~1.47×` conserved:neutral ratio on pre-enriched functional tracks). |
+| `--col-cov-k` | `4.0` | Coverage confidence smoothing constant `out_ceff / (out_ceff + k)`. |
 
 ### Optimization, Logging & Checkpointing
 

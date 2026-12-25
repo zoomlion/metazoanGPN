@@ -37,6 +37,7 @@ from metazoangpn.models.clade_axial import (
     load_clade_axial,
     pack_clade_tensors,
 )
+from metazoangpn.phylo.felsenstein import felsenstein_revcomp_pair
 
 COMP_LUT = np.array([0, 4, 3, 2, 1, 5], dtype=np.int64)
 BASE_TO_ID = {"A": 1, "C": 2, "G": 3, "T": 4}
@@ -267,6 +268,13 @@ def main() -> None:
                 tgt_st = st_t.unsqueeze(0).expand(2 * bs_eff, -1, -1) if st_t is not None else None
                 tgt_mpos = (tgt_ids == MASK_ID)
                 evo_drop_t = torch.ones((2 * bs_eff,), dtype=torch.bool, device=device) if args.drop_evo_ctx else None
+                # Exact K80 revcomp symmetry: compute single-leaf Felsenstein ONCE on forward strand!
+                fels_pair = None
+                if model.use_clade_evo_ctx and model.evo_ctx_version >= 3 and ct.get("phylo_pack") is not None and not args.drop_evo_ctx:
+                    c0_mask = (ct["clade_id"] == ct["clade_id"][0])
+                    fels_pair = felsenstein_revcomp_pair(tok, ct["phylo_pack"], 0, mask_species=c0_mask)
+                tgt_gap_free = bool((bs_eff == bs) and (raw[:, :, 0] != GAP).all())
+                is_id_c = bool(ct.get("is_identity_clade", False))
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     out_v6 = model(
                         tgt_ids,
@@ -285,6 +293,9 @@ def main() -> None:
                         query_pos=qpos_base,
                         query_target=0,
                         return_neutral=has_neutral,
+                        precomputed_fels=fels_pair,
+                        is_identity_clade=is_id_c,
+                        target_gap_free=tgt_gap_free,
                     )
                     if has_neutral:
                         lg_t, lg_neut_t = out_v6
@@ -309,6 +320,8 @@ def main() -> None:
                             dist_scale=dist_scale,
                             query_pos=qpos_base,
                             query_target=0,
+                            is_identity_clade=is_id_c,
+                            target_gap_free=tgt_gap_free,
                         ).float().cpu().numpy()
                         a = float(args.seq_blend)
                         lg = (1.0 - a) * lg + a * lg_n1

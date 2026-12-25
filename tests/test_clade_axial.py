@@ -484,16 +484,21 @@ def test_v61_evo_ctx_17dim_branch_weighting_and_absolute_depth():
 
 def test_v61_neutral_local_head_zero_leak_locality_gap_invariance_and_disjoint_grads():
     """Verify NeutralLocalHead guarantees:
-    1) Exact 0.0 center-base leakage (even on unmasked DNA);
-    2) Strict hollow +-3 bp receptive field (|offset| >= 4 gives exact 0.0 diff; |offset| <= 3 > 0);
+    1) Exact 0.0 center-base leakage (even on unmasked DNA, WITH AND WITHOUT window GC/CpG-O/E);
+    2) Strict hollow +-3 bp receptive field when neutral_window_comp=False, and window-composition sensitivity when True;
     3) Exact 48-col MSA gap-insertion invariance;
     4) 100% disjoint parameters -> neutral loss produces zero/None grads on main backbone and vice versa.
     """
     torch.manual_seed(31)
-    model = CladeAxialMSA(
-        dim=64, heads=4, layers=2, ffn=128, d_src=32, src_conv_blocks=3, tgt_conv_blocks=2,
+    model_local = CladeAxialMSA(
+        dim=64, heads=4, layers=2, ffn=128, d_src=32, src_conv_blocks=1, tgt_conv_blocks=1,
         pool_heads=2, stats_dim=8, evo_ctx_version=2, fire_mode="log",
-        use_target_gap_proj=False, neutral_head=True,
+        use_target_gap_proj=False, neutral_head=True, neutral_window_comp=False,
+    ).eval()
+    model = CladeAxialMSA(
+        dim=64, heads=4, layers=2, ffn=128, d_src=32, src_conv_blocks=1, tgt_conv_blocks=1,
+        pool_heads=2, stats_dim=8, evo_ctx_version=2, fire_mode="log",
+        use_target_gap_proj=False, neutral_head=True, neutral_window_comp=True,
     ).eval()
 
     b, l_ug, l_msa = 2, 64, 112
@@ -503,24 +508,27 @@ def test_v61_neutral_local_head_zero_leak_locality_gap_invariance_and_disjoint_g
 
     with torch.no_grad():
         base_out = model.forward_neutral(seq, target_stats=st)
+        base_loc = model_local.forward_neutral(seq, target_stats=st)
 
-        # 1. Flip center base -> exact 0.0 diff at pos
+        # 1. Flip center base -> exact 0.0 diff at pos (BOTH with and without hollow window GC/CpG O/E!)
         seq_center = seq.clone()
         seq_center[:, pos, 0] = (seq_center[:, pos, 0] % 4) + 1
         assert float((base_out[:, pos] - model.forward_neutral(seq_center, target_stats=st)[:, pos]).abs().max()) == 0.0
+        assert float((base_loc[:, pos] - model_local.forward_neutral(seq_center, target_stats=st)[:, pos]).abs().max()) == 0.0
 
-        # 2. Flip bases strictly outside +-3 bp -> exact 0.0 diff at pos
+        # 2. Flip bases strictly outside +-3 bp -> exact 0.0 diff for pure 7-mer; >0 for window-comp head
         seq_far = seq.clone()
-        seq_far[:, : pos - 3, 0] = (seq_far[:, : pos - 3, 0] % 4) + 1
-        seq_far[:, pos + 4 :, 0] = (seq_far[:, pos + 4 :, 0] % 4) + 1
-        assert float((base_out[:, pos] - model.forward_neutral(seq_far, target_stats=st)[:, pos]).abs().max()) == 0.0
+        seq_far[:, : pos - 3, 0] = 2  # rich GC outside +-3
+        seq_far[:, pos + 4 :, 0] = 3
+        assert float((base_loc[:, pos] - model_local.forward_neutral(seq_far, target_stats=st)[:, pos]).abs().max()) == 0.0
+        assert float((base_out[:, pos] - model.forward_neutral(seq_far, target_stats=st)[:, pos]).abs().max()) > 1e-4
 
         # Flip base at +1 bp (e.g. CpG neighbor!) -> MUST change output
         seq_nbr = seq.clone()
         seq_nbr[:, pos + 1, 0] = (seq_nbr[:, pos + 1, 0] % 4) + 1
         assert float((base_out[:, pos] - model.forward_neutral(seq_nbr, target_stats=st)[:, pos]).abs().max()) > 1e-4
 
-        # 3. 48-col MSA gap insertion invariance
+        # 3. 48-col MSA gap insertion invariance (including hollow window GC/CpG O/E!)
         keep = torch.sort(torch.randperm(l_msa)[:l_ug]).values
         seq_msa = torch.full((b, l_msa, 1), GAP, dtype=torch.long)
         seq_msa[:, keep, :] = seq
@@ -862,6 +870,148 @@ def test_felsenstein_zero_branch_len_and_root_lca_warning():
     bad_cid = np.array([0, 1, 2, 0], dtype=np.int64)
     with pytest.warns(UserWarning, match="LCA == root_id"):
         build_phylo_tree(4, bad_cid, pairwise=pw_split)
+
+
+def test_speed_fast_paths_exact_equivalence():
+    """Verify every zero-loss performance optimization is bit-equivalent (<1e-5) to general path:
+    1) felsenstein_single_leaf, felsenstein_revcomp_pair, and felsenstein_for_targets vs full Inside-Outside;
+    2) is_identity_clade=True fast-path (C==N) vs general pooling + backward grad finiteness;
+    3) target_gap_free=True FlashAttention/skip-argsort fast-path vs general path (main + neutral);
+    4) Shared-KV Tensor-Core GEMM (both diff_cross=True and diff_cross=False).
+    """
+    from metazoangpn.phylo.felsenstein import (
+        build_phylo_tree,
+        felsenstein_for_targets,
+        felsenstein_inside_outside,
+        felsenstein_revcomp_pair,
+        felsenstein_single_leaf,
+        gather_target_felsenstein,
+        pack_phylo_tree,
+    )
+
+    torch.manual_seed(77)
+    rng = np.random.default_rng(77)
+    pw = _make_clustered_tree([1, 1, 1, 1, 1, 1, 1, 1], intra=0.0, inter=0.80)
+    jit = rng.uniform(0.0, 0.25, size=pw.shape)
+    pw = (pw + 0.5 * (jit + jit.T)).astype(np.float32)
+    np.fill_diagonal(pw, 0.0)
+    cs = build_clade_structure(pw, clade_thres=0.05, auto_ratio=0.0)
+    assert cs.n_clades == 8
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    assert ct["is_identity_clade"] is True
+    pk = ct["phylo_pack"]
+
+    b, l, n = 3, 24, 8
+    src = torch.randint(0, 5, (b, l, n))
+    src[:, :, 0] = torch.randint(1, 5, (b, l))  # gap-free target species 0
+
+    # 1. Felsenstein single-leaf + revcomp pair + multi-target fast paths vs full Inside-Outside
+    d_ll, d_ln, d_ob = felsenstein_inside_outside(src, pk)
+    tsp_m = torch.tensor([[0, 2, 5], [1, 3, 7], [4, 6, 0]], dtype=torch.long)
+    g_ll, g_ln, g_ob = gather_target_felsenstein(d_ll, d_ln, d_ob, tsp_m, pk)
+    f_ll, f_ln, f_ob = felsenstein_for_targets(src, tsp_m, pk)
+    assert float((g_ll - f_ll).abs().max()) < 1e-5
+    assert float((g_ln - f_ln).abs().max()) < 1e-5
+    assert torch.equal(g_ob, f_ob)
+
+    m_c0 = (ct["clade_id"] == ct["clade_id"][0])
+    d_ll0, d_ln0, d_ob0 = felsenstein_inside_outside(src, pk, mask_species=m_c0)
+    t0 = torch.zeros((b, 1), dtype=torch.long)
+    g0 = gather_target_felsenstein(d_ll0, d_ln0, d_ob0, t0, pk, already_leaf_masked=True)
+    s0 = felsenstein_single_leaf(src, pk, 0, mask_species=m_c0)
+    assert float((g0[0] - s0[0]).abs().max()) < 1e-5
+    assert float((g0[1] - s0[1]).abs().max()) < 1e-5
+    assert torch.equal(g0[2], s0[2])
+
+    comp = torch.tensor([0, 4, 3, 2, 1, 5], dtype=torch.long)
+    src_both = torch.cat([src, comp[src.flip(1)]], dim=0)
+    s_both_ref = felsenstein_single_leaf(src_both, pk, 0, mask_species=m_c0)
+    s_both_fast = felsenstein_revcomp_pair(src, pk, 0, mask_species=m_c0)
+    assert float((s_both_ref[0] - s_both_fast[0]).abs().max()) < 1e-5
+    assert float((s_both_ref[1] - s_both_fast[1]).abs().max()) < 1e-5
+    assert torch.equal(s_both_ref[2], s_both_fast[2])
+
+    # 2 & 3. is_identity_clade=True AND target_gap_free=True exact equivalence + Shared-KV diff_cross=False
+    for diff_cross in (True, False):
+        model = CladeAxialMSA(
+            dim=64, heads=4, layers=2, ffn=128, d_src=32, src_conv_blocks=1,
+            tgt_conv_blocks=1, clade_row_layers=1, pool_heads=2, stats_dim=6,
+            evo_ctx_version=3, neutral_head=True, diff_cross=diff_cross,
+        ).eval()
+        tgt = src[:, :, 0:1].clone()
+        tgt[:, 12, 0] = MASK_ID
+        st = torch.randn(b, 1, 6)
+        with torch.no_grad():
+            o_ref, n_ref = model(
+                tgt, src, t0, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=pk, target_mask_pos=(tgt == MASK_ID),
+                target_stats=st, return_neutral=True, is_identity_clade=False, target_gap_free=False,
+            )
+            o_fast, n_fast = model(
+                tgt, src, t0, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=pk, target_mask_pos=(tgt == MASK_ID),
+                target_stats=st, return_neutral=True, is_identity_clade=True, target_gap_free=True,
+            )
+        assert float((o_ref - o_fast).abs().max()) < 1e-5
+        assert float((n_ref - n_fast).abs().max()) < 1e-5
+
+        # Shared-KV Tensor-Core GEMM cache path vs full forward
+        src_1 = src[0:1]
+        tgt_m = src_1[:, :, 0:1].expand(6, l, 1).clone()
+        for k in range(6):
+            tgt_m[k, k + 2, 0] = (int(src_1[0, k + 2, 0].item()) % 4) + 1
+        st_m = st[0:1].expand(6, 1, 6)
+        t0_m = torch.zeros((6, 1), dtype=torch.long)
+        with torch.no_grad():
+            cache = model.encode_source_context(
+                src_1, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=pk, query_species=0, is_identity_clade=True,
+            )
+            o_c = model.forward_with_source_cache(tgt_m, t0_m, cache, target_stats=st_m, target_gap_free=True)
+            o_f = model(
+                tgt_m, src_1.expand(6, l, n), t0_m, ct["clade_id"], ct["clade_onehot"],
+                ct["in_clade_dist"], ct["clade_dist"], in_clade_min_dist=ct["in_clade_min_dist"],
+                phylo_pack=pk, target_stats=st_m,
+            )
+        assert float((o_c - o_f).abs().max()) < 1e-5
+
+    # Verify DDP gradient safety on is_identity_clade=True in training mode
+    model.train()
+    o_tr, n_tr = model(
+        tgt, src, t0, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=pk, target_mask_pos=(tgt == MASK_ID),
+        target_stats=st, return_neutral=True, is_identity_clade=True,
+    )
+    (o_tr.pow(2).mean() + n_tr.pow(2).mean()).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_unbiased_outgroup_col_weight_and_hollow_flank_neutral_mask():
+    """Verify:
+    1) Unbiased outgroup col_weight is 0.0-sensitive to flipping the target species' own base y;
+    2) Hollow-flank neutral_mask is 0.0-sensitive to the center column's own entropy (zero CpG ascertainment bias).
+    """
+    torch.manual_seed(91)
+    pw = _make_clustered_tree([2, 2, 2, 2, 2, 2], intra=0.04, inter=0.80)
+    cs = build_clade_structure(pw, clade_thres=0.05, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    tok = torch.ones((2, 40, 12), dtype=torch.long)  # all A
+    # Make flanks [10..26] variable, keep center 18 conserved to test hollow flank!
+    tok[:, 10:27, :] = torch.randint(1, 5, (2, 17, 12))
+    tok[:, 18, :] = 1  # center col 18 has H=0, but flanks have high H!
+
+    torch.manual_seed(123)
+    mb_a = make_clade_mlm_batch(tok, ct["clade_id"], ct["clade_onehot"], num_targets=4, mlm_prob=0.50, span_prob=0.0)
+    # Flip target 0's clade bases ONLY at col 18 (not in other targets' clades)
+    tok_b = tok.clone()
+    c0_sp = torch.nonzero(ct["clade_id"] == ct["clade_id"][mb_a["target_species"][0, 0]], as_tuple=False).flatten()
+    tok_b[0, 18, c0_sp] = 3
+    torch.manual_seed(123)
+    mb_b = make_clade_mlm_batch(tok_b, ct["clade_id"], ct["clade_onehot"], num_targets=4, mlm_prob=0.50, span_prob=0.0)
+    # Target 0's col_weight at col 18 MUST be bit-exact identical (zero dependence on own clade's label y!)
+    assert float((mb_a["weight"][0, 18, 0] - mb_b["weight"][0, 18, 0]).abs()) == 0.0
+    # Center col 18 (H=0) inside neutral flanks MUST still be eligible for hollow-flank neutral_mask!
+    assert mb_a["neutral_mask"][:, 18, :].any()
 
 
 

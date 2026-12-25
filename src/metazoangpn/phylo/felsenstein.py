@@ -495,24 +495,161 @@ def pack_phylo_tree(
     P_lca = k80_transition_matrix(lca_d_scaled[:, None] * rates_np[None, :], kappa=tree.kappa).astype(np.float32)
 
     level_pack = []
+    levels_fused = []
     for lv in tree.levels:
         u_t = torch.from_numpy(lv).to(device=device, dtype=torch.long)
         l_t = torch.from_numpy(tree.left_child[lv]).to(device=device, dtype=torch.long)
         r_t = torch.from_numpy(tree.right_child[lv]).to(device=device, dtype=torch.long)
         level_pack.append((u_t, l_t, r_t))
+        levels_fused.append((u_t, l_t, r_t, torch.cat([l_t, r_t], dim=0)))
 
+    # Precompute root -> leaf paths (child, sibling) for O(height) single-leaf VEP downward pass
+    root_to_leaf_paths: list[list[tuple[int, int]]] = []
+    for s in range(tree.n_species):
+        steps: list[tuple[int, int]] = []
+        cur = s
+        while int(tree.parent[cur]) >= 0:
+            par = int(tree.parent[cur])
+            lc, rc = int(tree.left_child[par]), int(tree.right_child[par])
+            sib = rc if lc == cur else lc
+            steps.append((cur, sib))
+            cur = par
+        steps.reverse()
+        root_to_leaf_paths.append(steps)
+
+    P_edge_t = torch.from_numpy(P_edge).to(device)
     return {
         "n_species": tree.n_species,
         "m_nodes": tree.m_nodes,
         "root_id": tree.root_id,
         "n_rates": len(tree.rates),
         "levels": level_pack,
+        "levels_fused": levels_fused,
+        "root_to_leaf_paths": root_to_leaf_paths,
         "branch_len": torch.from_numpy(bl_scaled.astype(np.float32)).to(device),
-        "P_edge": torch.from_numpy(P_edge).to(device),  # (M, K, 4, 4)
+        "P_edge": P_edge_t,  # (M, K, 4, 4)
+        "P_edge_T": P_edge_t.transpose(-1, -2).contiguous(),  # (M, K, 4, 4) for fast matmul
         "target_excl_node": torch.from_numpy(tree.target_excl_node).to(device=device, dtype=torch.long),
         "target_lca_dist": torch.from_numpy(lca_d_scaled.astype(np.float32)).to(device),
         "P_lca": torch.from_numpy(P_lca).to(device),  # (N, K, 4, 4)
+        "P_lca_T": torch.from_numpy(P_lca).to(device).transpose(-1, -2).contiguous(),
     }
+
+
+@torch.no_grad()
+def _felsenstein_upward(
+    source_ids: torch.Tensor,          # (B, L, N)
+    phylo_pack: dict[str, object],
+    *,
+    mask_species: torch.Tensor | None = None,
+    msa_drop_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Contiguous node-first ``(M, K, B*L, 4)`` upward (Inside) pass with fused child matmul."""
+    b, l, n = source_ids.shape
+    bl_sz = b * l
+    device = source_ids.device
+    m_nodes = int(phylo_pack["m_nodes"])
+    k_rates = int(phylo_pack["n_rates"])
+    levels_fused = phylo_pack["levels_fused"]
+    bl = phylo_pack["branch_len"]  # (M,)
+    P_T = phylo_pack["P_edge_T"]   # (M, K, 4, 4)
+
+    obs_leaf = (source_ids >= 1) & (source_ids <= 4)  # (B, L, N)
+    if mask_species is not None:
+        ms = mask_species.to(device=device, dtype=torch.bool)
+        if ms.ndim == 1:
+            obs_leaf = obs_leaf & (~ms[None, None, :])
+        else:
+            obs_leaf = obs_leaf & (~ms[:, None, :])
+    if msa_drop_mask is not None:
+        obs_leaf = obs_leaf & (~msa_drop_mask.to(device=device, dtype=torch.bool))[:, None, None]
+
+    s_nbl = source_ids.reshape(bl_sz, n).T.contiguous()  # (N, BL)
+    obs_n = obs_leaf.reshape(bl_sz, n).T.contiguous()    # (N, BL)
+
+    up = torch.ones((m_nodes, k_rates, bl_sz, 4), dtype=torch.float32, device=device)
+    up_ls = torch.zeros((m_nodes, k_rates, bl_sz), dtype=torch.float32, device=device)
+    up_obs = torch.zeros((m_nodes, bl_sz), dtype=torch.bool, device=device)
+    up_len = torch.zeros((m_nodes, bl_sz), dtype=torch.float32, device=device)
+
+    leaf_oh = torch.nn.functional.one_hot(s_nbl.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32)  # (N, BL, 4)
+    leaf_lik = torch.where(obs_n.unsqueeze(-1), leaf_oh, torch.ones_like(leaf_oh))
+    up[:n] = leaf_lik.unsqueeze(1).expand(n, k_rates, bl_sz, 4)
+    up_obs[:n] = obs_n
+
+    up_msg = torch.ones((m_nodes, k_rates, bl_sz, 4), dtype=torch.float32, device=device)
+    for u_t, l_t, r_t, lr_t in levels_fused:
+        nl = l_t.numel()
+        m_lr = torch.matmul(up[lr_t], P_T[lr_t])  # (2*nl, K, BL, 4)
+        up_msg[lr_t] = m_lr
+        prod = m_lr[:nl] * m_lr[nl:]
+        mx = prod.amax(dim=-1, keepdim=True).clamp(min=1e-30)
+        up[u_t] = prod / mx
+        up_ls[u_t] = up_ls[l_t] + up_ls[r_t] + torch.log(mx.squeeze(-1))
+
+        obs_l = up_obs[l_t]
+        obs_r = up_obs[r_t]
+        up_obs[u_t] = obs_l | obs_r
+        up_len[u_t] = (
+            up_len[l_t] + obs_l.to(torch.float32) * bl[l_t][:, None]
+            + up_len[r_t] + obs_r.to(torch.float32) * bl[r_t][:, None]
+        )
+    return up_msg, up_ls, up_obs, up_len
+
+
+@torch.no_grad()
+def _felsenstein_downward_all(
+    up_msg: torch.Tensor,
+    up_ls: torch.Tensor,
+    up_obs: torch.Tensor,
+    up_len: torch.Tensor,
+    phylo_pack: dict[str, object],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Contiguous node-first ``(M, K, BL, 4)`` full downward (Outside) pass."""
+    m_nodes, k_rates, bl_sz, _ = up_msg.shape
+    device = up_msg.device
+    levels_fused = phylo_pack["levels_fused"]
+    bl = phylo_pack["branch_len"]
+    P_T = phylo_pack["P_edge_T"]
+
+    down = torch.ones((m_nodes, k_rates, bl_sz, 4), dtype=torch.float32, device=device)
+    down_ls = torch.zeros((m_nodes, k_rates, bl_sz), dtype=torch.float32, device=device)
+    down_obs = torch.zeros((m_nodes, bl_sz), dtype=torch.bool, device=device)
+    down_len = torch.zeros((m_nodes, bl_sz), dtype=torch.float32, device=device)
+
+    for u_t, l_t, r_t, lr_t in reversed(levels_fused):
+        nl = l_t.numel()
+        d_u = down[u_t]
+        d_ls_u = down_ls[u_t]
+        d_obs_u = down_obs[u_t]
+        d_len_u = down_len[u_t]
+
+        in_lr = torch.cat([d_u * up_msg[r_t], d_u * up_msg[l_t]], dim=0)  # (2*nl, K, BL, 4)
+        mx_lr = in_lr.amax(dim=-1, keepdim=True).clamp(min=1e-30)
+        down[lr_t] = torch.matmul(in_lr / mx_lr, P_T[lr_t])
+        log_mx = torch.log(mx_lr.squeeze(-1))
+        down_ls[l_t] = d_ls_u + up_ls[r_t] + log_mx[:nl]
+        down_ls[r_t] = d_ls_u + up_ls[l_t] + log_mx[nl:]
+
+        obs_r = up_obs[r_t]
+        obs_l = up_obs[l_t]
+        out_l = d_obs_u | obs_r
+        out_r = d_obs_u | obs_l
+        down_obs[l_t] = out_l
+        down_obs[r_t] = out_r
+        down_len[l_t] = (
+            d_len_u
+            + up_len[r_t] + obs_r.to(torch.float32) * bl[r_t][:, None]
+            + out_l.to(torch.float32) * bl[l_t][:, None]
+        )
+        down_len[r_t] = (
+            d_len_u
+            + up_len[l_t] + obs_l.to(torch.float32) * bl[l_t][:, None]
+            + out_r.to(torch.float32) * bl[r_t][:, None]
+        )
+
+    down_logL = torch.log(down.clamp(min=1e-30)) + down_ls.unsqueeze(-1)
+    return down_logL, down_len, down_obs
 
 
 @torch.no_grad()
@@ -535,110 +672,180 @@ def felsenstein_inside_outside(
     device = source_ids.device
     m_nodes = int(phylo_pack["m_nodes"])
     k_rates = int(phylo_pack["n_rates"])
-    levels = phylo_pack["levels"]  # list of (u_t, l_t, r_t)
 
-    if n <= 1 or len(levels) == 0:
+    if n <= 1 or len(phylo_pack["levels"]) == 0:
         return (
             torch.zeros((b, l, m_nodes, k_rates, 4), dtype=torch.float32, device=device),
             torch.zeros((b, l, m_nodes), dtype=torch.float32, device=device),
             torch.zeros((b, l, m_nodes), dtype=torch.bool, device=device),
         )
 
-    bl = phylo_pack["branch_len"]  # (M,)
-    P_edge = phylo_pack["P_edge"]  # (M, K, 4, 4)
-
-    # Observed ACGT leaves (strictly mask window-absent/GAP/MASK and optional masked species)
-    obs_leaf = (source_ids >= 1) & (source_ids <= 4)  # (B, L, N)
-    if mask_species is not None:
-        ms = mask_species.to(device=device, dtype=torch.bool)
-        if ms.ndim == 1:
-            obs_leaf = obs_leaf & (~ms[None, None, :])
-        else:
-            obs_leaf = obs_leaf & (~ms[:, None, :])
-    if msa_drop_mask is not None:
-        obs_leaf = obs_leaf & (~msa_drop_mask.to(device=device, dtype=torch.bool))[:, None, None]
-
-    # Allocate node buffers (float32 for exact log-likelihood dynamic range, inside no_grad)
     with torch.amp.autocast(device.type, enabled=False):
-        up = torch.ones((b, l, m_nodes, k_rates, 4), dtype=torch.float32, device=device)
-        up_ls = torch.zeros((b, l, m_nodes, k_rates), dtype=torch.float32, device=device)
-        up_obs = torch.zeros((b, l, m_nodes), dtype=torch.bool, device=device)
-        up_len = torch.zeros((b, l, m_nodes), dtype=torch.float32, device=device)
-
-        # Leaf one-hot initialization: observed ACGT -> one-hot, missing/GAP -> [1, 1, 1, 1]
-        leaf_oh = torch.nn.functional.one_hot(source_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32)
-        leaf_lik = torch.where(obs_leaf.unsqueeze(-1), leaf_oh, torch.ones_like(leaf_oh))  # (B, L, N, 4)
-        up[:, :, :n] = leaf_lik.unsqueeze(3).expand(b, l, n, k_rates, 4)
-        up_obs[:, :, :n] = obs_leaf
-
-        # Cache propagated child messages up_msg[c] = up[c] @ P_edge[c]^T for exact reuse in downward pass
-        up_msg = torch.ones((b, l, m_nodes, k_rates, 4), dtype=torch.float32, device=device)
-
-        # 1. Upward (Inside) pass: bottom-up across ~10-15 tree levels
-        for u_t, l_t, r_t in levels:
-            # K80 transition matrix is symmetric (P == P^T); einsum contracts state j -> parent state i
-            mL = torch.einsum("blnkj,nkij->blnki", up[:, :, l_t], P_edge[l_t])
-            mR = torch.einsum("blnkj,nkij->blnki", up[:, :, r_t], P_edge[r_t])
-            up_msg[:, :, l_t] = mL
-            up_msg[:, :, r_t] = mR
-
-            prod = mL * mR
-            mx = prod.amax(dim=-1, keepdim=True).clamp(min=1e-30)
-            up[:, :, u_t] = prod / mx
-            up_ls[:, :, u_t] = up_ls[:, :, l_t] + up_ls[:, :, r_t] + torch.log(mx.squeeze(-1))
-
-            obs_l = up_obs[:, :, l_t]
-            obs_r = up_obs[:, :, r_t]
-            up_obs[:, :, u_t] = obs_l | obs_r
-            up_len[:, :, u_t] = (
-                up_len[:, :, l_t] + obs_l.to(torch.float32) * bl[l_t][None, None, :]
-                + up_len[:, :, r_t] + obs_r.to(torch.float32) * bl[r_t][None, None, :]
-            )
-
-        # 2. Downward (Outside) pass: top-down across ~10-15 tree levels
-        down = torch.ones((b, l, m_nodes, k_rates, 4), dtype=torch.float32, device=device)
-        down_ls = torch.zeros((b, l, m_nodes, k_rates), dtype=torch.float32, device=device)
-        down_obs = torch.zeros((b, l, m_nodes), dtype=torch.bool, device=device)
-        down_len = torch.zeros((b, l, m_nodes), dtype=torch.float32, device=device)
-
-        for u_t, l_t, r_t in reversed(levels):
-            d_u = down[:, :, u_t]
-            d_ls_u = down_ls[:, :, u_t]
-            d_obs_u = down_obs[:, :, u_t]
-            d_len_u = down_len[:, :, u_t]
-
-            # Push parent u -> left child l_t (combining down[u] with sibling r_t's upward message)
-            in_l = d_u * up_msg[:, :, r_t]
-            mx_l = in_l.amax(dim=-1, keepdim=True).clamp(min=1e-30)
-            in_l_norm = in_l / mx_l
-            down[:, :, l_t] = torch.einsum("blnkj,nkij->blnki", in_l_norm, P_edge[l_t])
-            down_ls[:, :, l_t] = d_ls_u + up_ls[:, :, r_t] + torch.log(mx_l.squeeze(-1))
-            obs_r = up_obs[:, :, r_t]
-            out_obs_l = d_obs_u | obs_r
-            down_obs[:, :, l_t] = out_obs_l
-            down_len[:, :, l_t] = (
-                d_len_u
-                + up_len[:, :, r_t] + obs_r.to(torch.float32) * bl[r_t][None, None, :]
-                + out_obs_l.to(torch.float32) * bl[l_t][None, None, :]
-            )
-
-            # Push parent u -> right child r_t (combining down[u] with sibling l_t's upward message)
-            in_r = d_u * up_msg[:, :, l_t]
-            mx_r = in_r.amax(dim=-1, keepdim=True).clamp(min=1e-30)
-            in_r_norm = in_r / mx_r
-            down[:, :, r_t] = torch.einsum("blnkj,nkij->blnki", in_r_norm, P_edge[r_t])
-            down_ls[:, :, r_t] = d_ls_u + up_ls[:, :, l_t] + torch.log(mx_r.squeeze(-1))
-            obs_l = up_obs[:, :, l_t]
-            out_obs_r = d_obs_u | obs_l
-            down_obs[:, :, r_t] = out_obs_r
-            down_len[:, :, r_t] = (
-                d_len_u
-                + up_len[:, :, l_t] + obs_l.to(torch.float32) * bl[l_t][None, None, :]
-                + out_obs_r.to(torch.float32) * bl[r_t][None, None, :]
-            )
-
-        down_logL = torch.log(down.clamp(min=1e-30)) + down_ls.unsqueeze(-1)
+        up_msg, up_ls, up_obs, up_len = _felsenstein_upward(
+            source_ids, phylo_pack, mask_species=mask_species, msa_drop_mask=msa_drop_mask,
+        )
+        d_ll, d_len, d_obs = _felsenstein_downward_all(up_msg, up_ls, up_obs, up_len, phylo_pack)
+        down_logL = d_ll.permute(2, 0, 1, 3).reshape(b, l, m_nodes, k_rates, 4)
+        down_len = d_len.T.reshape(b, l, m_nodes)
+        down_obs = d_obs.T.reshape(b, l, m_nodes)
     return down_logL, down_len, down_obs
+
+
+@torch.no_grad()
+@torch._dynamo.disable
+def felsenstein_single_leaf(
+    source_ids: torch.Tensor,          # (B, L, N)
+    phylo_pack: dict[str, object],
+    target_leaf: int,
+    *,
+    mask_species: torch.Tensor | None = None,
+    msa_drop_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fast O(height) single-leaf VEP pruning: runs upward pass once, walks ONLY root->leaf path.
+
+    Avoids allocating and computing full ``M_nodes`` downward buffers (~20x less downward work
+    on ``N=100..447``) while matching ``felsenstein_inside_outside + gather`` bit-for-bit.
+    Returns ``(logL: (B, L, 1, K, 4), L_tree: (B, L, 1), has_obs: (B, L, 1))``.
+    """
+    b, l, n = source_ids.shape
+    device = source_ids.device
+    k_rates = int(phylo_pack["n_rates"])
+    if n <= 1 or len(phylo_pack["levels"]) == 0:
+        return (
+            torch.zeros((b, l, 1, k_rates, 4), dtype=torch.float32, device=device),
+            torch.zeros((b, l, 1), dtype=torch.float32, device=device),
+            torch.zeros((b, l, 1), dtype=torch.bool, device=device),
+        )
+
+    bl_sz = b * l
+    bl = phylo_pack["branch_len"]
+    P_T = phylo_pack["P_edge_T"]
+    steps = phylo_pack["root_to_leaf_paths"][int(target_leaf)]
+
+    with torch.amp.autocast(device.type, enabled=False):
+        up_msg, up_ls, up_obs, up_len = _felsenstein_upward(
+            source_ids, phylo_pack, mask_species=mask_species, msa_drop_mask=msa_drop_mask,
+        )
+        d = torch.ones((k_rates, bl_sz, 4), dtype=torch.float32, device=device)
+        d_ls = torch.zeros((k_rates, bl_sz), dtype=torch.float32, device=device)
+        d_obs = torch.zeros((bl_sz,), dtype=torch.bool, device=device)
+        d_len = torch.zeros((bl_sz,), dtype=torch.float32, device=device)
+
+        for ch, sib in steps:
+            in_c = d * up_msg[sib]
+            mx = in_c.amax(dim=-1, keepdim=True).clamp(min=1e-30)
+            d = torch.matmul(in_c / mx, P_T[ch])
+            d_ls = d_ls + up_ls[sib] + torch.log(mx.squeeze(-1))
+            obs_s = up_obs[sib]
+            out_obs = d_obs | obs_s
+            d_len = (
+                d_len
+                + up_len[sib] + obs_s.to(torch.float32) * bl[sib]
+                + out_obs.to(torch.float32) * bl[ch]
+            )
+            d_obs = out_obs
+
+        logL_1 = (torch.log(d.clamp(min=1e-30)) + d_ls.unsqueeze(-1)).permute(1, 0, 2).reshape(b, l, 1, k_rates, 4)
+        len_1 = d_len.reshape(b, l, 1)
+        obs_1 = d_obs.reshape(b, l, 1)
+    return logL_1, len_1, obs_1
+
+
+@torch.no_grad()
+@torch._dynamo.disable
+def felsenstein_revcomp_pair(
+    source_ids_fwd: torch.Tensor,      # (B, L, N) forward strand ONLY
+    phylo_pack: dict[str, object],
+    target_leaf: int,
+    *,
+    mask_species: torch.Tensor | None = None,
+    msa_drop_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact ``[fwd, revcomp]`` single-leaf Felsenstein in ONE forward-only pass via K80 symmetry."""
+    ll_f, ln_f, ob_f = felsenstein_single_leaf(
+        source_ids_fwd, phylo_pack, target_leaf,
+        mask_species=mask_species, msa_drop_mask=msa_drop_mask,
+    )
+    # K80 is strictly reverse-complement symmetric: complement swaps (A<->T = 0<->3, C<->G = 1<->2) == flip(-1)
+    ll_both = torch.cat([ll_f, ll_f.flip(1, -1)], dim=0)
+    ln_both = torch.cat([ln_f, ln_f.flip(1)], dim=0)
+    ob_both = torch.cat([ob_f, ob_f.flip(1)], dim=0)
+    return ll_both, ln_both, ob_both
+
+
+@torch.no_grad()
+@torch._dynamo.disable
+def felsenstein_for_targets(
+    source_ids: torch.Tensor,          # (B, L, N)
+    target_species: torch.Tensor,      # (B, T)
+    phylo_pack: dict[str, object],
+    *,
+    clade_id: torch.Tensor | None = None,
+    msa_drop_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fast unified Felsenstein dispatcher for both training (``T>1``) and VEP inference (``T==1``).
+
+    - When ``T == 1`` and all batch items query the same species (VEP), runs ``felsenstein_single_leaf``
+      (skipping 90%+ of downward nodes).
+    - When ``T > 1`` (training), gathers ONLY the ``T`` target nodes directly from node-first
+      ``(M, K, BL, 4)`` buffers before permuting (avoiding an ``M``-node 5D permute copy).
+    """
+    b, l, n = source_ids.shape
+    t = target_species.shape[1]
+    device = source_ids.device
+    k_rates = int(phylo_pack["n_rates"])
+
+    if n <= 1 or len(phylo_pack["levels"]) == 0:
+        return (
+            torch.zeros((b, l, t, k_rates, 4), dtype=torch.float32, device=device),
+            torch.zeros((b, l, t), dtype=torch.float32, device=device),
+            torch.zeros((b, l, t), dtype=torch.bool, device=device),
+        )
+
+    if t == 1:
+        q0 = int(target_species[0, 0].item())
+        if b == 1 or bool((target_species[:, 0] == q0).all().item()):
+            mask_sp = (clade_id == clade_id[q0]) if clade_id is not None else None
+            return felsenstein_single_leaf(
+                source_ids, phylo_pack, q0, mask_species=mask_sp, msa_drop_mask=msa_drop_mask,
+            )
+
+    with torch.amp.autocast(device.type, enabled=False):
+        mask_sp = None
+        leaf_masked = False
+        if t == 1 and clade_id is not None:
+            q_clades = clade_id[target_species[:, 0]]
+            mask_sp = (clade_id[None, :] == q_clades[:, None])
+            leaf_masked = True
+        up_msg, up_ls, up_obs, up_len = _felsenstein_upward(
+            source_ids, phylo_pack, mask_species=mask_sp, msa_drop_mask=msa_drop_mask,
+        )
+        d_ll, d_len, d_obs = _felsenstein_downward_all(up_msg, up_ls, up_obs, up_len, phylo_pack)
+        # Gather ONLY the T target nodes directly from node-first (M, K, B, L, 4) -> (B, L, T, K, 4)!
+        d_ll_v = d_ll.view(int(phylo_pack["m_nodes"]), k_rates, b, l, 4)
+        d_len_v = d_len.view(int(phylo_pack["m_nodes"]), b, l)
+        d_obs_v = d_obs.view(int(phylo_pack["m_nodes"]), b, l)
+        b_idx = torch.arange(b, device=device)[:, None]  # (B, 1)
+        if leaf_masked:
+            idx_n = target_species  # (B, T)
+            logL_t = d_ll_v[idx_n, :, b_idx, :].permute(0, 3, 1, 2, 4).contiguous()  # (B, L, T, K, 4)
+            len_t = d_len_v[idx_n, b_idx, :].permute(0, 2, 1).contiguous()
+            obs_t = d_obs_v[idx_n, b_idx, :].permute(0, 2, 1).contiguous()
+            return logL_t, len_t, obs_t
+
+        excl_nodes = phylo_pack["target_excl_node"][target_species]  # (B, T)
+        lca_dist = phylo_pack["target_lca_dist"][target_species]     # (B, T)
+        P_lca_T = phylo_pack["P_lca_T"][target_species]              # (B, T, K, 4, 4)
+        raw_logL = d_ll_v[excl_nodes, :, b_idx, :].permute(0, 1, 2, 3, 4)  # (B, T, K, L, 4)
+        raw_len = d_len_v[excl_nodes, b_idx, :].permute(0, 2, 1).contiguous()
+        obs_t = d_obs_v[excl_nodes, b_idx, :].permute(0, 2, 1).contiguous()
+
+        mx = raw_logL.amax(dim=-1, keepdim=True)
+        prob = torch.exp((raw_logL - mx).clamp(min=-80.0))  # (B, T, K, L, 4)
+        prop = torch.matmul(prob, P_lca_T)                  # (B, T, K, L, 4)
+        logL_t = (torch.log(prop.clamp(min=1e-30)) + mx).permute(0, 3, 1, 2, 4).contiguous()
+        len_t = raw_len + obs_t.to(torch.float32) * lca_dist[:, None, :]
+    return logL_t, len_t, obs_t
 
 
 @torch.no_grad()

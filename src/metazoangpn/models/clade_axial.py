@@ -1621,6 +1621,12 @@ class CladeAxialMSA(nn.Module):
         return_neutral: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Fast target-only forward reusing ``encode_source_context()`` for Jacobian / dense scans."""
+        cached_q = source_cache.get("query_species")
+        if cached_q is not None and (target_species != int(cached_q)).any():  # type: ignore[arg-type]
+            raise ValueError(
+                f"source_cache was precomputed for query_species={cached_q}, "
+                f"got mismatched target_species={target_species.unique().tolist()}"
+            )
         return self.forward(
             target_ids,
             None,

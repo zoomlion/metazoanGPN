@@ -246,18 +246,24 @@ def _tree_midpoint_root_and_binarize(
     half_d = 0.5 * float(dist_a[b])
 
     # Walk from b back toward a to locate the diameter midpoint edge (u_mid, v_mid)
-    cur = b
-    u_mid, v_mid = b, int(par_a[b])
-    while par_a[cur] >= 0:
-        p = int(par_a[cur])
-        if dist_a[p] <= half_d <= dist_a[cur]:
-            u_mid, v_mid = p, cur
-            break
-        cur = p
-
-    edge_w = next(w for v, w in adj_in[u_mid] if v == v_mid)
-    w_to_u = max(half_d - float(dist_a[u_mid]), 0.0)
-    w_to_v = max(edge_w - w_to_u, 0.0)
+    if float(dist_a[b]) <= 0.0 or par_a[b] < 0:
+        # Degenerate zero-branch-length tree: split any edge incident to node 0
+        u_mid = 0
+        v_mid, edge_w = adj_in[0][0]
+        w_to_u = 0.5 * edge_w
+        w_to_v = 0.5 * edge_w
+    else:
+        cur = b
+        u_mid, v_mid = b, int(par_a[b])
+        while par_a[cur] >= 0:
+            p = int(par_a[cur])
+            if dist_a[p] <= half_d <= dist_a[cur]:
+                u_mid, v_mid = p, cur
+                break
+            cur = p
+        edge_w = next(w for v, w in adj_in[u_mid] if v == v_mid)
+        w_to_u = max(half_d - float(dist_a[u_mid]), 0.0)
+        w_to_v = max(edge_w - w_to_u, 0.0)
 
     # Create a new binary root splitting edge (u_mid, v_mid)
     adj: list[list[tuple[int, float]]] = [list(nbrs) for nbrs in adj_in]
@@ -443,6 +449,15 @@ def build_phylo_tree(
             common &= set(u for u, _ in ch)
         # LCA is the deepest (first encountered from leaf) common ancestor
         lca = next(u for u, _ in chains[0] if u in common)
+        if lca == root_id and len(members) < n:
+            import warnings
+            warnings.warn(
+                f"Clade {int(c_val)} (size={len(members)}) has LCA == root_id; "
+                "non-monophyletic or root-straddling clade will have zero outgroup "
+                "Felsenstein signal during multi-target training (T>1).",
+                UserWarning,
+                stacklevel=2,
+            )
         for s, ch in zip(members, chains):
             d_lca = next(d for u, d in ch if u == lca)
             target_excl_node[s] = lca

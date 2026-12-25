@@ -178,7 +178,7 @@ def make_clade_mlm_batch(
     col_floor: float = 0.35,
     col_cov_k: float = 4.0,
     mask_sources: bool = False,
-    neutral_entropy_min: float = 0.50,
+    neutral_entropy_min: float = 0.55,
     neutral_min_clades: int = 8,
 ) -> dict[str, torch.Tensor]:
     """Build a 100% zero-leak clade-masked training batch for ``CladeAxialMSA``.

@@ -302,6 +302,7 @@ def main() -> None:
                             ct["in_clade_dist"],
                             ct["clade_dist"],
                             in_clade_min_dist=ct["in_clade_min_dist"],
+                            phylo_pack=ct.get("phylo_pack"),
                             target_mask_pos=tgt_mpos,
                             target_stats=tgt_st,
                             msa_drop_mask=torch.ones((2 * bs_eff,), dtype=torch.bool, device=device),

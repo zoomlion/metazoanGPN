@@ -834,5 +834,34 @@ def test_source_cache_matches_full_forward_exact():
     assert diff_m < 1e-5, f"source_cache main logits mismatch: {diff_m}"
     assert diff_n < 1e-5, f"source_cache neutral logits mismatch: {diff_n}"
 
+    # Guard: reusing a query_species-specific source_cache with a different target_species must raise ValueError
+    wrong_sp = torch.ones((b_mut, 1), dtype=torch.long)
+    with pytest.raises(ValueError, match="query_species"):
+        model.forward_with_source_cache(tgt_mut, wrong_sp, cache, target_stats=tgt_st)
+
+
+def test_felsenstein_zero_branch_len_and_root_lca_warning():
+    """Zero-branch-length NJ trees must not crash midpoint rooting, and a
+    root-straddling clade must emit a UserWarning during multi-target build."""
+    from metazoangpn.phylo.felsenstein import build_phylo_tree, pack_phylo_tree, felsenstein_inside_outside
+
+    pw_zero = np.zeros((4, 4), dtype=np.float32)
+    tr_z = build_phylo_tree(4, np.arange(4, dtype=np.int64), pairwise=pw_zero)
+    pk_z = pack_phylo_tree(tr_z, torch.device("cpu"))
+    src_z = torch.randint(1, 5, (1, 4, 4))
+    ll, ln, ob = felsenstein_inside_outside(src_z, pk_z)
+    assert torch.isfinite(ll).all() and torch.isfinite(ln).all() and ob.any()
+
+    # Deliberately assign two opposite-side leaves (0 and 3) to the same clade to force LCA == root_id
+    pw_split = np.array([
+        [0.0, 0.1, 1.0, 1.0],
+        [0.1, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 0.1],
+        [1.0, 1.0, 0.1, 0.0],
+    ], dtype=np.float32)
+    bad_cid = np.array([0, 1, 2, 0], dtype=np.int64)
+    with pytest.warns(UserWarning, match="LCA == root_id"):
+        build_phylo_tree(4, bad_cid, pairwise=pw_split)
+
 
 

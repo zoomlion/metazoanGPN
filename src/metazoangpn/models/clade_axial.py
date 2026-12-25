@@ -67,10 +67,11 @@ class CladeStructure:
     n_species: int
     n_clades: int
     eff_thres: float
-    clade_id: np.ndarray        # (N,) int64 in [0, C-1]
-    in_clade_dist: np.ndarray   # (N,) float32 mean dist of species s to its clade
-    clade_dist: np.ndarray      # (N, C) float32 mean dist of species s to clade c
-    clade_size: np.ndarray      # (C,) float32 member count per clade
+    clade_id: np.ndarray            # (N,) int64 in [0, C-1]
+    in_clade_dist: np.ndarray       # (N,) float32 mean dist of species s to its clade
+    in_clade_min_dist: np.ndarray   # (N,) float32 nearest-sister dist inside clade (de-duplication cue)
+    clade_dist: np.ndarray          # (N, C) float32 mean dist of species s to clade c
+    clade_size: np.ndarray          # (C,) float32 member count per clade
 
 
 def build_clade_structure(
@@ -95,6 +96,7 @@ def build_clade_structure(
             eff_thres=0.0,
             clade_id=np.arange(n, dtype=np.int64),
             in_clade_dist=np.zeros(n, dtype=np.float32),
+            in_clade_min_dist=np.zeros(n, dtype=np.float32),
             clade_dist=np.zeros((n, n), dtype=np.float32),
             clade_size=np.ones(n, dtype=np.float32),
         )
@@ -154,6 +156,7 @@ def build_clade_structure(
     clade_size = np.empty(c_cnt, dtype=np.float32)
     clade_dist = np.empty((n, c_cnt), dtype=np.float32)
     in_clade_dist = np.zeros(n, dtype=np.float32)
+    in_clade_min_dist = np.zeros(n, dtype=np.float32)
 
     for cid, members in enumerate(clusters):
         idx = np.asarray(members, dtype=np.int64)
@@ -161,9 +164,11 @@ def build_clade_structure(
         clade_size[cid] = float(len(members))
         clade_dist[:, cid] = pw[:, idx].mean(axis=1).astype(np.float32)
         if len(members) > 1:
-            # Mean distance of each member to the *other* members of its clade
-            sub_pw = pw[np.ix_(idx, idx)]
+            # Mean and nearest-neighbor distance of each member to the *other* members of its clade
+            sub_pw = pw[np.ix_(idx, idx)].copy()
             in_clade_dist[idx] = (sub_pw.sum(axis=1) / float(len(members) - 1)).astype(np.float32)
+            np.fill_diagonal(sub_pw, np.inf)
+            in_clade_min_dist[idx] = sub_pw.min(axis=1).astype(np.float32)
 
     return CladeStructure(
         n_species=n,
@@ -171,6 +176,7 @@ def build_clade_structure(
         eff_thres=float(eff_thres),
         clade_id=clade_id,
         in_clade_dist=in_clade_dist,
+        in_clade_min_dist=in_clade_min_dist,
         clade_dist=clade_dist,
         clade_size=clade_size,
     )
@@ -187,6 +193,7 @@ def pack_clade_tensors(
         "clade_id": cid,
         "clade_onehot": clade_onehot,
         "in_clade_dist": torch.from_numpy(cs.in_clade_dist).to(device=device, dtype=torch.float32),
+        "in_clade_min_dist": torch.from_numpy(cs.in_clade_min_dist).to(device=device, dtype=torch.float32),
         "clade_dist": torch.from_numpy(cs.clade_dist).to(device=device, dtype=torch.float32),
     }
 
@@ -208,29 +215,72 @@ class RMSNorm(nn.Module):
 
 
 class DepthwiseGatedConvBlock(nn.Module):
-    """Gated depthwise-separable 1D residual block along axis L (zero cross-species mixing)."""
+    """Gated depthwise-separable 1D residual block along ungapped sequence axis (zero cross-species mixing)."""
 
-    def __init__(self, dim: int, kernel_size: int = 7, dilation: int = 1) -> None:
+    def __init__(self, dim: int, kernel_size: int = 7, dilation: int = 1, zero_init_out: bool = False) -> None:
         super().__init__()
         pad = (kernel_size - 1) * dilation // 2
         self.norm = nn.LayerNorm(dim)
         self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=pad, dilation=dilation, groups=dim)
         self.pw_gate_up = nn.Linear(dim, dim * 2)
         self.pw_down = nn.Linear(dim, dim)
+        if zero_init_out:
+            nn.init.zeros_(self.pw_down.weight)
+            nn.init.zeros_(self.pw_down.bias)
 
-    def forward(self, x_bnld: torch.Tensor) -> torch.Tensor:
-        # x_bnld: (B*N, L, D)
-        h = self.norm(x_bnld)
+    def forward(self, x_mld: torch.Tensor, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
+        # x_mld: (M, L, D); valid_mask: optional (M, L, 1) masking trailing compacted gap slots to exact 0.0
+        h = self.norm(x_mld)
+        if valid_mask is not None:
+            h = h * valid_mask
         h = self.dw(h.transpose(1, 2)).transpose(1, 2)
         g, u = self.pw_gate_up(h).chunk(2, dim=-1)
-        return x_bnld + self.pw_down(F.silu(g) * u)
+        out = x_mld + self.pw_down(F.silu(g) * u)
+        return out * valid_mask if valid_mask is not None else out
+
+
+def compute_ungapped_perm(valid_ml: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stable compaction permutation placing non-GAP tokens in exact genomic order ``0..K-1``."""
+    perm = torch.argsort((~valid_ml).to(torch.int32), dim=1, stable=True)  # (M, L)
+    ug_valid = valid_ml.gather(1, perm)  # (M, L) bool
+    return perm, ug_valid
+
+
+def apply_ungapped_conv_blocks(
+    x_mld: torch.Tensor,
+    valid_ml: torch.Tensor,
+    blocks: nn.ModuleList,
+    *,
+    perm: torch.Tensor | None = None,
+    ug_valid: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run 1D conv blocks strictly on each row's ungapped contiguous DNA sequence.
+
+    Guarantees exact bit-for-bit invariance at every aligned nucleotide when
+    arbitrary MSA alignment ``GAP`` columns are inserted anywhere in the window.
+    """
+    if len(blocks) == 0:
+        return x_mld
+    if perm is None or ug_valid is None:
+        perm, ug_valid = compute_ungapped_perm(valid_ml)
+    d = x_mld.shape[-1]
+    perm_d = perm.unsqueeze(-1).expand(-1, -1, d)
+    ug_mask = ug_valid.unsqueeze(-1).to(x_mld.dtype)
+    x_ug = x_mld.gather(1, perm_d) * ug_mask
+    for blk in blocks:
+        x_ug = blk(x_ug, valid_mask=ug_mask)
+    x_rec = torch.empty_like(x_ug)
+    x_rec.scatter_(1, perm_d, x_ug)
+    return torch.where(valid_ml.unsqueeze(-1), x_rec, x_mld)
 
 
 class SourceLocalEncoder(nn.Module):
-    """Lightweight per-species local context encoder before Clade pooling.
+    """Gap-invariant per-species local context encoder before Clade pooling.
 
-    Gives every source base its own ``±10 bp`` codon/TFBS/gap-boundary context
-    at ``O(B·N·L·d_src)`` cost with strictly zero cross-species communication.
+    Compacts each source species to its own ungapped contiguous DNA bases before
+    running ``±9 bp`` gated depthwise-separable convolutions, then scatters back
+    to MSA columns and injects column indel-boundary cues ``gap_feat``.  Codons,
+    splice sites, and TFBS motifs are never split by multi-species MSA gaps.
     """
 
     def __init__(self, d_src: int = 192, n_blocks: int = 2) -> None:
@@ -250,6 +300,7 @@ class SourceLocalEncoder(nn.Module):
         """``source_ids: (B, L, N)`` -> ``(B, L, N, d_src)``."""
         b, l, n = source_ids.shape
         tok = source_ids.permute(0, 2, 1).contiguous()  # (B, N, L)
+        valid_bnl = (tok != GAP).reshape(b * n, l)
         is_gap = (tok == GAP).to(torch.float32)
         # Replicate boundary padding keeps an all-gap row uniformly [1, 1, 1] at col 0 and L-1
         is_gap_pad = F.pad(is_gap.reshape(b * n, 1, l), (1, 1), mode="replicate").view(b, n, l + 2)
@@ -257,13 +308,9 @@ class SourceLocalEncoder(nn.Module):
         right_gap = is_gap_pad[:, :, 2:]
         gap_feat = torch.stack([is_gap, left_gap, right_gap], dim=-1)  # (B, N, L, 3)
 
-        x = self.embed(tok) + self.gap_proj(gap_feat.to(self.embed.weight.dtype))
-        if len(self.blocks) > 0:
-            xf = x.reshape(b * n, l, self.d_src)
-            for blk in self.blocks:
-                xf = blk(xf)
-            x = xf.view(b, n, l, self.d_src)
-        x = self.norm(x)
+        x_raw = self.embed(tok).reshape(b * n, l, self.d_src)
+        x_conv = apply_ungapped_conv_blocks(x_raw, valid_bnl, self.blocks).view(b, n, l, self.d_src)
+        x = self.norm(x_conv + self.gap_proj(gap_feat.to(x_conv.dtype)))
         return x.permute(0, 2, 1, 3).contiguous()  # (B, L, N, d_src)
 
 
@@ -320,7 +367,7 @@ class VectorizedCladePool(nn.Module):
         assert self.d_src % self.pool_heads == 0, f"d_src ({d_src}) must divide pool_heads ({pool_heads})"
         self.score_proj = nn.Linear(self.d_src, self.pool_heads)
         self.val_proj = nn.Linear(self.d_src, self.d_src)
-        self.in_clade_fire = ContinuousFIREBias(in_extra=0, heads=self.pool_heads, hidden=32)
+        self.in_clade_fire = ContinuousFIREBias(in_extra=1, heads=self.pool_heads, hidden=32)
         self.obs_proj = nn.Linear(3, self.d_src)
         nn.init.normal_(self.obs_proj.weight, std=1e-3)
         nn.init.zeros_(self.obs_proj.bias)
@@ -333,6 +380,7 @@ class VectorizedCladePool(nn.Module):
         clade_id: torch.Tensor,      # (N,) long in [0, C-1]
         clade_onehot: torch.Tensor,  # (N, C) float32
         in_clade_dist: torch.Tensor, # (N,) float32
+        in_clade_min_dist: torch.Tensor | None = None,  # (N,) float32 nearest-sister dist
         dist_scale: float = DEFAULT_DIST_SCALE,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return compact clade embeddings ``(B, L, C, d_src)`` and ``clade_present: (B, C)`` bool."""
@@ -350,9 +398,10 @@ class VectorizedCladePool(nn.Module):
         clade_has_pres = clade_present.gather(1, clade_id.unsqueeze(0).expand(b, n))  # (B, N)
         sp_active = sp_present | (~clade_has_pres)  # (B, N) bool
 
-        # Per-species attention score: (B, L, N, h)
+        # Per-species attention score with sub-clade redundancy weighting (mean + nearest-sister dist)
         s_scores = self.score_proj(src_h)
-        t_bias = self.in_clade_fire(in_clade_dist, dist_scale=dist_scale)  # (N, h)
+        min_d = (in_clade_dist if in_clade_min_dist is None else in_clade_min_dist).float() / float(dist_scale)
+        t_bias = self.in_clade_fire(in_clade_dist, extra=min_d.unsqueeze(-1), dist_scale=dist_scale)  # (N, h)
         logits = (s_scores + t_bias[None, None, :, :]).float()
         logits = logits.masked_fill(~sp_active[:, None, :, None], -1e9)
 
@@ -384,27 +433,57 @@ class VectorizedCladePool(nn.Module):
         return self.norm(pooled + self.obs_proj(obs_feat)), clade_present
 
 
+def hollow_ungapped_flank_sum(
+    val_btlk: torch.Tensor,     # (BT, L, K) float32, 0 on GAP positions
+    perm_bt: torch.Tensor,      # (BT, L) long
+    ug_valid_bt: torch.Tensor,  # (BT, L) bool
+    flank_radius: int = 10,
+) -> torch.Tensor:
+    """Hollow ``±flank_radius`` sum strictly on ungapped target bases, scattered back to MSA cols."""
+    bt, l, k_ch = val_btlk.shape
+    r = int(flank_radius)
+    win = 2 * r + 1
+    perm_k = perm_bt.unsqueeze(-1).expand(-1, -1, k_ch)
+    ug_mask = ug_valid_bt.unsqueeze(-1).to(val_btlk.dtype)
+    v_ug = val_btlk.gather(1, perm_k) * ug_mask
+    v_flat = v_ug.transpose(1, 2).reshape(bt * k_ch, 1, l)
+    f_ug = (
+        float(win) * F.avg_pool1d(v_flat, kernel_size=win, stride=1, padding=r, count_include_pad=True)
+        - v_flat
+    ).clamp(min=0.0)
+    f_ug = f_ug.view(bt, k_ch, l).transpose(1, 2) * ug_mask
+    out = torch.zeros_like(val_btlk)
+    out.scatter_(1, perm_k, f_ug)
+    return out
+
+
 def build_target_clade_local_homology(
     target_ids: torch.Tensor,    # (B, L, T)
     source_ids: torch.Tensor,    # (B, L, N)
     clade_onehot: torch.Tensor,  # (N, C)
     target_mask_pos: torch.Tensor | None = None,  # (B, L, T) bool
     flank_radius: int = 10,
+    perm_bt: torch.Tensor | None = None,
+    ug_valid_bt: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-leak window-wide and ``±flank_radius`` position-resolved target-clade homology.
+    """Gap-invariant & mask-rate-invariant window and ``±flank_radius`` target-clade homology.
 
-    Uses strictly unmasked ACGT tokens (1..4), excludes ``target_mask_pos`` even
-    when BERT 10% keep-unmasked leaves the original base in ``target_ids``, and
-    uses a hollow ``±flank_radius`` box sum (excluding center column ``l`` itself)
-    so ``flank_feats`` has exact 0.0 leakage and detects local flank misalignment
-    at exon-intron / CNE boundaries.
+    Normalizes ``local_ov`` and ``flank_ov`` by the target's actual unmasked ACGT
+    count (eliminating the ~2x shift between 40%-gapped/17%-masked training MSAs
+    and 0%-gapped/0.8%-masked ``multiz100way`` inference windows) and computes
+    hollow ``±flank_radius`` flanks strictly on ungapped target coordinates.
 
     Returns:
       - ``tc_local``: ``(B, T, C, 2)`` float32 ``[window_id, window_ov]``
       - ``tc_flank``: ``(B, L, T, C, 2)`` float32 ``[flank_id, flank_ov]``
     """
     b, l, t = target_ids.shape
+    bt = b * t
     c = clade_onehot.shape[1]
+
+    if perm_bt is None or ug_valid_bt is None:
+        valid_btl = (target_ids.permute(0, 2, 1).reshape(bt, l) != GAP)
+        perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
 
     t_obs_b = (target_ids >= 1) & (target_ids <= 4)
     if target_mask_pos is not None:
@@ -425,21 +504,24 @@ def build_target_clade_local_homology(
     pos_match = torch.matmul(t_oh, c_base_prob)  # (B, L, T, C)
     pos_ov = t_obs.unsqueeze(-1) * c_has_obs.unsqueeze(2)  # (B, L, T, C)
 
-    matches = pos_match.sum(dim=1)  # (B, T, C)
-    overlap = pos_ov.sum(dim=1)     # (B, T, C)
+    matches = pos_match.sum(dim=1)                  # (B, T, C)
+    overlap = pos_ov.sum(dim=1)                     # (B, T, C)
+    t_obs_tot = t_obs.sum(dim=1).unsqueeze(-1)      # (B, T, 1): unmasked target bases
     local_id = matches / overlap.clamp(min=1.0)
-    local_ov = overlap / float(max(1, l))
+    local_ov = overlap / t_obs_tot.clamp(min=1.0)
     tc_local = torch.stack([local_id, local_ov], dim=-1)  # (B, T, C, 2)
 
-    # Hollow ±flank_radius sum along L via fused avg_pool1d: sum_{k != 0} x[l+k] = (2r+1)*avg_pool1d(x) - x
-    r = int(flank_radius)
-    k = 2 * r + 1
-    pm_flat = pos_match.permute(0, 2, 3, 1).reshape(b * t * c, 1, l)
-    po_flat = pos_ov.permute(0, 2, 3, 1).reshape(b * t * c, 1, l)
-    f_match = (float(k) * F.avg_pool1d(pm_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - pm_flat).clamp(min=0.0)
-    f_ov = (float(k) * F.avg_pool1d(po_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - po_flat).clamp(min=0.0)
-    flank_id = (f_match / f_ov.clamp(min=1.0)).view(b, t, c, l).permute(0, 3, 1, 2)
-    flank_ov = (f_ov / float(max(1, 2 * r))).view(b, t, c, l).permute(0, 3, 1, 2)
+    # Hollow ±flank_radius on ungapped target bases, normalized by target's unmasked flank bases
+    pm_btlc = pos_match.permute(0, 2, 1, 3).reshape(bt, l, c)
+    po_btlc = pos_ov.permute(0, 2, 1, 3).reshape(bt, l, c)
+    to_btl1 = t_obs.permute(0, 2, 1).reshape(bt, l, 1)
+
+    f_match = hollow_ungapped_flank_sum(pm_btlc, perm_bt, ug_valid_bt, flank_radius=flank_radius)
+    f_ov = hollow_ungapped_flank_sum(po_btlc, perm_bt, ug_valid_bt, flank_radius=flank_radius)
+    f_t_obs = hollow_ungapped_flank_sum(to_btl1, perm_bt, ug_valid_bt, flank_radius=flank_radius)
+
+    flank_id = (f_match / f_ov.clamp(min=1.0)).view(b, t, l, c).permute(0, 2, 1, 3)
+    flank_ov = (f_ov / f_t_obs.clamp(min=1.0)).view(b, t, l, c).permute(0, 2, 1, 3)
     tc_flank = torch.stack([flank_id, flank_ov], dim=-1)  # (B, L, T, C, 2)
     return tc_local, tc_flank
 
@@ -458,20 +540,16 @@ def build_clade_evo_ctx(
     col_prior: float = 0.25,
     dist_scale: float = DEFAULT_DIST_SCALE,
     flank_radius: int = 10,
+    perm_bt: torch.Tensor | None = None,
+    ug_valid_bt: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Clade-balanced 9-dim zero-leak evolutionary profile ``(B, T, L, 9)``.
-
-    Upgrades ``axial.py``'s ``build_col_evo_ctx`` from flat species counting
-    (which overweights 40 mammals vs 1 bird) to 1-vote-per-clade phylogenetic
-    counting strictly excluding ``own_clade`` and window-absent (all-gap) clades:
-      - ``[0:4]``: Dirichlet(``col_prior``)-smoothed outgroup clade base probs ``p4``
-      - ``[4]``  : normalized Shannon entropy ``H / log(4)`` in ``[0, 1]``
-      - ``[5]``  : ``rel_cov`` — observed ACGT clades / window-present outgroup clades
-      - ``[6]``  : ``tree_cov`` — branch-distance-weighted clade support
-      - ``[7]``  : ``self_agree`` — target base prob under ``p4`` (0 at mask/gap/c_eff==0)
-      - ``[8]``  : ``flank_agree`` — hollow ``±flank_radius`` mean of ``self_agree``
-    """
+    """Clade-balanced, gap-invariant 9-dim zero-leak evolutionary profile ``(B, T, L, 9)``."""
     b, l, t = target_ids.shape
+    bt = b * t
+    if perm_bt is None or ug_valid_bt is None:
+        valid_btl = (target_ids.permute(0, 2, 1).reshape(bt, l) != GAP)
+        perm_bt, ug_valid_bt = compute_ungapped_perm(valid_btl)
+
     sp_present = (source_ids != GAP).any(dim=1)  # (B, N)
     s_obs = (((source_ids >= 1) & (source_ids <= 4)) & sp_present[:, None, :]).to(torch.float32)  # (B, L, N)
     s_oh = F.one_hot(source_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * s_obs.unsqueeze(-1)
@@ -489,7 +567,6 @@ def build_clade_evo_ctx(
         allow_tc = allow_tc & (~evo_ctx_drop_mask.to(device=target_ids.device, dtype=torch.bool)).view(b, 1, 1)
     allow_f = allow_tc.to(torch.float32)  # (B, T, C)
 
-    # Clade-equal base counts for each target: (B, L, 4, C) x (B, C, T) -> (B, L, T, 4)
     allow_bct = allow_f.transpose(1, 2)  # (B, C, T)
     base_cnt = torch.matmul(c_base_prob, allow_bct[:, None, :, :]).permute(0, 1, 3, 2)  # (B, L, T, 4)
     c_eff = torch.matmul(c_has_acgt, allow_bct).unsqueeze(-1)  # (B, L, T, 1)
@@ -514,30 +591,49 @@ def build_clade_evo_ctx(
     t_oh = F.one_hot(target_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * t_unmasked.unsqueeze(-1)
     self_agree = (p4 * t_oh).sum(dim=-1, keepdim=True) * has_far  # strictly 0 at masked pos, GAP, and c_eff==0
 
-    r = int(flank_radius)
-    k = 2 * r + 1
-    sa_valid = t_unmasked * has_far.squeeze(-1)  # (B, L, T)
-    sa_val = self_agree.squeeze(-1) * sa_valid   # prevents flank_agree > 1.0 when c_eff == 0
-    sv_flat = sa_val.permute(0, 2, 1).reshape(b * t, 1, l)
-    sc_flat = sa_valid.permute(0, 2, 1).reshape(b * t, 1, l)
-    fa_sum = (float(k) * F.avg_pool1d(sv_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - sv_flat).clamp(min=0.0)
-    fa_cnt = (float(k) * F.avg_pool1d(sc_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - sc_flat).clamp(min=0.0)
-    flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, t, l).permute(0, 2, 1).unsqueeze(-1)
+    sa_valid = (t_unmasked * has_far.squeeze(-1)).permute(0, 2, 1).reshape(bt, l, 1)
+    sa_val = (self_agree.squeeze(-1).permute(0, 2, 1).reshape(bt, l, 1)) * sa_valid
+    fa_sum = hollow_ungapped_flank_sum(sa_val, perm_bt, ug_valid_bt, flank_radius=flank_radius)
+    fa_cnt = hollow_ungapped_flank_sum(sa_valid, perm_bt, ug_valid_bt, flank_radius=flank_radius)
+    flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, t, l, 1).permute(0, 2, 1, 3)
 
     ctx_blt = torch.cat([p4, col_entropy, rel_cov, tree_cov, self_agree, flank_agree], dim=-1)  # (B, L, T, 9)
     return ctx_blt.permute(0, 2, 1, 3).contiguous()  # (B, T, L, 9)
 
 
 class TargetRowAttention(nn.Module):
-    """Independent per-target Multi-Scale RoPE RowAttention with QK-Norm."""
+    """Per-target Multi-Scale RoPE RowAttention with QK-Norm, G1 SDPA Gate, and Layer-0 V0 Residual."""
 
-    def __init__(self, dim: int, heads: int, multiscale_rope: bool = True) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        *,
+        layer_idx: int = 0,
+        multiscale_rope: bool = True,
+        row_gate: bool = True,
+        value_residual: bool = True,
+    ) -> None:
         super().__init__()
         self.heads = int(heads)
         self.head_dim = dim // self.heads
+        self.layer_idx = int(layer_idx)
+        self.use_value_residual = bool(value_residual) and (self.layer_idx > 0)
         self.qkv = nn.Linear(dim, dim * 3)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
+        if self.use_value_residual:
+            # Per-head ResFormer V0 mixing logit (init 1.0 => ~73% V_l + 27% V_0)
+            self.v_res_logit = nn.Parameter(torch.ones(1, self.heads, 1, 1))
+        else:
+            self.v_res_logit = None
+        if row_gate:
+            # Qwen NeurIPS'25 Best Paper G1 SDPA output gate (eliminates noncoding attention sinks)
+            self.gate = nn.Linear(dim, dim)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, 1.0)
+        else:
+            self.gate = None
         self.out = nn.Linear(dim, dim)
         self.rope = RoPE(self.head_dim, heads=self.heads, multiscale=multiscale_rope)
 
@@ -547,26 +643,33 @@ class TargetRowAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         key_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        v0: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         bt, l, d = x_btld.shape
         qkv = self.qkv(x_btld).view(bt, l, 3, self.heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # (B*T, h, L, dh)
+        v0_next = v if v0 is None else v0
+        if self.v_res_logit is not None and v0 is not None:
+            lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+            v = lam * v + (1.0 - lam) * v0
         q = self.q_norm(q)
         k = self.k_norm(k)
         q, k = self.rope(q, k, cos=cos, sin=sin)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
-        return self.out(out.transpose(1, 2).reshape(bt, l, d))
+        out_flat = out.transpose(1, 2).reshape(bt, l, d)
+        if self.gate is not None:
+            out_flat = out_flat * torch.sigmoid(self.gate(x_btld))
+        return self.out(out_flat), v0_next
 
 
 class CladeCrossAttention(nn.Module):
-    """Target (T) -> Clade-Pooled Sources (C) Cross-Attention with per-head FIRE + gating.
+    """Target (T) -> Clade-Pooled Sources (C) Cross-Attention with DIFF V2 noise cancellation.
 
-    Uses ``cross_heads`` (default ``heads // 2``, matching GPN-Star's half-width
-    column cross-attention) so ``kv_proj`` over ``(B, L, C)`` stays 2x leaner
-    while keeping full ``dim`` capacity in ``RowAttention`` and ``SwiGLU``.
-    100% free of 2-hop leakage (sources never cross-attend).  Includes a clean
-    learned output gate and exact ``msa_drop_mask`` zeroing so ``N=1`` single-
-    sequence inference matches ``msa_drop_mask=True`` bit-for-bit.
+    When ``diff_cross=True`` (default), uses Microsoft DIFF V2 paired query heads
+    (``2 * cross_heads`` queries sharing ``cross_heads`` clade KV heads with zero
+    extra clade KV memory/compute) and independent per-stream FIRE biases:
+        ``Out_h = Attn(Q_pos, K, V) - sigmoid(lambda_h(x)) * Attn(Q_neg, K, V)``
+    to subtract common-mode phylogenetic GC drift and flank alignment noise.
     """
 
     def __init__(
@@ -576,20 +679,28 @@ class CladeCrossAttention(nn.Module):
         d_src: int,
         cross_heads: int | None = None,
         extra_pair_dim: int = 2,
+        diff_cross: bool = True,
     ) -> None:
         super().__init__()
         self.head_dim = dim // int(heads)
         self.cross_heads = int(cross_heads) if cross_heads is not None else max(1, int(heads) // 2)
         self.inner_dim = self.cross_heads * self.head_dim
+        self.diff_cross = bool(diff_cross)
+        self.q_heads = (2 * self.cross_heads) if self.diff_cross else self.cross_heads
         self.scale = self.head_dim ** -0.5
-        self.q_proj = nn.Linear(dim, self.inner_dim)
-        # Project directly from compact d_src (no redundant d_src -> dim -> inner_dim inflation)
+
+        self.q_proj = nn.Linear(dim, self.q_heads * self.head_dim)
         self.kv_proj = nn.Linear(int(d_src), self.inner_dim * 2)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.fire_bias = ContinuousFIREBias(in_extra=extra_pair_dim, heads=self.cross_heads, hidden=48)
-        # Per-head linear calibration on ±10 bp position-resolved [flank_id, flank_ov] (8 params/layer)
-        self.flank_bias_w = nn.Parameter(torch.zeros(2, self.cross_heads))
+        self.fire_bias = ContinuousFIREBias(in_extra=extra_pair_dim, heads=self.q_heads, hidden=48)
+        self.flank_bias_w = nn.Parameter(torch.zeros(2, self.q_heads))
+        if self.diff_cross:
+            self.diff_lambda = nn.Linear(dim, self.cross_heads)
+            nn.init.zeros_(self.diff_lambda.weight)
+            nn.init.constant_(self.diff_lambda.bias, -1.2)
+        else:
+            self.diff_lambda = None
         self.gate = nn.Linear(dim, self.inner_dim)
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 1.0)
@@ -611,19 +722,33 @@ class CladeCrossAttention(nn.Module):
         h = self.cross_heads
         dh = self.head_dim
 
-        q = self.q_proj(x_btld.permute(0, 2, 1, 3)).view(b, l, t, h, dh).permute(0, 1, 3, 2, 4)
         kv = self.kv_proj(src_blcd).view(b, l, c, 2, h, dh)
         k, v = kv.permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, L, h, C, dh)
-        q = self.q_norm(q)
         k = self.k_norm(k)
 
-        # Per-head FIRE + window homology (B, 1, h, T, C) + ±10 bp flank homology (B, L, h, T, C)
-        bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).permute(0, 3, 1, 2)[:, None]
-        flank_b = torch.matmul(tc_flank.to(scores_dtype := q.dtype), self.flank_bias_w.to(scores_dtype)).permute(0, 1, 4, 2, 3)
-        scores = torch.matmul(q, k.transpose(-1, -2)) * self.scale
-        scores = scores + bias.to(scores.dtype) + flank_b + cross_mask_bias.to(scores.dtype)
-        attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)
-        out = torch.matmul(attn, v)  # (B, L, h, T, dh)
+        if self.diff_cross:
+            # Paired DIFF V2 queries (2*T packed along query axis so K/V over C clades are never duplicated)
+            q = self.q_proj(x_btld.permute(0, 2, 1, 3)).view(b, l, t, h, 2, dh)
+            q = self.q_norm(q).permute(0, 1, 3, 4, 2, 5).reshape(b, l, h, 2 * t, dh)
+            scores = (torch.matmul(q, k.transpose(-1, -2)) * self.scale).view(b, l, h, 2, t, c)
+            bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).view(b, t, c, h, 2).permute(0, 3, 4, 1, 2)[:, None]
+            flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).view(b, l, t, c, h, 2).permute(0, 1, 4, 5, 2, 3)
+            scores = (scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype).unsqueeze(3)).reshape(b, l, h, 2 * t, c)
+            attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)
+            out_pair = torch.matmul(attn, v).view(b, l, h, 2, t, dh)
+            assert self.diff_lambda is not None
+            lam = torch.sigmoid(self.diff_lambda(x_btld)).permute(0, 2, 3, 1).unsqueeze(-1).to(out_pair.dtype)  # (B, L, h, T, 1)
+            out = out_pair[:, :, :, 0] - lam * out_pair[:, :, :, 1]  # (B, L, h, T, dh)
+        else:
+            q = self.q_proj(x_btld.permute(0, 2, 1, 3)).view(b, l, t, h, dh).permute(0, 1, 3, 2, 4)
+            q = self.q_norm(q)
+            bias = self.fire_bias(tc_dist, extra=tc_local, dist_scale=dist_scale).permute(0, 3, 1, 2)[:, None]
+            flank_b = torch.matmul(tc_flank.to(q.dtype), self.flank_bias_w.to(q.dtype)).permute(0, 1, 4, 2, 3)
+            scores = torch.matmul(q, k.transpose(-1, -2)) * self.scale
+            scores = scores + bias.to(scores.dtype) + flank_b.to(scores.dtype) + cross_mask_bias.to(scores.dtype)
+            attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)
+            out = torch.matmul(attn, v)
+
         out = out.permute(0, 3, 1, 2, 4).reshape(b, t, l, self.inner_dim)
         # Zero out positions where all source clades were masked (e.g. N=1 or msa_drop_mask=True)
         out = out * has_any_key.permute(0, 2, 1, 3).to(out.dtype)
@@ -639,14 +764,23 @@ class CladeAxialBlock(nn.Module):
         ffn: int,
         d_src: int,
         *,
+        layer_idx: int = 0,
         cross_heads: int | None = None,
         multiscale_rope: bool = True,
+        row_gate: bool = True,
+        value_residual: bool = True,
+        diff_cross: bool = True,
     ) -> None:
         super().__init__()
         self.row_norm = nn.LayerNorm(dim)
-        self.row_attn = TargetRowAttention(dim, heads, multiscale_rope=multiscale_rope)
+        self.row_attn = TargetRowAttention(
+            dim, heads, layer_idx=layer_idx, multiscale_rope=multiscale_rope,
+            row_gate=row_gate, value_residual=value_residual,
+        )
         self.cross_norm = nn.LayerNorm(dim)
-        self.cross_attn = CladeCrossAttention(dim, heads, d_src=d_src, cross_heads=cross_heads, extra_pair_dim=2)
+        self.cross_attn = CladeCrossAttention(
+            dim, heads, d_src=d_src, cross_heads=cross_heads, extra_pair_dim=2, diff_cross=diff_cross,
+        )
         self.ffn_norm = nn.LayerNorm(dim)
         self.ffn = SwiGLU(dim, ffn)
 
@@ -663,15 +797,18 @@ class CladeAxialBlock(nn.Module):
         row_key_mask: torch.Tensor,
         cross_mask_bias: torch.Tensor,
         has_any_key: torch.Tensor,
+        v0: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         b, t, l, d = x_btld.shape
-        x_btld = x_btld + self.row_attn(
+        row_delta, v0_next = self.row_attn(
             self.row_norm(x_btld).reshape(b * t, l, d),
             cos=cos,
             sin=sin,
             key_mask=row_key_mask,
-        ).view(b, t, l, d)
+            v0=v0,
+        )
+        x_btld = x_btld + row_delta.view(b, t, l, d)
         x_btld = x_btld + self.cross_attn(
             self.cross_norm(x_btld),
             src_blcd,
@@ -683,28 +820,32 @@ class CladeAxialBlock(nn.Module):
             dist_scale=dist_scale,
         )
         x_btld = x_btld + self.ffn(self.ffn_norm(x_btld))
-        return x_btld
+        return x_btld, v0_next
 
 
 class CladeAxialMSA(nn.Module):
-    """Species-Agnostic Clade-Cross Axial MSA Transformer (v6)."""
+    """Species-Agnostic Clade-Cross Axial MSA Transformer (v6-small, ~33.96M)."""
 
     def __init__(
         self,
         dim: int = 512,
         heads: int = 8,
         layers: int = 8,
-        ffn: int = 1536,
+        ffn: int = 1408,
         cross_heads: int | None = None,
         d_src: int = 192,
         src_conv_blocks: int = 2,
+        tgt_conv_blocks: int = 1,
         pool_heads: int = 4,
         stats_dim: int = 0,
         stats_dropout: float = 0.0,
         multiscale_rope: bool = True,
-        own_clade_mask_mode: str = "masked_pos",
+        own_clade_mask_mode: str = "all_pos",
         clade_evo_ctx: bool = True,
         col_prior: float = 0.25,
+        row_gate: bool = True,
+        value_residual: bool = True,
+        diff_cross: bool = True,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -714,6 +855,7 @@ class CladeAxialMSA(nn.Module):
         self.ffn = int(ffn)
         self.d_src = int(d_src)
         self.src_conv_blocks = int(src_conv_blocks)
+        self.tgt_conv_blocks = int(tgt_conv_blocks)
         self.pool_heads = int(pool_heads)
         self.stats_dim = int(stats_dim)
         self.stats_dropout = float(stats_dropout)
@@ -722,8 +864,17 @@ class CladeAxialMSA(nn.Module):
         self.own_clade_mask_mode = own_clade_mask_mode
         self.use_clade_evo_ctx = bool(clade_evo_ctx)
         self.col_prior = float(col_prior)
+        self.row_gate = bool(row_gate)
+        self.value_residual = bool(value_residual)
+        self.diff_cross = bool(diff_cross)
 
         self.target_embed = nn.Embedding(VOCAB, dim)
+        self.target_local_convs = nn.ModuleList(
+            [
+                DepthwiseGatedConvBlock(dim, kernel_size=7, dilation=d, zero_init_out=True)
+                for d in [1, 2][: max(0, self.tgt_conv_blocks)]
+            ]
+        )
         self.target_gap_proj = nn.Linear(2, dim)
         nn.init.normal_(self.target_gap_proj.weight, std=1e-3)
         nn.init.zeros_(self.target_gap_proj.bias)
@@ -749,10 +900,14 @@ class CladeAxialMSA(nn.Module):
             [
                 CladeAxialBlock(
                     dim, heads, ffn, d_src=self.d_src,
+                    layer_idx=idx,
                     cross_heads=self.cross_heads,
                     multiscale_rope=multiscale_rope,
+                    row_gate=self.row_gate,
+                    value_residual=self.value_residual,
+                    diff_cross=self.diff_cross,
                 )
-                for _ in range(layers)
+                for idx in range(layers)
             ]
         )
         self.norm = nn.LayerNorm(dim)
@@ -761,28 +916,31 @@ class CladeAxialMSA(nn.Module):
     def forward_hidden(
         self,
         target_ids: torch.Tensor,          # (B, L, T)
-        source_ids: torch.Tensor,          # (B, L, N) — own-clade masked positions MUST already be MASK_ID
+        source_ids: torch.Tensor,          # (B, L, N)
         target_species: torch.Tensor,      # (B, T) long species indices in [0, N-1]
         clade_id: torch.Tensor,            # (N,) long in [0, C-1]
         clade_onehot: torch.Tensor,        # (N, C) float32
         in_clade_dist: torch.Tensor,       # (N,) float32
         clade_dist: torch.Tensor,          # (N, C) float32
         *,
-        target_mask_pos: torch.Tensor | None = None,  # (B, L, T) bool: positions where own clade must be blocked
-        target_stats: torch.Tensor | None = None,     # (B, T, stats_dim) float32
-        msa_drop_mask: torch.Tensor | None = None,    # (B,) bool: True => pure N=1 single-sequence mode
-        evo_ctx_drop_mask: torch.Tensor | None = None,# (B,) bool: True => drop 9-dim clade_evo_ctx to uniform prior
+        in_clade_min_dist: torch.Tensor | None = None,  # (N,) float32
+        target_mask_pos: torch.Tensor | None = None,    # (B, L, T) bool
+        target_stats: torch.Tensor | None = None,       # (B, T, stats_dim) float32
+        msa_drop_mask: torch.Tensor | None = None,      # (B,) bool: True => pure N=1 single-sequence mode
+        evo_ctx_drop_mask: torch.Tensor | None = None,  # (B,) bool: True => drop 9-dim clade_evo_ctx to prior
         dist_scale: float = DEFAULT_DIST_SCALE,
     ) -> torch.Tensor:
         """Return target hidden states ``(B, L, T, D)``."""
         b, l, t = target_ids.shape
+        bt = b * t
         c = clade_onehot.shape[1]
         device = target_ids.device
 
-        # 1. Target embeddings + ungapped Multi-Scale RoPE
+        # 1. Target embeddings + ungapped local motif/codon conv + ungapped Multi-Scale RoPE
         tok_btl = target_ids.permute(0, 2, 1).contiguous()  # (B, T, L)
-        flat_t = tok_btl.reshape(b * t, l)
+        flat_t = tok_btl.reshape(bt, l)
         valid_t = flat_t != GAP
+        perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
         pos_t = torch.cumsum(valid_t.long(), dim=1)  # fixed monotonic gap pos (v3+ winner)
         cos, sin = self.blocks[0].row_attn.rope.precompute(pos_t)
         row_key_mask = build_row_key_mask(valid_t, legacy_eye_mask=False)
@@ -793,6 +951,11 @@ class CladeAxialMSA(nn.Module):
             dim=-1,
         )
         x = self.target_embed(tok_btl)  # (B, T, L, D)
+        if len(self.target_local_convs) > 0:
+            x = apply_ungapped_conv_blocks(
+                x.reshape(bt, l, self.dim), valid_t, self.target_local_convs,
+                perm=perm_bt, ug_valid=ug_valid_bt,
+            ).view(b, t, l, self.dim)
         x = x + self.target_gap_proj(gap_edge.to(x.dtype))
         if self.stats_proj is not None and target_stats is not None:
             st = target_stats.to(device=device, dtype=x.dtype)
@@ -801,17 +964,19 @@ class CladeAxialMSA(nn.Module):
                 st = st * keep
             x = x + self.stats_proj(st).unsqueeze(2)
 
-        # 2. Source local encoding + vectorized Clade attention pooling (compact d_src)
+        # 2. Gap-invariant source local encoding + vectorized Clade attention pooling (compact d_src)
         src_h = self.source_encoder(source_ids)  # (B, L, N, d_src)
         src_clade, clade_present = self.clade_pool(
-            src_h, source_ids, clade_id, clade_onehot, in_clade_dist, dist_scale=dist_scale,
+            src_h, source_ids, clade_id, clade_onehot, in_clade_dist,
+            in_clade_min_dist=in_clade_min_dist, dist_scale=dist_scale,
         )  # (B, L, C, d_src), (B, C) bool
 
-        # 3. Target-to-Clade distances, window + ±10 bp flank homology, and zero-leak cross-attention mask
+        # 3. Target-to-Clade distances, gap-invariant window + ±10 bp flank homology, and cross-attention mask
         tc_dist = clade_dist[target_species]  # (B, T, C)
         m_pos = (target_ids == MASK_ID) if target_mask_pos is None else target_mask_pos.bool()
         tc_local, tc_flank = build_target_clade_local_homology(
             target_ids, source_ids, clade_onehot, target_mask_pos=m_pos,
+            perm_bt=perm_bt, ug_valid_bt=ug_valid_bt,
         )  # (B, T, C, 2), (B, L, T, C, 2)
 
         target_clades = clade_id[target_species]  # (B, T)
@@ -829,6 +994,8 @@ class CladeAxialMSA(nn.Module):
                 evo_ctx_drop_mask=evo_ctx_drop_mask,
                 col_prior=self.col_prior,
                 dist_scale=dist_scale,
+                perm_bt=perm_bt,
+                ug_valid_bt=ug_valid_bt,
             )  # (B, T, L, 9)
             x = x + self.evo_ctx_proj(evo_ctx.to(x.dtype))
 
@@ -873,8 +1040,9 @@ class CladeAxialMSA(nn.Module):
         )  # (B, 1_or_L, 1, T, C)
         has_any_key = has_any_bool.to(compute_dtype)
 
+        v0 = None
         for blk in self.blocks:
-            x = blk(
+            x, v0 = blk(
                 x,
                 src_clade,
                 tc_dist,
@@ -885,6 +1053,7 @@ class CladeAxialMSA(nn.Module):
                 row_key_mask=row_key_mask,
                 cross_mask_bias=cross_mask_bias,
                 has_any_key=has_any_key,
+                v0=v0,
                 dist_scale=dist_scale,
             )
         return x.permute(0, 2, 1, 3).contiguous()  # (B, L, T, D)
@@ -899,6 +1068,7 @@ class CladeAxialMSA(nn.Module):
         in_clade_dist: torch.Tensor,
         clade_dist: torch.Tensor,
         *,
+        in_clade_min_dist: torch.Tensor | None = None,
         target_mask_pos: torch.Tensor | None = None,
         target_stats: torch.Tensor | None = None,
         msa_drop_mask: torch.Tensor | None = None,
@@ -916,6 +1086,7 @@ class CladeAxialMSA(nn.Module):
             clade_onehot,
             in_clade_dist,
             clade_dist,
+            in_clade_min_dist=in_clade_min_dist,
             target_mask_pos=target_mask_pos,
             target_stats=target_stats,
             msa_drop_mask=msa_drop_mask,
@@ -951,17 +1122,21 @@ def load_clade_axial(
         dim=int(cfg.get("dim", 512)),
         heads=int(cfg.get("heads", 8)),
         layers=int(cfg.get("layers", 8)),
-        ffn=int(cfg.get("ffn", 1536)),
+        ffn=int(cfg.get("ffn", 1408)),
         cross_heads=cfg.get("cross_heads"),
         d_src=int(cfg.get("d_src", 192)),
         src_conv_blocks=int(cfg.get("src_conv_blocks", 2)),
+        tgt_conv_blocks=int(cfg.get("tgt_conv_blocks", 1)),
         pool_heads=int(cfg.get("pool_heads", 4)),
         stats_dim=int(cfg.get("stats_dim", 0)),
         stats_dropout=0.0,
         multiscale_rope=bool(cfg.get("multiscale_rope", True)),
-        own_clade_mask_mode=str(cfg.get("own_clade_mask_mode", "masked_pos")),
+        own_clade_mask_mode=str(cfg.get("own_clade_mask_mode", "all_pos")),
         clade_evo_ctx=bool(cfg.get("clade_evo_ctx", True)),
         col_prior=float(cfg.get("col_prior", 0.25)),
+        row_gate=bool(cfg.get("row_gate", True)),
+        value_residual=bool(cfg.get("value_residual", True)),
+        diff_cross=bool(cfg.get("diff_cross", True)),
     )
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = raw["model"] if isinstance(raw, dict) and "model" in raw else raw

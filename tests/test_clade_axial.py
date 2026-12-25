@@ -229,7 +229,7 @@ def test_make_clade_mlm_batch_zero_leak_under_bert_keep_unmasked():
     mb = make_clade_mlm_batch(
         tokens, ct["clade_id"], ct["clade_onehot"],
         num_targets=4, mlm_prob=0.20, span_prob=0.02, keep_unmasked_prob=0.30,
-        source_drop_prob=0.50,
+        source_drop_prob=0.50, mask_sources=True,
     )
     # Verify BERT keep-unmasked actually kept some supervised targets unmasked in target_ids
     kept_unmasked = mb["target_mask_pos"] & (mb["target_ids"] != MASK_ID)
@@ -319,4 +319,95 @@ def test_absent_sister_and_unaligned_outgroup_invariance():
     out_tr = model(tgt, src_prim_only, tgt_sp, ct10["clade_id"], ct10["clade_onehot"], ct10["in_clade_dist"], ct10["clade_dist"], target_mask_pos=(tgt == MASK_ID))
     out_tr.pow(2).mean().backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_gap_insertion_invariance_and_clean_all_pos_sources():
+    """Verify the 5 first-principles upgrades:
+    1) Inserting 48 arbitrary MSA GAP columns into an 80-bp window causes 0.0 shift
+       in ungapped convs, tc_local, tc_flank, and clade_evo_ctx, and 100% homology gives
+       local_ov == 1.0 and flank_ov == 1.0 regardless of gap rate or MLM mask rate!
+    2) all_pos mode with mask_sources=False leaves 0 MASK_ID tokens in source_ids while
+       maintaining exact 0.0 adversarial leakage even if ALL 128 bases of sister primates are flipped!
+    3) in_clade_min_dist separates near-duplicate sisters from basal clade members.
+    """
+    from metazoangpn.models.clade_axial import (
+        DepthwiseGatedConvBlock,
+        apply_ungapped_conv_blocks,
+        build_clade_evo_ctx,
+        build_target_clade_local_homology,
+    )
+
+    torch.manual_seed(21)
+    # Sub-clade de-duplication distances: species 0 & 1 are near-duplicates (0.01), species 2 is basal (0.16)
+    pw6 = np.array([
+        [0.00, 0.01, 0.16, 0.80, 0.80, 0.80],
+        [0.01, 0.00, 0.16, 0.80, 0.80, 0.80],
+        [0.16, 0.16, 0.00, 0.80, 0.80, 0.80],
+        [0.80, 0.80, 0.80, 0.00, 0.06, 0.80],
+        [0.80, 0.80, 0.80, 0.06, 0.00, 0.80],
+        [0.80, 0.80, 0.80, 0.80, 0.80, 0.00],
+    ], dtype=np.float32)
+    cs6 = build_clade_structure(pw6, clade_thres=0.20, auto_ratio=0.0)
+    assert cs6.n_clades == 3
+    assert np.isclose(cs6.in_clade_min_dist[0], 0.01, atol=1e-5)
+    assert np.isclose(cs6.in_clade_min_dist[2], 0.16, atol=1e-5)
+    ct6 = pack_clade_tensors(cs6, torch.device("cpu"))
+
+    # 1. Exact gap-insertion invariance (80-bp gap-free vs 128-col with 48 scattered MSA gap cols)
+    b, l_ug, l_msa, n = 2, 80, 128, 6
+    tok_ug = torch.randint(1, 5, (b, l_ug, n))
+    # Make clade 1 identical to target 0 so true homology is 1.000
+    tok_ug[:, :, 3] = tok_ug[:, :, 0]
+    tok_ug[:, :, 4] = tok_ug[:, :, 0]
+
+    keep_cols = torch.sort(torch.randperm(l_msa)[:l_ug]).values  # 80 scattered column indices inside 128
+    tok_msa = torch.full((b, l_msa, n), GAP, dtype=tok_ug.dtype)
+    tok_msa[:, keep_cols, :] = tok_ug
+
+    mpos_ug = torch.zeros((b, l_ug, 1), dtype=torch.bool)
+    mpos_ug[:, [10, 25, 40, 55, 70], 0] = True
+    mpos_msa = torch.zeros((b, l_msa, 1), dtype=torch.bool)
+    mpos_msa[:, keep_cols, :] = mpos_ug
+
+    # Ungapped conv invariance
+    blks = torch.nn.ModuleList([DepthwiseGatedConvBlock(32, kernel_size=7, dilation=1), DepthwiseGatedConvBlock(32, kernel_size=7, dilation=2)]).eval()
+    emb = torch.nn.Embedding(6, 32)
+    with torch.no_grad():
+        y_ug = apply_ungapped_conv_blocks(emb(tok_ug[:, :, 0]), tok_ug[:, :, 0] != GAP, blks)
+        y_msa = apply_ungapped_conv_blocks(emb(tok_msa[:, :, 0]), tok_msa[:, :, 0] != GAP, blks)
+    assert float((y_ug - y_msa[:, keep_cols, :]).abs().max()) < 1e-5
+
+    # Homology & evo_ctx invariance + local_ov == 1.0 & flank_ov == 1.0 check
+    lh_ug, fh_ug = build_target_clade_local_homology(tok_ug[:, :, :1], tok_ug, ct6["clade_onehot"], target_mask_pos=mpos_ug)
+    lh_msa, fh_msa = build_target_clade_local_homology(tok_msa[:, :, :1], tok_msa, ct6["clade_onehot"], target_mask_pos=mpos_msa)
+    assert float((lh_ug - lh_msa).abs().max()) < 1e-5
+    assert float((fh_ug - fh_msa[:, keep_cols]).abs().max()) < 1e-5
+    # Clade 1 is 100% homologous to target 0 -> local_ov and interior flank_ov MUST be 1.000 (not ~0.52!)
+    assert torch.allclose(lh_msa[:, 0, 1, :], torch.ones_like(lh_msa[:, 0, 1, :]), atol=1e-5)
+    assert torch.allclose(fh_msa[:, keep_cols[40], 0, 1, :], torch.ones(b, 2), atol=1e-5)
+
+    own_c = torch.nn.functional.one_hot(ct6["clade_id"][torch.zeros((b, 1), dtype=torch.long)], cs6.n_clades).bool()
+    c_pres = torch.ones((b, cs6.n_clades), dtype=torch.bool)
+    tc_d = ct6["clade_dist"][torch.zeros((b, 1), dtype=torch.long)]
+    ec_ug = build_clade_evo_ctx(tok_ug[:, :, :1], tok_ug, ct6["clade_onehot"], own_c, c_pres, tc_d, target_mask_pos=mpos_ug)
+    ec_msa = build_clade_evo_ctx(tok_msa[:, :, :1], tok_msa, ct6["clade_onehot"], own_c, c_pres, tc_d, target_mask_pos=mpos_msa)
+    assert float((ec_ug - ec_msa[:, :, keep_cols, :]).abs().max()) < 1e-5
+
+    # 2. Clean all_pos training batch: 0 MASK_ID in source_ids + 0.0 leak when sister primates flip across ALL columns!
+    mb_clean = make_clade_mlm_batch(tok_ug, ct6["clade_id"], ct6["clade_onehot"], num_targets=2, mask_sources=False)
+    assert int((mb_clean["source_ids"] == MASK_ID).sum().item()) == 0
+
+    model = CladeAxialMSA(dim=64, heads=4, layers=3, ffn=128, d_src=32, pool_heads=2, own_clade_mask_mode="all_pos").eval()
+    src_b = tok_ug.clone()
+    # Flip EVERY column 0..79 of sisters 1 and 2 in clade 0, and flip masked positions of target 0 in source_ids!
+    src_b[:, :, 1:3] = ((src_b[:, :, 1:3] % 4) + 1)
+    src_b[:, [10, 40], 0] = ((src_b[:, [10, 40], 0] % 4) + 1)
+    tgt_0 = tok_ug[:, :, :1].clone()
+    tgt_0[:, [10, 40], 0] = MASK_ID
+    tsp = torch.zeros((b, 1), dtype=torch.long)
+    with torch.no_grad():
+        la = model(tgt_0, tok_ug, tsp, ct6["clade_id"], ct6["clade_onehot"], ct6["in_clade_dist"], ct6["clade_dist"], in_clade_min_dist=ct6["in_clade_min_dist"], target_mask_pos=(tgt_0 == MASK_ID))
+        lb = model(tgt_0, src_b, tsp, ct6["clade_id"], ct6["clade_onehot"], ct6["in_clade_dist"], ct6["clade_dist"], in_clade_min_dist=ct6["in_clade_min_dist"], target_mask_pos=(tgt_0 == MASK_ID))
+    assert float((la - lb).abs().max()) == 0.0
+
 

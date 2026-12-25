@@ -177,18 +177,16 @@ def make_clade_mlm_batch(
     col_exp: float = 1.0,
     col_floor: float = 0.5,
     col_cov_k: float = 4.0,
+    mask_sources: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build a 100% zero-leak clade-masked training batch for ``CladeAxialMSA``.
 
-    For every selected target ``(b, t)`` and masked position ``l``:
-      - ``labels[b, l, t] = tokens[b, l, target_species[b, t]]``;
-      - ``target_ids[b, l, t]`` is replaced with ``MASK_ID`` with prob
-        ``1 - keep_unmasked_prob`` (BERT 90/10 rule);
-      - ``source_ids[b, l, s]`` is ALWAYS replaced with ``MASK_ID`` for EVERY
-        species ``s`` belonging to ``clade_id[target_species[b, t]]`` (zero leak
-        through ``SourceLocalEncoder`` and ``CladeAttentionPool``);
-      - ``target_mask_pos[b, l, t] = True`` (blocks own clade in ``ColCrossAttention``
-        and excludes position ``l`` from ``local_homology``).
+    When ``mask_sources=False`` (used with ``own_clade_mask_mode="all_pos"``),
+    every target is strictly blocked from reading its own clade across all 128
+    positions, so ``source_ids`` stays 100% free of ``MASK_ID`` holes — matching
+    single-variant VEP inference where all outgroup clades are 100% unmasked.
+    When ``mask_sources=True`` (used with ``masked_pos`` / ``hybrid``), all
+    members of each target's clade are replaced with ``MASK_ID`` at masked cols.
     """
     b, l, n = tokens.shape
     c = clade_onehot.shape[1]
@@ -231,17 +229,15 @@ def make_clade_mlm_batch(
     labels = raw_targets.clone()
     labels[~base_mask] = -100
 
-    # Source masking: mask ALL species in target_clade at EVERY masked position of that target!
-    # Map (B, L, T) bool -> (B, L, C) via scatter_add -> (B, L, N) via gather on clade_id
-    target_clades = clade_id[target_species]  # (B, T)
-    tc_exp = target_clades[:, None, :].expand(b, l, t)
-    clade_masked_cnt = torch.zeros((b, l, c), dtype=torch.int32, device=device)
-    clade_masked_cnt.scatter_add_(2, tc_exp, base_mask.to(torch.int32))
-    clade_masked = clade_masked_cnt > 0  # (B, L, C)
-    src_masked = clade_masked[:, :, clade_id] & (tokens != GAP)  # (B, L, N)
-
     source_ids = tokens.clone()
-    source_ids[src_masked] = MASK_ID
+    if mask_sources:
+        target_clades = clade_id[target_species]  # (B, T)
+        tc_exp = target_clades[:, None, :].expand(b, l, t)
+        clade_masked_cnt = torch.zeros((b, l, c), dtype=torch.int32, device=device)
+        clade_masked_cnt.scatter_add_(2, tc_exp, base_mask.to(torch.int32))
+        clade_masked = clade_masked_cnt > 0  # (B, L, C)
+        src_masked = clade_masked[:, :, clade_id] & (tokens != GAP)  # (B, L, N)
+        source_ids[src_masked] = MASK_ID
 
     # Optional non-target source species dropout (simulates variable/sparse/skewed trees at inference)
     if source_drop_prob > 0.0 and source_drop_max_frac > 0.0:
@@ -329,6 +325,7 @@ def evaluate_tracks(
                         col_exp=args.col_exp,
                         col_floor=args.col_floor,
                         col_cov_k=args.col_cov_k,
+                        mask_sources=(args.own_clade_mask_mode != "all_pos"),
                     )
                     m = mb["weight"] > 0
                     tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
@@ -341,6 +338,7 @@ def evaluate_tracks(
                             ct["clade_onehot"],
                             ct["in_clade_dist"],
                             ct["clade_dist"],
+                            in_clade_min_dist=ct["in_clade_min_dist"],
                             target_mask_pos=mb["target_mask_pos"],
                             target_stats=tgt_st,
                             dist_scale=args.dist_scale,
@@ -375,16 +373,20 @@ def main() -> None:
                     help="repeatable name:window_dir[:weight], e.g. exon:data-root/windows/Amniota50_exon160:0.40")
     ap.add_argument("--phylo", type=Path, required=True, help="dir with pairwise.npy and optional species_stats.npy")
     ap.add_argument("--out", type=Path, required=True)
-    # Architecture (default = lean v6-small 31.57M, <v5 34.7M and 6.3x smaller than GPN-Star-V100)
+    # Architecture (default = lean v6-small 33.96M, <v5 34.7M and 5.9x smaller than GPN-Star-V100)
     ap.add_argument("--dim", type=int, default=512)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--cross-heads", type=int, default=None)
     ap.add_argument("--layers", type=int, default=8)
-    ap.add_argument("--ffn", type=int, default=1536)
+    ap.add_argument("--ffn", type=int, default=1408)
     ap.add_argument("--d-src", type=int, default=192)
     ap.add_argument("--src-conv-blocks", type=int, default=2)
+    ap.add_argument("--tgt-conv-blocks", type=int, default=1)
     ap.add_argument("--pool-heads", type=int, default=4)
-    ap.add_argument("--own-clade-mask-mode", choices=("masked_pos", "all_pos", "hybrid"), default="hybrid")
+    ap.add_argument("--own-clade-mask-mode", choices=("masked_pos", "all_pos", "hybrid"), default="all_pos")
+    ap.add_argument("--row-gate", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--value-residual", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--diff-cross", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--clade-thres", type=float, default=0.20)
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
@@ -500,6 +502,7 @@ def main() -> None:
         cross_heads=args.cross_heads,
         d_src=args.d_src,
         src_conv_blocks=args.src_conv_blocks,
+        tgt_conv_blocks=args.tgt_conv_blocks,
         pool_heads=args.pool_heads,
         stats_dim=stats_dim,
         stats_dropout=args.stats_dropout,
@@ -507,6 +510,9 @@ def main() -> None:
         own_clade_mask_mode=args.own_clade_mask_mode,
         clade_evo_ctx=args.clade_evo_ctx,
         col_prior=args.col_prior,
+        row_gate=args.row_gate,
+        value_residual=args.value_residual,
+        diff_cross=args.diff_cross,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -563,8 +569,12 @@ def main() -> None:
             "ffn": args.ffn,
             "d_src": args.d_src,
             "src_conv_blocks": args.src_conv_blocks,
+            "tgt_conv_blocks": args.tgt_conv_blocks,
             "pool_heads": args.pool_heads,
             "own_clade_mask_mode": args.own_clade_mask_mode,
+            "row_gate": args.row_gate,
+            "value_residual": args.value_residual,
+            "diff_cross": args.diff_cross,
             "clade_thres": args.clade_thres,
             "clade_auto_ratio": args.clade_auto_ratio,
             "n_species": cs.n_species,
@@ -666,6 +676,7 @@ def main() -> None:
                 col_exp=args.col_exp,
                 col_floor=args.col_floor,
                 col_cov_k=args.col_cov_k,
+                mask_sources=(args.own_clade_mask_mode != "all_pos"),
             )
             msa_drop = None
             if args.msa_drop_prob > 0.0:
@@ -688,6 +699,7 @@ def main() -> None:
                         ct["clade_onehot"],
                         ct["in_clade_dist"],
                         ct["clade_dist"],
+                        in_clade_min_dist=ct["in_clade_min_dist"],
                         target_mask_pos=mb["target_mask_pos"],
                         target_stats=tgt_st,
                         msa_drop_mask=msa_drop,

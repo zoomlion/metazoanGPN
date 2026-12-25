@@ -247,6 +247,7 @@ def main() -> None:
                         ct["clade_onehot"],
                         ct["in_clade_dist"],
                         ct["clade_dist"],
+                        in_clade_min_dist=ct["in_clade_min_dist"],
                         target_mask_pos=tgt_mpos,
                         target_stats=tgt_st,
                         evo_ctx_drop_mask=evo_drop_t,

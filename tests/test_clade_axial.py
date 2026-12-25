@@ -248,13 +248,31 @@ def test_make_clade_mlm_batch_zero_leak_under_bert_keep_unmasked():
     model = CladeAxialMSA(dim=32, heads=4, layers=2, ffn=64, d_src=16, pool_heads=2).eval()
     # Flip a kept-unmasked target base in tokens & target_ids -> wait: target_ids carries it in residual stream
     # (that's expected for BERT 10% unchanged); check specifically build_target_clade_local_homology!
-    from metazoangpn.models.clade_axial import build_target_clade_local_homology
+    from metazoangpn.models.clade_axial import build_clade_evo_ctx, build_target_clade_local_homology
     tgt_pert = mb["target_ids"].clone()
     tgt_pert[kept_unmasked] = ((tgt_pert[kept_unmasked] % 4) + 1)
     lh1, fh1 = build_target_clade_local_homology(mb["target_ids"], mb["source_ids"], ct["clade_onehot"], target_mask_pos=mb["target_mask_pos"])
     lh2, fh2 = build_target_clade_local_homology(tgt_pert, mb["source_ids"], ct["clade_onehot"], target_mask_pos=mb["target_mask_pos"])
     assert float((lh1 - lh2).abs().max()) == 0.0
     assert float((fh1 - fh2).abs().max()) == 0.0
+
+    # Also verify build_clade_evo_ctx has 0.0 leak at BERT 10% kept-unmasked positions AND bounds flank_agree in [0, 1]
+    own_c = torch.nn.functional.one_hot(ct["clade_id"][mb["target_species"]], num_classes=cs.n_clades).bool()
+    c_pres = torch.matmul((mb["source_ids"] != GAP).any(dim=1).float(), ct["clade_onehot"]) > 0.5
+    tc_d = ct["clade_dist"][mb["target_species"]]
+    ec1 = build_clade_evo_ctx(mb["target_ids"], mb["source_ids"], ct["clade_onehot"], own_c, c_pres, tc_d, target_mask_pos=mb["target_mask_pos"])
+    ec2 = build_clade_evo_ctx(tgt_pert, mb["source_ids"], ct["clade_onehot"], own_c, c_pres, tc_d, target_mask_pos=mb["target_mask_pos"])
+    assert float((ec1 - ec2).abs().max()) == 0.0
+    assert float(ec1[..., 8].max()) <= 1.0 + 1e-6 and float(ec1[..., 8].min()) >= -1e-6
+    # Verify clade-balancing: duplicating clade 1 (5 -> 10 members, 2x size) keeps clade 1's total vote at 1.0 (0.0 p4 shift!)
+    pw_dup = _make_clustered_tree([5, 10, 5, 5, 5, 5], intra=0.05, inter=0.80)
+    cs_dup = build_clade_structure(pw_dup, clade_thres=0.20, auto_ratio=0.20)
+    ct_dup = pack_clade_tensors(cs_dup, torch.device("cpu"))
+    src_dup = torch.cat([mb["source_ids"][:, :, :10], mb["source_ids"][:, :, 5:10], mb["source_ids"][:, :, 10:]], dim=2)
+    tsp_0 = torch.zeros((4, 1), dtype=torch.long)
+    ec_orig = build_clade_evo_ctx(mb["target_ids"][:, :, :1], mb["source_ids"], ct["clade_onehot"], torch.nn.functional.one_hot(ct["clade_id"][tsp_0], cs.n_clades).bool(), torch.matmul((mb["source_ids"] != GAP).any(dim=1).float(), ct["clade_onehot"]) > 0.5, ct["clade_dist"][tsp_0], target_mask_pos=mb["target_mask_pos"][:, :, :1])
+    ec_dup = build_clade_evo_ctx(mb["target_ids"][:, :, :1], src_dup, ct_dup["clade_onehot"], torch.nn.functional.one_hot(ct_dup["clade_id"][tsp_0], cs_dup.n_clades).bool(), torch.matmul((src_dup != GAP).any(dim=1).float(), ct_dup["clade_onehot"]) > 0.5, ct_dup["clade_dist"][tsp_0], target_mask_pos=mb["target_mask_pos"][:, :, :1])
+    assert float((ec_orig[..., :6] - ec_dup[..., :6]).abs().max()) < 1e-5
 
 
 def test_absent_sister_and_unaligned_outgroup_invariance():

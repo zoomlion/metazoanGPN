@@ -147,6 +147,8 @@ def main() -> None:
                     help="v6 inference tuning: switch masked_pos (keep sister flanks) vs all_pos (block sister clade everywhere)")
     ap.add_argument("--seq-blend", type=float, default=0.0,
                     help="v6 inference tuning: (1-a)*LLR_MSA + a*LLR_N1 (positive blends cis-grammar; negative subtracts neutral mutability)")
+    ap.add_argument("--drop-evo-ctx", action="store_true",
+                    help="v6 diagnostic: ablate 9-dim clade_evo_ctx at inference to measure pure CrossAttention + RowAttention")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -235,6 +237,7 @@ def main() -> None:
                 tgt_sp = torch.zeros((2 * bs_eff, 1), dtype=torch.long, device=device)
                 tgt_st = st_t.unsqueeze(0).expand(2 * bs_eff, -1, -1) if st_t is not None else None
                 tgt_mpos = (tgt_ids == MASK_ID)
+                evo_drop_t = torch.ones((2 * bs_eff,), dtype=torch.bool, device=device) if args.drop_evo_ctx else None
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     lg = model(
                         tgt_ids,
@@ -246,6 +249,7 @@ def main() -> None:
                         ct["clade_dist"],
                         target_mask_pos=tgt_mpos,
                         target_stats=tgt_st,
+                        evo_ctx_drop_mask=evo_drop_t,
                         dist_scale=dist_scale,
                         query_pos=qpos_base,
                         query_target=0,

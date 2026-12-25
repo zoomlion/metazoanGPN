@@ -444,6 +444,90 @@ def build_target_clade_local_homology(
     return tc_local, tc_flank
 
 
+def build_clade_evo_ctx(
+    target_ids: torch.Tensor,         # (B, L, T)
+    source_ids: torch.Tensor,         # (B, L, N)
+    clade_onehot: torch.Tensor,       # (N, C) float32
+    own_clade: torch.Tensor,          # (B, T, C) bool
+    clade_present: torch.Tensor,      # (B, C) bool
+    tc_dist: torch.Tensor,            # (B, T, C) float32
+    *,
+    target_mask_pos: torch.Tensor,    # (B, L, T) bool
+    msa_drop_mask: torch.Tensor | None = None,      # (B,) bool
+    evo_ctx_drop_mask: torch.Tensor | None = None,  # (B,) bool
+    col_prior: float = 0.25,
+    dist_scale: float = DEFAULT_DIST_SCALE,
+    flank_radius: int = 10,
+) -> torch.Tensor:
+    """Clade-balanced 9-dim zero-leak evolutionary profile ``(B, T, L, 9)``.
+
+    Upgrades ``axial.py``'s ``build_col_evo_ctx`` from flat species counting
+    (which overweights 40 mammals vs 1 bird) to 1-vote-per-clade phylogenetic
+    counting strictly excluding ``own_clade`` and window-absent (all-gap) clades:
+      - ``[0:4]``: Dirichlet(``col_prior``)-smoothed outgroup clade base probs ``p4``
+      - ``[4]``  : normalized Shannon entropy ``H / log(4)`` in ``[0, 1]``
+      - ``[5]``  : ``rel_cov`` — observed ACGT clades / window-present outgroup clades
+      - ``[6]``  : ``tree_cov`` — branch-distance-weighted clade support
+      - ``[7]``  : ``self_agree`` — target base prob under ``p4`` (0 at mask/gap/c_eff==0)
+      - ``[8]``  : ``flank_agree`` — hollow ``±flank_radius`` mean of ``self_agree``
+    """
+    b, l, t = target_ids.shape
+    sp_present = (source_ids != GAP).any(dim=1)  # (B, N)
+    s_obs = (((source_ids >= 1) & (source_ids <= 4)) & sp_present[:, None, :]).to(torch.float32)  # (B, L, N)
+    s_oh = F.one_hot(source_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * s_obs.unsqueeze(-1)
+
+    oh_f = clade_onehot.to(torch.float32)  # (N, C)
+    c_obs_cnt = torch.matmul(s_obs, oh_f)  # (B, L, C)
+    c_has_acgt = (c_obs_cnt > 0.0).to(torch.float32)  # (B, L, C)
+    c_base_prob = torch.matmul(s_oh.permute(0, 1, 3, 2), oh_f) / c_obs_cnt.clamp(min=1.0).unsqueeze(2)  # (B, L, 4, C)
+
+    # Strictly exclude own_clade and window-absent (all-GAP) clades -> exact outgroup-addition invariance & 0 leak
+    allow_tc = (~own_clade) & clade_present[:, None, :]  # (B, T, C)
+    if msa_drop_mask is not None:
+        allow_tc = allow_tc & (~msa_drop_mask.to(device=target_ids.device, dtype=torch.bool)).view(b, 1, 1)
+    if evo_ctx_drop_mask is not None:
+        allow_tc = allow_tc & (~evo_ctx_drop_mask.to(device=target_ids.device, dtype=torch.bool)).view(b, 1, 1)
+    allow_f = allow_tc.to(torch.float32)  # (B, T, C)
+
+    # Clade-equal base counts for each target: (B, L, 4, C) x (B, C, T) -> (B, L, T, 4)
+    allow_bct = allow_f.transpose(1, 2)  # (B, C, T)
+    base_cnt = torch.matmul(c_base_prob, allow_bct[:, None, :, :]).permute(0, 1, 3, 2)  # (B, L, T, 4)
+    c_eff = torch.matmul(c_has_acgt, allow_bct).unsqueeze(-1)  # (B, L, T, 1)
+
+    if col_prior > 0.0:
+        p4 = (base_cnt + float(col_prior)) / (c_eff + 4.0 * float(col_prior))
+    else:
+        p4 = base_cnt / c_eff.clamp(min=1.0)
+    col_entropy = -(p4 * p4.clamp(min=1e-9).log()).sum(dim=-1, keepdim=True) / math.log(4.0)
+
+    c_avail = allow_f.sum(dim=-1)[:, None, :, None].expand(b, l, t, 1)  # (B, L, T, 1)
+    rel_cov = c_eff / c_avail.clamp(min=1.0)
+
+    d_norm = (tc_dist.float() / float(dist_scale)).clamp(min=0.0)  # (B, T, C)
+    aw_bct = (allow_f * d_norm).transpose(1, 2)  # (B, C, T)
+    d_obs = torch.matmul(c_has_acgt, aw_bct).unsqueeze(-1)  # (B, L, T, 1)
+    d_avail = (allow_f * d_norm).sum(dim=-1)[:, None, :, None].expand(b, l, t, 1)
+    tree_cov = d_obs / d_avail.clamp(min=1e-6)
+
+    has_far = (c_eff > 0.0).to(torch.float32)  # (B, L, T, 1)
+    t_unmasked = (((target_ids >= 1) & (target_ids <= 4)) & (~target_mask_pos.bool())).to(torch.float32)  # (B, L, T)
+    t_oh = F.one_hot(target_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * t_unmasked.unsqueeze(-1)
+    self_agree = (p4 * t_oh).sum(dim=-1, keepdim=True) * has_far  # strictly 0 at masked pos, GAP, and c_eff==0
+
+    r = int(flank_radius)
+    k = 2 * r + 1
+    sa_valid = t_unmasked * has_far.squeeze(-1)  # (B, L, T)
+    sa_val = self_agree.squeeze(-1) * sa_valid   # prevents flank_agree > 1.0 when c_eff == 0
+    sv_flat = sa_val.permute(0, 2, 1).reshape(b * t, 1, l)
+    sc_flat = sa_valid.permute(0, 2, 1).reshape(b * t, 1, l)
+    fa_sum = (float(k) * F.avg_pool1d(sv_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - sv_flat).clamp(min=0.0)
+    fa_cnt = (float(k) * F.avg_pool1d(sc_flat, kernel_size=k, stride=1, padding=r, count_include_pad=True) - sc_flat).clamp(min=0.0)
+    flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, t, l).permute(0, 2, 1).unsqueeze(-1)
+
+    ctx_blt = torch.cat([p4, col_entropy, rel_cov, tree_cov, self_agree, flank_agree], dim=-1)  # (B, L, T, 9)
+    return ctx_blt.permute(0, 2, 1, 3).contiguous()  # (B, T, L, 9)
+
+
 class TargetRowAttention(nn.Module):
     """Independent per-target Multi-Scale RoPE RowAttention with QK-Norm."""
 
@@ -619,6 +703,8 @@ class CladeAxialMSA(nn.Module):
         stats_dropout: float = 0.0,
         multiscale_rope: bool = True,
         own_clade_mask_mode: str = "masked_pos",
+        clade_evo_ctx: bool = True,
+        col_prior: float = 0.25,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -634,11 +720,20 @@ class CladeAxialMSA(nn.Module):
         self.multiscale_rope = bool(multiscale_rope)
         assert own_clade_mask_mode in ("masked_pos", "all_pos", "hybrid")
         self.own_clade_mask_mode = own_clade_mask_mode
+        self.use_clade_evo_ctx = bool(clade_evo_ctx)
+        self.col_prior = float(col_prior)
 
         self.target_embed = nn.Embedding(VOCAB, dim)
         self.target_gap_proj = nn.Linear(2, dim)
         nn.init.normal_(self.target_gap_proj.weight, std=1e-3)
         nn.init.zeros_(self.target_gap_proj.bias)
+
+        if self.use_clade_evo_ctx:
+            self.evo_ctx_proj = nn.Linear(9, dim)
+            nn.init.normal_(self.evo_ctx_proj.weight, std=1e-3)
+            nn.init.zeros_(self.evo_ctx_proj.bias)
+        else:
+            self.evo_ctx_proj = None
 
         if self.stats_dim > 0:
             self.stats_proj = nn.Linear(self.stats_dim, dim)
@@ -676,6 +771,7 @@ class CladeAxialMSA(nn.Module):
         target_mask_pos: torch.Tensor | None = None,  # (B, L, T) bool: positions where own clade must be blocked
         target_stats: torch.Tensor | None = None,     # (B, T, stats_dim) float32
         msa_drop_mask: torch.Tensor | None = None,    # (B,) bool: True => pure N=1 single-sequence mode
+        evo_ctx_drop_mask: torch.Tensor | None = None,# (B,) bool: True => drop 9-dim clade_evo_ctx to uniform prior
         dist_scale: float = DEFAULT_DIST_SCALE,
     ) -> torch.Tensor:
         """Return target hidden states ``(B, L, T, D)``."""
@@ -720,6 +816,22 @@ class CladeAxialMSA(nn.Module):
 
         target_clades = clade_id[target_species]  # (B, T)
         own_clade = F.one_hot(target_clades, num_classes=c).bool()  # (B, T, C)
+        if self.evo_ctx_proj is not None:
+            evo_ctx = build_clade_evo_ctx(
+                target_ids,
+                source_ids,
+                clade_onehot,
+                own_clade,
+                clade_present,
+                tc_dist,
+                target_mask_pos=m_pos,
+                msa_drop_mask=msa_drop_mask,
+                evo_ctx_drop_mask=evo_ctx_drop_mask,
+                col_prior=self.col_prior,
+                dist_scale=dist_scale,
+            )  # (B, T, L, 9)
+            x = x + self.evo_ctx_proj(evo_ctx.to(x.dtype))
+
         clade_sizes = clade_onehot.sum(dim=0)  # (C,)
         own_has_sisters = (clade_sizes[target_clades] > 1.5)  # (B, T)
         if self.own_clade_mask_mode == "all_pos":
@@ -790,6 +902,7 @@ class CladeAxialMSA(nn.Module):
         target_mask_pos: torch.Tensor | None = None,
         target_stats: torch.Tensor | None = None,
         msa_drop_mask: torch.Tensor | None = None,
+        evo_ctx_drop_mask: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
         mask_sel: torch.Tensor | None = None,
         query_pos: torch.Tensor | None = None,
@@ -806,6 +919,7 @@ class CladeAxialMSA(nn.Module):
             target_mask_pos=target_mask_pos,
             target_stats=target_stats,
             msa_drop_mask=msa_drop_mask,
+            evo_ctx_drop_mask=evo_ctx_drop_mask,
             dist_scale=dist_scale,
         )
         if mask_sel is not None:
@@ -846,6 +960,8 @@ def load_clade_axial(
         stats_dropout=0.0,
         multiscale_rope=bool(cfg.get("multiscale_rope", True)),
         own_clade_mask_mode=str(cfg.get("own_clade_mask_mode", "masked_pos")),
+        clade_evo_ctx=bool(cfg.get("clade_evo_ctx", True)),
+        col_prior=float(cfg.get("col_prior", 0.25)),
     )
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = raw["model"] if isinstance(raw, dict) and "model" in raw else raw

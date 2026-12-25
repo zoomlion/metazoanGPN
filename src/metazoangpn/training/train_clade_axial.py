@@ -388,6 +388,10 @@ def main() -> None:
     ap.add_argument("--clade-thres", type=float, default=0.20)
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
+    ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--col-prior", type=float, default=0.25)
+    ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.20,
+                    help="drop 9-dim clade_evo_ctx to uniform prior on this fraction of steps so CrossAttention never slacks")
     ap.add_argument("--no-stats", action="store_true")
     ap.add_argument("--stats-dropout", type=float, default=0.15)
     # Masking & augmentation
@@ -501,6 +505,8 @@ def main() -> None:
         stats_dropout=args.stats_dropout,
         multiscale_rope=True,
         own_clade_mask_mode=args.own_clade_mask_mode,
+        clade_evo_ctx=args.clade_evo_ctx,
+        col_prior=args.col_prior,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -576,6 +582,9 @@ def main() -> None:
             "keep_unmasked_prob": args.keep_unmasked_prob,
             "source_drop_prob": args.source_drop_prob,
             "msa_drop_prob": args.msa_drop_prob,
+            "clade_evo_ctx": args.clade_evo_ctx,
+            "col_prior": args.col_prior,
+            "evo_ctx_drop_prob": args.evo_ctx_drop_prob,
             "col_weight": args.col_weight,
             "col_exp": args.col_exp,
             "col_floor": args.col_floor,
@@ -662,6 +671,9 @@ def main() -> None:
             if args.msa_drop_prob > 0.0:
                 # Always pass fixed-shape (B,) bool tensor so torch.compile keeps one static graph
                 msa_drop = torch.rand((tokens.shape[0],), device=device) < float(args.msa_drop_prob)
+            evo_ctx_drop = None
+            if args.clade_evo_ctx and args.evo_ctx_drop_prob > 0.0:
+                evo_ctx_drop = torch.rand((tokens.shape[0],), device=device) < float(args.evo_ctx_drop_prob)
             m = mb["weight"] > 0
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
@@ -679,6 +691,7 @@ def main() -> None:
                         target_mask_pos=mb["target_mask_pos"],
                         target_stats=tgt_st,
                         msa_drop_mask=msa_drop,
+                        evo_ctx_drop_mask=evo_ctx_drop,
                         dist_scale=args.dist_scale,
                         mask_sel=m,
                     )

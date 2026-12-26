@@ -654,6 +654,9 @@ def main() -> None:
     if args.compile:
         if len(ct_list) > 1:
             torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 16)
+            # PyTorch 2.6 DDPOptimizer crashes on SymInt outputs across subgraph splits
+            # when clade dimension C varies across steps (AttributeError: 'int' has no 'meta').
+            torch._dynamo.config.optimize_ddp = False
         raw_m = model
         raw_m._eager_forward_hidden = raw_m.forward_hidden  # type: ignore[attr-defined]
         raw_m.forward_hidden = torch.compile(raw_m.forward_hidden)  # type: ignore[method-assign]

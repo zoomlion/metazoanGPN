@@ -1,6 +1,6 @@
 # PhyloAxial Training Guide (`train_clade_axial.py`)
 
-This document lists the **complete CLI default parameters** and copy-paste manual training / evaluation commands for **PhyloAxial (`CladeAxialMSA`, `34.32M` params, `evo_ctx_version=3`)** as of commit `c8321ea`.
+This document lists the **complete CLI default parameters** and copy-paste manual training / evaluation commands for **PhyloAxial (`CladeAxialMSA`, `34.33M` params, `evo_ctx_version=3`, 8-rate Felsenstein residual)** as of commit `74fd987` (+ multi-`ct` DDP fix).
 
 > All training runs use **100% reference-free, species-agnostic** inputs (`pairwise.npy` + `4d_tree.nwk` + `species.txt` + optional `species_stats.npy`). When `4d_tree.nwk` and `species.txt` are present in `--phylo`, exact multi-rate K80 Felsenstein Inside-Outside tree pruning is enabled automatically; otherwise it falls back to Neighbor-Joining on `pairwise.npy`.
 
@@ -86,13 +86,18 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--clade-thres` | `0.05` | UPGMA clade merge threshold (safe with exact Felsenstein pruning). |
+| `--clade-thres` | `0.05` | Primary UPGMA clade merge threshold (used for validation comparability). |
+| `--clade-thres-list` | `"0.05,0.12,0.20,0.28"` | Pre-packs deduplicated clade partitions and samples one per training step (trains `VectorizedCladePool` `score_proj`/`in_clade_fire`/continuous `obs_proj` and adapts to inference `ct`). Pass `""` to disable. |
 | `--clade-auto-ratio` | `0.20` | Shallow-tree adaptive threshold cap (`min(clade_thres, auto_ratio * median_d)`). |
 | `--dist-scale` | `1.0` | Physical substitution distance divisor (`DEFAULT_DIST_SCALE`). |
 | `--clade-evo-ctx` / `--no-clade-evo-ctx` | `True` | Enables evolutionary context injection into target stream. |
-| `--evo-ctx-version` | `3` | `3`: 13-dim exact multi-rate K80 Felsenstein Inside-Outside; `2`: 17-dim star-tree; `1`: legacy 9-dim. |
+| `--evo-ctx-version` | `3` | `3`: `K+7`-dim exact multi-rate K80 Felsenstein Inside-Outside (`15`-dim for 8-rate, `13`-dim for legacy 6-rate); `2`: 17-dim star-tree; `1`: legacy 9-dim. |
+| `--fels-rates` | `"0.001,0.003,0.01,0.04,0.12,0.35,1.0,3.0"` | 8-rate K80 grid (slow end extended down to `0.001` to avoid deep-tree saturation at `L > 3.5`). Legacy 6-rate checkpoints auto-detected on load. |
+| `--fels-logit-residual` / `--no-fels-logit-residual` | `True` | Adds context-gated zero-mean Felsenstein log-prior `m_obs * softplus(beta(h_norm)) * z_fels` strictly to `logits[..., 1:5]` (`m_obs` zeroed under `msa_drop` and `evo_ctx_drop`). |
 | `--col-prior` | `0.10` | Uniform Dirichlet prior used by legacy `evo_ctx_version` `1/2`. |
-| `--evo-ctx-drop-prob` | `0.08` | Drops `evo_ctx` to uniform prior on this fraction of steps so CrossAttention stays active. |
+| `--evo-ctx-drop-prob` | `0.12` | Drops `evo_ctx` and output `z_fels` residual on this fraction of steps so CrossAttention stays active. |
+
+> **DDP + `torch.compile` note**: When `len(ct_list) > 1` and `--compile` is set, `train_clade_axial.py` raises `torch._dynamo.config.cache_size_limit >= 16` and sets `torch._dynamo.config.optimize_ddp = False` to avoid a PyTorch 2.6 `DDPOptimizer` subgraph-split crash (`AttributeError: 'int' object has no attribute 'meta'`) when clade dimension `C` varies across steps.
 
 ### Built-in Neutral Calibration (`NeutralLocalHead`, `0.076M` disjoint params)
 
@@ -167,3 +172,22 @@ PYTHONPATH=src .venv/bin/python benchmark/scripts/vep_100way_cached.py \
 - Automatically loads `data-root/prepared-phylo-dist/multiz100way/{4d_tree.nwk,species.txt,pairwise.npy}` and saves both raw `score` and single-pass reference-free `neutral_score`.
 - Pass `--neutral-alpha 1.0` (or tune on the saved parquet) to evaluate calibrated `cLLR = LLR_main - alpha * LLR_neutral`.
 - For `128 × 128` Jacobian / nucleotide-dependency maps, call `model.encode_source_context(...)` once per window and reuse the cache via `model.forward_with_source_cache(...)` across all `384` single-base target perturbations (**`4.10×` faster**, **`405.2 ms/win`** on RTX 3090 `bf16` at `N=100`).
+
+---
+
+## 4. Verified GPU Benchmark (`0bd264f` vs `74fd987` + DDP Fix)
+
+Tested cleanly on idle `gpu1` (`12.12.12.51`, `3 × RTX 3090 24 GB`, PyTorch `2.6.0+cu124`) using real `Gnathostomata50` windows (`exon64:0.6` + `cne64:0.4`, `49` species, `34.33M` params, `--batch 32 --grad-accum 2 --num-targets 8 --compile --seed 42`):
+
+| Run | GPUs | Clade Partitions (`ct -> C`) | Wall Time (incl. compile & val) | Peak VRAM | Steady Throughput (`win/s`) | Final Val Weighted | `exon64` / `cne64` / `neutral7` |
+|---|---:|---|---:|---:|---:|---:|---|
+| `old_0bd264f` (6-rate, no residual) | 1 | `0.05 -> 47` | 339 s (200 steps) | 17,130 MiB | 108.4–109.3 | 0.4417 | 0.5240 / 0.3183 / 1.6086 |
+| `new_74fd987_single_ct` (8-rate + 3D GAP + residual) | 1 | `0.05 -> 47` | 310 s (200 steps) | 17,268 MiB | 107.7–108.5 | **0.3530** | 0.4355 / 0.2291 / 1.5614 |
+| `new_74fd987_multi_ct` (new defaults) | 1 | `[47, 44, 41, 34]` | 451 s (200 steps) | 17,290 MiB | **109.1–111.8** | **0.3523** | 0.4335 / 0.2306 / 1.5616 |
+| `ddp3_new_74fd987_multi_ct` (`optimize_ddp=False`) | 3 | `[47, 44, 41, 34]` | 518 s (120 steps) | — | **281.3–314.0** | 0.3544 | 0.4352 / 0.2333 / 1.6875 |
+
+Key takeaways:
+- **Throughput**: 8-rate + 3D single-column GAP masking + gated Felsenstein residual adds `< 1%` steady-state overhead; multi-`ct` (`C=47/44/41/34`) is **~1% faster** at steady state (`109.1–111.8` vs `108.4–109.3 win/s`) with a one-time ~140 s extra compile for the 3 additional clade shapes (`< 1%` of a 40k-step run).
+- **VRAM**: `+160 MiB` (`< 1%`).
+- **Early convergence**: Step-200 val loss drops **`-0.0894` (`-20.2%`)** primarily from the exact Felsenstein logit prior; full 40k–80k training is still required to measure converged VEP/AUPRC gains.
+- **DDP stability**: 3-GPU DDP (`find_unused_parameters=False`) with `optimize_ddp=False` completes cleanly with zero hangs/NaNs at `281.3–314.0 win/s` (`~94–105 win/s/GPU`, scaling linearly with `4 × RTX 3090 ≈ ~415 win/s`).

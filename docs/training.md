@@ -83,8 +83,8 @@ All verified winning mechanisms are now **hardwired as defaults** (legacy ablati
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--clade-thres` | `0.05` | Primary UPGMA clade merge threshold (used for validation comparability). |
-| `--clade-thres-list` | `"0.05,0.12,0.20,0.28"` | Pre-packs deduplicated clade partitions and samples one per training step (trains `VectorizedCladePool` `score_proj`/`in_clade_fire`/continuous `obs_proj` and adapts to inference `ct`). Pass `""` to disable. |
+| `--clade-thres` | `0.05` | Physical anti-leak floor for UPGMA (always groups twin sister species with `d < 0.05` together; fallback single threshold when `--clade-ratio-list ""`). |
+| `--clade-ratio-list` | `"0.90,0.80,0.68,0.50"` | Tree-depth-invariant UPGMA `C / N` compression ratios sampled per training step, clamped below by `--clade-thres` (e.g. `Amniota50 -> [45, 40, 34, 25]`; physical branch lengths in FIRE/Felsenstein remain 100% untouched). |
 | `--clade-auto-ratio` | `0.20` | Shallow-tree adaptive threshold cap (`min(clade_thres, auto_ratio * median_d)`). |
 | `--dist-scale` | `1.0` | Physical substitution distance divisor (`DEFAULT_DIST_SCALE`). |
 | `--clade-evo-ctx` / `--no-clade-evo-ctx` | `True` | Enables evolutionary context injection into target stream. |
@@ -122,7 +122,7 @@ All verified winning mechanisms are now **hardwired as defaults** (legacy ablati
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--col-weight` / `--no-col-weight` | `True` | Reference-free outgroup-only Felsenstein-LRT (`phyloP_free`) conservation weighting, mirroring GPN-Star's `fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))`: `0.25×` distant neutral, `1.0×` flank next to conserved core, `3.0×` weakly conserved (`LRT=4`), capped `16.0×` ultra-conserved (`LRT>=30`). Retained on `msa_drop`/`evo_ctx_drop` rows (zero forward leak; prevents 4–5× gradient starvation and gives free `MSA → N=1` distillation). |
+| `--col-weight` / `--no-col-weight` | `True` | Tree-depth-adaptive reference-free outgroup-only Felsenstein-LRT (`phyloP_free`) conservation weighting. Auto-calibrates the clade's own empirical `LRT_p99` in `< 1s` at startup (DDP-broadcast, saved in `config.json`/checkpoints): `0.25×` distant neutral, `1.0×` flank next to conserved core, `16.0×` at `LRT_p99` (with `LRT >= 1.0` noise gate). Retained on `msa_drop`/`evo_ctx_drop` rows (zero forward leak; free `MSA → N=1` distillation). |
 
 ### Optimization, Logging & Checkpointing
 

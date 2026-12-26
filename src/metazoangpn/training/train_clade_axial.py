@@ -40,6 +40,7 @@ from metazoangpn.models.clade_axial import (
     CladeAxialMSA,
     CladeStructure,
     build_clade_structure,
+    build_clade_structures_by_ratios,
     pack_clade_tensors,
 )
 from metazoangpn.phylo.felsenstein import DEFAULT_FELS_RATES
@@ -317,31 +318,100 @@ def make_clade_mlm_batch(
 
 def compute_fels_lrt_weights(
     fels_lrt: torch.Tensor,                       # (B, L, T) >= 0 outgroup-only LRT
-    drop_mask: torch.Tensor | None = None,        # (B,) bool (msa_drop | evo_ctx_drop)
+    lrt_scale: float = 30.0,                      # tree-depth-adaptive clade LRT_p99 (>= 2.0)
+    drop_mask: torch.Tensor | None = None,        # (B,) bool (optional manual override)
 ) -> torch.Tensor:
-    """Reference-free GPN-Star-style conservation loss weight (zero target leak).
+    """Tree-depth-adaptive reference-free GPN-Star-style conservation loss weight.
 
-    Mirrors GPN-Star's ``fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))``
-    purely from exact outgroup-only multi-rate Felsenstein LRT already computed
-    in the forward pass:
-      - distant neutral (LRT=0, flank=0):       0.25x
-      - neutral flank next to conserved core:   1.00x  (sharp element boundary)
-      - weakly conserved (LRT=4):               3.00x
-      - ultra-conserved catalytic (LRT>=30):   16.00x  (capped)
-      - dropped (N=1 / evo_ctx_drop) rows:      1.00x
+    Normalizes exact outgroup-only Felsenstein LRT by the clade's own empirical p99
+    ``lrt_scale`` (calibrated once at startup in < 1s) while requiring ``LRT >= 1.0``
+    so shallow 2-species matches never get falsely amplified:
+      - distant neutral (LRT=0, flank=0):        0.25x
+      - neutral flank next to conserved core:    1.00x  (sharp element boundary)
+      - clade top-1% conserved core (LRT=p99):  16.00x  (capped)
     """
     b, l, t = fels_lrt.shape
     lrt = fels_lrt.float().clamp(min=0.0)
+    scale = max(float(lrt_scale), 2.0)
+    # Noise gate suppresses shallow 2-species accidental matches (LRT <= 0.5 -> 0, LRT >= 1.5 -> 1)
+    gate = ((lrt - 0.5) / 1.0).clamp(0.0, 1.0)
+    lrt_norm = (lrt / scale) * gate
     lrt_sm = F.max_pool1d(
         lrt.permute(0, 2, 1).reshape(b * t, 1, l),
         kernel_size=7, stride=1, padding=3,
     ).view(b, t, l).permute(0, 2, 1)
-    core = (1.0 + 0.5 * lrt).clamp(max=16.0)
-    flank = 0.25 + 0.75 * (lrt_sm / 4.0).clamp(max=1.0)
+    core = (1.0 + 15.0 * lrt_norm).clamp(max=16.0)
+    flank_thr = max(0.2 * scale, 1.0)
+    flank = 0.25 + 0.75 * (lrt_sm / flank_thr).clamp(max=1.0)
     w = core * flank
     if drop_mask is not None:
         w = torch.where(drop_mask.bool()[:, None, None], torch.ones_like(w), w)
     return w
+
+
+@torch.no_grad()
+def calibrate_fels_lrt_scale(
+    tracks: list[TrackState],
+    ct: dict[str, object],
+    device: torch.device,
+    *,
+    num_targets: int = 8,
+    n_samples: int = 512,
+    seed: int = 0,
+    min_scale: float = 2.0,
+) -> float:
+    """Estimate clade-specific ``LRT_p99`` across observed columns in < 1s at startup.
+
+    Samples proportionally across training tracks (purely no-grad Felsenstein LRT,
+    no model forward pass), broadcasts across DDP ranks so every rank matches bit-for-bit.
+    """
+    from metazoangpn.phylo.felsenstein import felsenstein_for_targets
+
+    phylo_pack = ct.get("phylo_pack")
+    if phylo_pack is None or not tracks:
+        return 30.0
+
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    scale_val = 30.0
+    if rank == 0:
+        rng = np.random.default_rng(seed + 1337)
+        probs = np.array([tr.weight for tr in tracks], dtype=np.float64)
+        probs /= max(probs.sum(), 1e-12)
+        clade_id = ct["clade_id"]  # type: ignore[assignment]
+        c_cnt = int(ct["clade_onehot"].shape[1])  # type: ignore[union-attr]
+        k_rates = int(phylo_pack["n_rates"])  # type: ignore[index]
+        r_neut_idx = max(0, min(int(phylo_pack.get("r_neut_idx", max(k_rates - 2, 0))), k_rates - 1))  # type: ignore[union-attr]
+        vals: list[torch.Tensor] = []
+        seen = 0
+        chunk = 16
+        while seen < n_samples:
+            ti = int(rng.choice(len(tracks), p=probs))
+            ds = tracks[ti].loader.dataset
+            bs = min(chunk, n_samples - seen, len(ds))
+            idxs = rng.choice(len(ds), size=bs, replace=False)
+            tok = torch.stack([ds[int(i)] for i in idxs], dim=0).to(device=device, dtype=torch.long)
+            t_sp = sample_target_species_per_clade(tok, clade_id, c_cnt, min(num_targets, c_cnt))
+            logL_t, _, obs_t = felsenstein_for_targets(tok, t_sp, phylo_pack, clade_id=clade_id)  # type: ignore[arg-type]
+            site_ll = torch.logsumexp(logL_t, dim=-1) - math.log(4.0)
+            lrt = (2.0 * (site_ll[..., : r_neut_idx + 1].amax(dim=-1) - site_ll[..., r_neut_idx])).clamp(min=0.0)
+            v = lrt[obs_t]
+            if v.numel() > 0:
+                vals.append(v.float().cpu())
+            seen += bs
+        if vals:
+            all_v = torch.cat(vals, dim=0)
+            if all_v.numel() > 200_000:
+                all_v = all_v[torch.randperm(all_v.numel())[:200_000]]
+            p99 = float(torch.quantile(all_v, 0.99).item())
+            scale_val = max(p99, float(min_scale))
+        else:
+            scale_val = max(float(min_scale), 2.0)
+
+    if dist.is_initialized():
+        buf = torch.tensor([scale_val], dtype=torch.float32, device=device)
+        dist.broadcast(buf, src=0)
+        scale_val = float(buf.item())
+    return scale_val
 
 
 @torch.no_grad()
@@ -437,7 +507,7 @@ def evaluate_tracks(
                     lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                     wm = mb["weight"][m].float()
                     if fels_lrt is not None:
-                        wm = wm * compute_fels_lrt_weights(fels_lrt)[m]
+                        wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=getattr(args, "_fels_lrt_scale", 30.0))[m]
                     loss_sum += float((lu * wm).sum().item())
                     w_sum += float(wm.sum().item())
             if dist.is_initialized():
@@ -485,9 +555,9 @@ def main() -> None:
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
     ap.add_argument("--clade-thres", type=float, default=0.05)
-    ap.add_argument("--clade-thres-list", default="0.05,0.12,0.20,0.28",
-                    help="comma-separated UPGMA thresholds sampled uniformly per training step "
-                         "(keeps VectorizedCladePool gradients live & adapts to inference ct; empty=use --clade-thres only)")
+    ap.add_argument("--clade-ratio-list", default="0.90,0.80,0.68,0.50",
+                    help="comma-separated UPGMA C/N compression ratios sampled per step "
+                         "(clamped below by --clade-thres to prevent twin-species leaks; empty=use --clade-thres only)")
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
@@ -567,36 +637,26 @@ def main() -> None:
     sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
     nwk_arg = nwk_p if (nwk_p.is_file() and sp_names is not None) else None
 
-    if args.clade_thres_list.strip():
-        thres_vals = [float(x.strip()) for x in args.clade_thres_list.split(",") if x.strip()]
-    else:
-        thres_vals = [float(args.clade_thres)]
-    # Pre-pack unique clade structures (deduplicating identical partitions; startup < 0.2s)
-    cs_list: list[CladeStructure] = []
-    ct_list: list[dict[str, object]] = []
-    seen_parts: set[tuple[int, ...]] = set()
-    for tv in thres_vals:
-        # When an explicit multi-ct list is provided, disable auto_ratio clipping so upper
-        # thresholds (e.g. 0.28 on Amniota50) are preserved verbatim.
-        eff_auto = 0.0 if len(thres_vals) > 1 else args.clade_auto_ratio
-        cs_i = build_clade_structure(pw_np, clade_thres=tv, auto_ratio=eff_auto)
-        if cs_i.n_clades < 4 and cs_list:
-            continue
-        part_key = tuple(int(x) for x in cs_i.clade_id.tolist())
-        if part_key in seen_parts and cs_list:
-            continue
-        seen_parts.add(part_key)
-        cs_list.append(cs_i)
-        ct_list.append(
-            pack_clade_tensors(
-                cs_i, device,
-                tree_nwk_path=nwk_arg,
-                species_names=sp_names,
-                pairwise=pw_np,
-                dist_scale=args.dist_scale,
-                fels_rates=fels_rates,
-            )
+    # Pre-pack unique clade structures (scale-invariant UPGMA compression ratios; startup < 0.2s)
+    if args.clade_ratio_list.strip():
+        ratio_vals = tuple(float(x.strip()) for x in args.clade_ratio_list.split(",") if x.strip())
+        cs_list = build_clade_structures_by_ratios(
+            pw_np, ratios=ratio_vals, min_thres=float(args.clade_thres), min_clades=4,
         )
+    else:
+        ratio_vals = ()
+        cs_list = [build_clade_structure(pw_np, clade_thres=float(args.clade_thres), auto_ratio=args.clade_auto_ratio)]
+    ct_list: list[dict[str, object]] = [
+        pack_clade_tensors(
+            cs_i, device,
+            tree_nwk_path=nwk_arg,
+            species_names=sp_names,
+            pairwise=pw_np,
+            dist_scale=args.dist_scale,
+            fels_rates=fels_rates,
+        )
+        for cs_i in cs_list
+    ]
     # Primary clade structure (used for fixed comparable validation & config metadata)
     cs = cs_list[0]
     ct = ct_list[0]
@@ -705,6 +765,7 @@ def main() -> None:
 
     start_step = 0
     best_val = float("inf")
+    resumed_lrt_scale: float | None = None
     if args.resume is not None and args.resume.is_file():
         ck = torch.load(args.resume, map_location="cpu", weights_only=False)
         target_m = getattr(model, "module", model)
@@ -712,9 +773,22 @@ def main() -> None:
         opt.load_state_dict(ck["optimizer"])
         start_step = int(ck.get("step", 0))
         best_val = float(ck.get("best_val", float("inf")))
+        if "fels_lrt_scale" in ck:
+            resumed_lrt_scale = float(ck["fels_lrt_scale"])
         for tr in tracks:
             if tr.name in ck.get("tracks", {}):
                 tr.restore_cursor(ck["tracks"][tr.name], args.batch)
+
+    if args.col_weight:
+        if resumed_lrt_scale is not None:
+            fels_lrt_scale = resumed_lrt_scale
+        else:
+            fels_lrt_scale = calibrate_fels_lrt_scale(
+                tracks, ct, device, num_targets=args.num_targets, n_samples=512, seed=args.seed,
+            )
+    else:
+        fels_lrt_scale = 30.0
+    args._fels_lrt_scale = fels_lrt_scale
 
     if rank == 0:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -735,8 +809,9 @@ def main() -> None:
             "value_residual": True,
             "diff_cross": True,
             "clade_thres": args.clade_thres,
-            "clade_thres_list": thres_vals,
+            "clade_ratio_list": list(ratio_vals),
             "clade_auto_ratio": args.clade_auto_ratio,
+            "fels_lrt_scale": round(fels_lrt_scale, 4),
             "n_species": cs.n_species,
             "n_clades": cs.n_clades,
             "n_clades_list": [c_i.n_clades for c_i in cs_list],
@@ -782,7 +857,8 @@ def main() -> None:
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
             f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades) for x in cs_list]} (H_tree={h_tree}) | "
-            f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'} "
+            f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'}"
+            f"(p99={fels_lrt_scale:.2f}) "
             f"clade_row={args.clade_row_layers} neut={args.neutral_head} | "
             f"T={args.num_targets} | eff_b={eff_batch} | steps={total_steps:,} ({args.epochs} ep over {tot_train_win:,} win) | "
             f"tracks={[(t.name, round(t.weight,2), t.n_train) for t in tracks]}",
@@ -811,6 +887,7 @@ def main() -> None:
                 {
                     "step": step_i,
                     "best_val": bval,
+                    "fels_lrt_scale": fels_lrt_scale,
                     "model": raw_m.state_dict(),
                     "optimizer": opt.state_dict(),
                     "tracks": {tr.name: tr.cursor_dict() for tr in tracks},
@@ -909,7 +986,7 @@ def main() -> None:
                 if fels_lrt is not None:
                     # Preserve full outgroup-only fels_lrt weighting even on msa_drop / evo_ctx_drop rows
                     # (zero forward leak; prevents 4-5x gradient starvation & gives free MSA->N=1 distillation).
-                    wm = wm * compute_fels_lrt_weights(fels_lrt)[m]
+                    wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=fels_lrt_scale)[m]
                 main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
                 loss = main_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:

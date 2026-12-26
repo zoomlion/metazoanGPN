@@ -192,6 +192,80 @@ def build_clade_structure(
     )
 
 
+def upgma_merge_heights(pairwise: np.ndarray) -> np.ndarray:
+    """Return the ``N-1`` sorted Lance-Williams UPGMA merge heights (pure NumPy, < 1 ms)."""
+    pw = np.asarray(pairwise, dtype=np.float64)
+    n = int(pw.shape[0])
+    if n <= 1:
+        return np.zeros(0, dtype=np.float64)
+    pw = np.maximum(0.5 * (pw + pw.T), 0.0)
+    np.fill_diagonal(pw, 0.0)
+    dmat = pw.copy()
+    np.fill_diagonal(dmat, np.inf)
+    sizes = np.ones(n, dtype=np.float64)
+    active = list(range(n))
+    heights = np.empty(n - 1, dtype=np.float64)
+    for step in range(n - 1):
+        sub = dmat[np.ix_(active, active)]
+        m = len(active)
+        ai, aj = divmod(int(np.argmin(sub)), m)
+        heights[step] = float(sub[ai, aj])
+        ci, cj = active[ai], active[aj]
+        si, sj = sizes[ci], sizes[cj]
+        s_new = si + sj
+        new_row = (si * dmat[ci] + sj * dmat[cj]) / s_new
+        dmat[ci, :] = new_row
+        dmat[:, ci] = new_row
+        dmat[ci, ci] = np.inf
+        sizes[ci] = s_new
+        active.pop(aj)
+    return heights
+
+
+def build_clade_structures_by_ratios(
+    pairwise: np.ndarray,
+    ratios: tuple[float, ...] = (0.90, 0.80, 0.68, 0.50),
+    *,
+    min_thres: float = 0.0,
+    min_clades: int = 4,
+    max_clade_size: int = 0,
+) -> list[CladeStructure]:
+    """Build scale-invariant UPGMA clade partitions matching target ``C / N`` compression ratios.
+
+    Adapts automatically to ANY tree depth (shallow primates/birds, Amniota50, or ultra-deep
+    invertebrates) while leaving physical branch lengths for FIRE/Felsenstein 100% untouched.
+    When ``min_thres > 0`` (default ``0.05`` in training), clamps every partition threshold to
+    ``max(h_ratio, min_thres)`` so twin sister species (``d < 0.05``, ILS/copy-leak zone) are
+    always grouped and masked together. Deduplicates identical partitions and skips ``< min_clades``.
+    """
+    pw = np.asarray(pairwise, dtype=np.float64)
+    n = int(pw.shape[0])
+    heights = upgma_merge_heights(pw)
+    mt = max(0.0, float(min_thres))
+    out: list[CladeStructure] = []
+    seen: set[tuple[int, ...]] = set()
+    for r in ratios:
+        rf = max(0.0, min(1.0, float(r)))
+        target_k = max(int(min_clades), min(n, int(round(rf * n))))
+        if target_k >= n or heights.size == 0:
+            h_ratio = 0.0
+        else:
+            idx = max(0, min(n - target_k - 1, heights.size - 1))
+            h_ratio = float(heights[idx])
+        h = max(h_ratio, mt)
+        cs = build_clade_structure(pw, clade_thres=h, auto_ratio=0.0, max_clade_size=max_clade_size)
+        if cs.n_clades < min_clades and out:
+            continue
+        key = tuple(int(x) for x in cs.clade_id.tolist())
+        if key in seen and out:
+            continue
+        seen.add(key)
+        out.append(cs)
+    if not out:
+        out.append(build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0))
+    return out
+
+
 def pack_clade_tensors(
     cs: CladeStructure,
     device: torch.device,

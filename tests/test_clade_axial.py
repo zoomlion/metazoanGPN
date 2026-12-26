@@ -1073,14 +1073,52 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     # Forward logits of msa_drop row 0 MUST stay 100% blind to outgroup source_ids
     assert float((lg_d1[0] - lg_d2[0]).abs().max()) == 0.0
 
-    # Weight curve sanity
+    # Weight curve sanity (adaptive lrt_scale + noise gate)
     syn = torch.zeros((2, 32, 1), dtype=torch.float32)
-    syn[:, 16, 0] = 40.0  # ultra-conserved core
-    w = compute_fels_lrt_weights(syn, drop_mask=torch.tensor([False, True]))
+    syn[:, 16, 0] = 30.0  # equals lrt_scale=30.0 (top-1% p99)
+    syn[:, 4, 0] = 0.5    # shallow noise below gate -> stays 1.0x core
+    w = compute_fels_lrt_weights(syn, lrt_scale=30.0, drop_mask=torch.tensor([False, True]))
     assert np.isclose(float(w[0, 0, 0]), 0.25, atol=1e-5)    # distant neutral
     assert np.isclose(float(w[0, 14, 0]), 1.0, atol=1e-5)    # ±2 bp flank next to core
-    assert np.isclose(float(w[0, 16, 0]), 16.0, atol=1e-5)   # capped ultra-conserved core
+    assert np.isclose(float(w[0, 16, 0]), 16.0, atol=1e-5)   # p99 -> 16.0x core
+    assert float(w[0, 4, 0]) < 0.5                           # shallow LRT=0.5 noise suppressed!
     assert torch.allclose(w[1], torch.ones_like(w[1]))       # explicit drop_mask still supported
+
+    # Shallow tree (p99=2.0): conserved core STILL reaches 16.0x (never collapses!)
+    syn_sh = torch.zeros((1, 16, 1), dtype=torch.float32)
+    syn_sh[0, 8, 0] = 2.0
+    w_sh = compute_fels_lrt_weights(syn_sh, lrt_scale=2.0)
+    assert np.isclose(float(w_sh[0, 8, 0]), 16.0, atol=1e-5)
+    assert np.isclose(float(w_sh[0, 0, 0]), 0.25, atol=1e-5)
+
+
+def test_build_clade_structures_by_ratios_scale_invariant():
+    """Ratio-based UPGMA partitioning yields multi-species clades on BOTH shallow and deep trees."""
+    from metazoangpn.models.clade_axial import build_clade_structures_by_ratios
+
+    rng = np.random.default_rng(19)
+    pts = np.sort(rng.uniform(0.0, 1.0, size=(50, 1)), axis=0)
+    base_pw = np.abs(pts - pts.T).astype(np.float32)
+
+    for scale in (0.10, 1.0, 10.0):  # shallow primate, Amniota-like, ultra-deep nematode
+        pw = base_pw * scale
+        cs_list = build_clade_structures_by_ratios(pw, ratios=(0.90, 0.80, 0.68, 0.50), min_thres=0.0, min_clades=4)
+        cnts = [c.n_clades for c in cs_list]
+        assert len(cnts) == 4, f"scale={scale}: got {cnts}"
+        assert cnts[0] == 45
+        assert cnts[-1] <= 30
+        assert cnts == sorted(cnts, reverse=True)
+        # Physical distance matrix untouched: max clade_dist still scales linearly with tree depth
+        assert cs_list[-1].clade_dist.max() > 0.4 * scale
+
+    # Verify min_thres=0.05 floor prevents twin-species copy leak on shallow trees
+    pw_twin = base_pw * 0.5
+    pw_twin[0, 1] = pw_twin[1, 0] = 0.01
+    cs_floor = build_clade_structures_by_ratios(pw_twin, ratios=(1.0, 0.90, 0.80), min_thres=0.05, min_clades=4)
+    for c_i in cs_floor:
+        assert c_i.eff_thres >= 0.05
+        assert c_i.clade_id[0] == c_i.clade_id[1]
+
 
 
 

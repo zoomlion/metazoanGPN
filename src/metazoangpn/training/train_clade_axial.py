@@ -576,7 +576,12 @@ def main() -> None:
     ct_list: list[dict[str, object]] = []
     seen_parts: set[tuple[int, ...]] = set()
     for tv in thres_vals:
-        cs_i = build_clade_structure(pw_np, clade_thres=tv, auto_ratio=args.clade_auto_ratio)
+        # When an explicit multi-ct list is provided, disable auto_ratio clipping so upper
+        # thresholds (e.g. 0.28 on Amniota50) are preserved verbatim.
+        eff_auto = 0.0 if len(thres_vals) > 1 else args.clade_auto_ratio
+        cs_i = build_clade_structure(pw_np, clade_thres=tv, auto_ratio=eff_auto)
+        if cs_i.n_clades < 4 and cs_list:
+            continue
         part_key = tuple(int(x) for x in cs_i.clade_id.tolist())
         if part_key in seen_parts and cs_list:
             continue
@@ -787,6 +792,11 @@ def main() -> None:
     track_probs = np.array([tr.weight for tr in tracks], dtype=np.float64)
     track_probs /= track_probs.sum()
     rng_pick = np.random.default_rng(args.seed + 10007 * rank)
+    # Rank-independent RNG for ct_step so all DDP ranks share the same clade shape per step
+    # (prevents staggered torch.compile stalls and singleton-clade zero-grad dilution).
+    rng_ct = np.random.default_rng(args.seed + 7919)
+    if start_step > 0 and len(ct_list) > 1:
+        rng_ct.integers(len(ct_list), size=start_step)
     comp_gpu = COMP_LUT.to(device)
 
     model.train()
@@ -819,7 +829,7 @@ def main() -> None:
             pg["lr"] = lr_cur
 
         opt.zero_grad(set_to_none=True)
-        ct_step = ct_list[int(rng_pick.integers(len(ct_list)))] if len(ct_list) > 1 else ct
+        ct_step = ct_list[int(rng_ct.integers(len(ct_list)))] if len(ct_list) > 1 else ct
         step_loss = 0.0
         for micro in range(args.grad_accum):
             t_idx = int(rng_pick.choice(len(tracks), p=track_probs))
@@ -855,13 +865,6 @@ def main() -> None:
             evo_ctx_drop = None
             if args.clade_evo_ctx and args.evo_ctx_drop_prob > 0.0:
                 evo_ctx_drop = torch.rand((tokens.shape[0],), device=device) < float(args.evo_ctx_drop_prob)
-            drop_any = None
-            if msa_drop is not None and evo_ctx_drop is not None:
-                drop_any = msa_drop | evo_ctx_drop
-            elif msa_drop is not None:
-                drop_any = msa_drop
-            elif evo_ctx_drop is not None:
-                drop_any = evo_ctx_drop
             m = mb["weight"] > 0
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
@@ -904,7 +907,9 @@ def main() -> None:
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
                 if fels_lrt is not None:
-                    wm = wm * compute_fels_lrt_weights(fels_lrt, drop_mask=drop_any)[m]
+                    # Preserve full outgroup-only fels_lrt weighting even on msa_drop / evo_ctx_drop rows
+                    # (zero forward leak; prevents 4-5x gradient starvation & gives free MSA->N=1 distillation).
+                    wm = wm * compute_fels_lrt_weights(fels_lrt)[m]
                 main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
                 loss = main_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:

@@ -19,9 +19,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src .venv/bin/torchrun --standalone --np
   --track utr3:data-root/windows/Amniota50_utr3:0.06 \
   --phylo data-root/prepared-phylo-dist/Amniota50_exon64 \
   --out checkpoints/amniota50_phylo_axial \
-  --batch 32 \
-  --grad-accum 2 \
-  --steps 40000 \
+  --batch 16 \
+  --grad-accum 4 \
+  --steps 30000 \
   --lr 2.5e-4 \
   --schedule wsd \
   --warmup 2000 \
@@ -122,7 +122,7 @@ All verified winning mechanisms are now **hardwired as defaults** (legacy ablati
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--col-weight` / `--no-col-weight` | `True` | Reference-free outgroup-only Felsenstein-LRT (`phyloP_free`) conservation weighting, mirroring GPN-Star's `fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))`: `0.25×` distant neutral, `1.0×` flank next to conserved core, `3.0×` weakly conserved (`LRT=4`), capped `16.0×` ultra-conserved (`LRT>=30`), `1.0×` on `msa_drop`/`evo_ctx_drop` rows. Zero extra Felsenstein pass and zero target leak. |
+| `--col-weight` / `--no-col-weight` | `True` | Reference-free outgroup-only Felsenstein-LRT (`phyloP_free`) conservation weighting, mirroring GPN-Star's `fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))`: `0.25×` distant neutral, `1.0×` flank next to conserved core, `3.0×` weakly conserved (`LRT=4`), capped `16.0×` ultra-conserved (`LRT>=30`). Retained on `msa_drop`/`evo_ctx_drop` rows (zero forward leak; prevents 4–5× gradient starvation and gives free `MSA → N=1` distillation). |
 
 ### Optimization, Logging & Checkpointing
 
@@ -130,7 +130,7 @@ All verified winning mechanisms are now **hardwired as defaults** (legacy ablati
 |---|---|---|
 | `--steps` | `0` | Explicit optimizer steps (`>0` overrides `--epochs`). |
 | `--epochs` | `2.0` | Effective epochs over total train windows when `--steps 0`. |
-| `--batch` | `12` | Per-GPU microbatch size (use `32` on RTX 3090 24 GB). |
+| `--batch` | `12` | Per-GPU microbatch size (use `16` with `--grad-accum 4` for default `T=16` on RTX 3090 24 GB; `batch=32, T=16` OOMs at `23.5 GiB`). |
 | `--grad-accum` | `2` | Gradient accumulation steps. |
 | `--lr` | `2.5e-4` | Peak learning rate. |
 | `--min-lr-frac` | `0.1` | Final LR fraction of peak LR. |

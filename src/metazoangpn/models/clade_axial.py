@@ -862,8 +862,14 @@ def build_felsenstein_evo_ctx(
         logL_t, len_t, obs_t = cached_fels
     else:
         assert source_ids is not None
+        # When return_residual=True (training with fels_lrt weighting), compute the
+        # outgroup-only Felsenstein quantities BEFORE applying drop_b so evo_ctx_drop
+        # (CladeCrossAttention) and msa_drop (N=1) retain real 0.25x..16x loss weighting
+        # while ALL model inputs/residuals (evo_ctx, z_fels, m_obs, obs_t) are strictly
+        # masked out below (zero leak into the forward pass).
+        fels_drop = None if return_residual else drop_b
         logL_t, len_t, obs_t = felsenstein_for_targets(
-            source_ids, target_species, phylo_pack, clade_id=clade_id, msa_drop_mask=drop_b,
+            source_ids, target_species, phylo_pack, clade_id=clade_id, msa_drop_mask=fels_drop,
         )
 
     # Compute Felsenstein marginals on the (possibly unexpanded B_src=1) tensor BEFORE expanding to B_mut!
@@ -900,7 +906,7 @@ def build_felsenstein_evo_ctx(
             z_fels = z_fels.expand(b, -1, -1, -1)
         if fels_lrt is not None:
             fels_lrt = fels_lrt.expand(b, -1, -1)
-    if cached_fels is not None and drop_b is not None:
+    if drop_b is not None and (cached_fels is not None or return_residual):
         keep = (~drop_b)[:, None, None]
         keep4 = keep.unsqueeze(-1)
         log_p4_feat = torch.where(keep4, log_p4_feat, torch.full_like(log_p4_feat, -math.log(4.0) / 10.0))
@@ -909,7 +915,10 @@ def build_felsenstein_evo_ctx(
         log_l_tree = torch.where(keep4, log_l_tree, torch.zeros_like(log_l_tree))
         if z_fels is not None:
             z_fels = torch.where(keep4, z_fels, torch.zeros_like(z_fels))
-        if fels_lrt is not None:
+        # On cached_fels (VEP inference), fels_lrt is zeroed under drop_b;
+        # on live training (cached_fels is None and return_residual=True), keep real
+        # outgroup-only fels_lrt for loss weighting (zero leak into forward activations).
+        if fels_lrt is not None and cached_fels is not None:
             fels_lrt = torch.where(keep, fels_lrt, torch.zeros_like(fels_lrt))
         obs_t = obs_t & keep
 

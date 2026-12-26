@@ -1018,7 +1018,8 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     """Verify exact outgroup-only Felsenstein-LRT (phyloP_free) loss weighting:
     1) bit-exact zero leak when flipping target's own clade base;
     2) strictly higher on conserved column than random variable column;
-    3) zeroed under msa_drop_mask / evo_ctx_drop_mask;
+    3) preserves real outgroup fels_lrt under msa_drop_mask / evo_ctx_drop_mask while
+       keeping forward logits strictly invariant to perturbing source_ids (zero leak!);
     4) exact 0.25x neutral / 1.0x flank / 16.0x ultra-conserved / 1.0x dropped weights.
     """
     from metazoangpn.training.train_clade_axial import compute_fels_lrt_weights
@@ -1037,6 +1038,8 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     src_a[:, 10, :] = 1  # strongly conserved column
     src_b = src_a.clone()
     src_b[:, 10, :2] = 3  # flip ALL members of target 0's clade
+    src_c = src_a.clone()
+    src_c[0, :, 2:] = ((src_a[0, :, 2:] % 4) + 1)  # perturb ALL outgroups for row 0
     tgt_sp = torch.tensor([[0], [0]], dtype=torch.long)
 
     with torch.no_grad():
@@ -1050,8 +1053,14 @@ def test_fels_lrt_zero_leak_and_weight_curve():
             ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
             return_fels_lrt=True,
         )
-        _, lrt_d = model(
+        lg_d1, lrt_d1 = model(
             src_a[:, :, 0:1], src_a, tgt_sp, ct["clade_id"], ct["clade_onehot"],
+            ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
+            msa_drop_mask=torch.tensor([True, False]),
+            return_fels_lrt=True,
+        )
+        lg_d2, _ = model(
+            src_a[:, :, 0:1], src_c, tgt_sp, ct["clade_id"], ct["clade_onehot"],
             ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
             msa_drop_mask=torch.tensor([True, False]),
             return_fels_lrt=True,
@@ -1059,8 +1068,10 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     assert (lrt_a >= 0.0).all()
     assert float((lrt_a - lrt_b).abs().max()) == 0.0
     assert float(lrt_a[:, 10, 0].mean()) > float(lrt_a[:, 2, 0].mean())
-    assert float(lrt_d[0].abs().max()) == 0.0
-    assert float(lrt_d[1, 10, 0]) > 0.0
+    # Real outgroup fels_lrt is preserved on msa_drop row 0 (no 4-5x gradient starvation!)
+    assert torch.allclose(lrt_d1[0], lrt_a[0], atol=1e-6)
+    # Forward logits of msa_drop row 0 MUST stay 100% blind to outgroup source_ids
+    assert float((lg_d1[0] - lg_d2[0]).abs().max()) == 0.0
 
     # Weight curve sanity
     syn = torch.zeros((2, 32, 1), dtype=torch.float32)
@@ -1069,7 +1080,7 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     assert np.isclose(float(w[0, 0, 0]), 0.25, atol=1e-5)    # distant neutral
     assert np.isclose(float(w[0, 14, 0]), 1.0, atol=1e-5)    # ±2 bp flank next to core
     assert np.isclose(float(w[0, 16, 0]), 16.0, atol=1e-5)   # capped ultra-conserved core
-    assert torch.allclose(w[1], torch.ones_like(w[1]))       # dropped row stays 1.0x
+    assert torch.allclose(w[1], torch.ones_like(w[1]))       # explicit drop_mask still supported
 
 
 

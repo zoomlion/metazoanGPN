@@ -53,14 +53,14 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$TORCHRUN" --standalone --nproc_per_node=4 \
   --track utr3:data-root/windows/Amniota50_utr3:0.06 \
   --phylo data-root/prepared-phylo-dist/Amniota50_exon64 \
   --out checkpoints/amniota50_phylo_axial \
-  --batch 32 \
-  --grad-accum 2 \
-  --steps 40000 \
+  --batch 16 \
+  --grad-accum 4 \
+  --steps 30000 \
   --lr 2.5e-4 \
   --schedule wsd \
   --warmup 2000 \
-  --val-every 4000 \
-  --save-every 8000 \
+  --val-every 3000 \
+  --save-every 6000 \
   --compile \
   2>&1 | tee logs/train_amniota50_phylo_axial_40k.log
 
@@ -123,8 +123,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$TORCHRUN" --standalone --nproc_per_node=4 \
   --track cne64:data-root/windows/Drosophila50_cne64:0.50 \
   --phylo data-root/prepared-phylo-dist/Drosophila50_exon64 \
   --out checkpoints/drosophila50_phylo_axial \
-  --batch 32 \
-  --grad-accum 2 \
+  --batch 16 \
+  --grad-accum 4 \
   --steps 30000 \
   --lr 2.5e-4 \
   --schedule wsd \

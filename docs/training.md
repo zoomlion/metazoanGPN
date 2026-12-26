@@ -59,7 +59,10 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 | `--phylo DIR` | Directory containing `pairwise.npy` (and preferred `4d_tree.nwk`, `species.txt`, optional `species_stats.npy`). |
 | `--out DIR` | Output directory for `config.json`, `best.pt`, `checkpoint-<step>.pt`, `last.pt`, and `model.pt`. |
 
-### Architecture (`34.32M` params with `stats_dim=18`)
+### Architecture (`34.33M` params with `stats_dim=18`)
+
+All verified winning mechanisms are now **hardwired as defaults** (legacy ablation flags `--own-clade-mask-mode`, `--row-gate`, `--value-residual`, `--diff-cross`, `--fire-mode`, `--target-gap-proj`, `--evo-ctx-version`, `--neutral-window-comp`, `--col-prior`, `--col-exp`, `--col-floor`, `--col-cov-k` were removed from the CLI):
+- `own_clade_mask_mode="all_pos"` (zero-leak clean sources), `row_gate=True`, `value_residual=True`, `diff_cross=True`, `fire_mode="log"`, `target_gap_proj=False`, `evo_ctx_version=3`, `neutral_window_comp=True`.
 
 | Flag | Default | Notes |
 |---|---|---|
@@ -73,12 +76,6 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 | `--tgt-conv-blocks` | `1` | Ungapped depthwise-gated conv blocks on target stream. |
 | `--clade-row-layers` | `2` | `O(C)` ungapped per-clade full-sequence RowAttention blocks (`0.965M`). |
 | `--pool-heads` | `4` | Attention heads in `VectorizedCladePool`. |
-| `--own-clade-mask-mode` | `all_pos` | `all_pos` (zero-leak clean sources), `masked_pos`, or `hybrid`. |
-| `--row-gate` / `--no-row-gate` | `True` | Qwen G1 output gate in `TargetRowAttention`. |
-| `--value-residual` / `--no-value-residual` | `True` | Layer-0 V0 residual connection across layers. |
-| `--diff-cross` / `--no-diff-cross` | `True` | DIFF V2 differential noise cancellation in `CladeCrossAttention`. |
-| `--fire-mode` | `log` | Pure multi-scale `log1p` distance bias (`linear_log` for legacy v6 compat). |
-| `--target-gap-proj` / `--no-target-gap-proj` | `False` | Disabled for exact symmetric → `multiz100way` gap-insertion invariance. |
 | `--no-stats` | `False` | If set, disables loading `species_stats.npy`. |
 | `--stats-dropout` | `0.15` | Dropout probability on species genomic stats vector. |
 
@@ -91,10 +88,8 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 | `--clade-auto-ratio` | `0.20` | Shallow-tree adaptive threshold cap (`min(clade_thres, auto_ratio * median_d)`). |
 | `--dist-scale` | `1.0` | Physical substitution distance divisor (`DEFAULT_DIST_SCALE`). |
 | `--clade-evo-ctx` / `--no-clade-evo-ctx` | `True` | Enables evolutionary context injection into target stream. |
-| `--evo-ctx-version` | `3` | `3`: `K+7`-dim exact multi-rate K80 Felsenstein Inside-Outside (`15`-dim for 8-rate, `13`-dim for legacy 6-rate); `2`: 17-dim star-tree; `1`: legacy 9-dim. |
 | `--fels-rates` | `"0.001,0.003,0.01,0.04,0.12,0.35,1.0,3.0"` | 8-rate K80 grid (slow end extended down to `0.001` to avoid deep-tree saturation at `L > 3.5`). Legacy 6-rate checkpoints auto-detected on load. |
 | `--fels-logit-residual` / `--no-fels-logit-residual` | `True` | Adds context-gated zero-mean Felsenstein log-prior `m_obs * softplus(beta(h_norm)) * z_fels` strictly to `logits[..., 1:5]` (`m_obs` zeroed under `msa_drop` and `evo_ctx_drop`). |
-| `--col-prior` | `0.10` | Uniform Dirichlet prior used by legacy `evo_ctx_version` `1/2`. |
 | `--evo-ctx-drop-prob` | `0.12` | Drops `evo_ctx` and output `z_fels` residual on this fraction of steps so CrossAttention stays active. |
 
 > **DDP + `torch.compile` note**: When `len(ct_list) > 1` and `--compile` is set, `train_clade_axial.py` raises `torch._dynamo.config.cache_size_limit >= 16` and sets `torch._dynamo.config.optimize_ddp = False` to avoid a PyTorch 2.6 `DDPOptimizer` subgraph-split crash (`AttributeError: 'int' object has no attribute 'meta'`) when clade dimension `C` varies across steps.
@@ -103,8 +98,7 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--neutral-head` / `--no-neutral-head` | `True` | Hollow `[-3,-2,-1,+1,+2,+3]` ungapped 7-mer mutability head (0% center leak). |
-| `--neutral-window-comp` / `--no-neutral-window-comp` | `True` | Appends 2-dim hollow window `GC%` & `CpG O/E` (distinguishes methylated DNA vs CpG islands). |
+| `--neutral-head` / `--no-neutral-head` | `True` | Hollow `[-3,-2,-1,+1,+2,+3]` ungapped 7-mer mutability head (0% center leak) with built-in 2-dim hollow window `GC%` & `CpG O/E`. |
 | `--neutral-entropy-min` | `0.45` | Minimum hollow `±flank` clade-balanced Shannon entropy (`0` radius falls back to center col). |
 | `--neutral-min-clades` | `4` | Minimum observed clades per column for neutral supervision. |
 | `--neutral-flank-radius` | `6` | Hollow flanking window radius (`±6 bp`, strictly excludes center col to prevent CpG ascertainment bias). |
@@ -114,7 +108,7 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--num-targets` | `8` | Distinct clade target species supervised per window. |
+| `--num-targets` | `16` | Distinct clade target species supervised per window (source KV computed once). |
 | `--mlm-prob` | `0.15` | Independent per-token mask probability. |
 | `--span-prob` | `0.012` | Contiguous micro-span mask start probability per `(b, t)` row. |
 | `--span-min` / `--span-max` | `3` / `4` | Micro-span length range (breaks codon/motif core lookup). |
@@ -128,10 +122,7 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--col-weight` / `--no-col-weight` | `True` | Unbiased outgroup-only conservation weighting (excludes target's own clade -> 0.0 Bayes LLR bias). |
-| `--col-exp` | `1.0` | Exponent on `(1 - ent_out)`. |
-| `--col-floor` | `1.5` | Flattened weight floor (`~1.47×` conserved:neutral ratio on pre-enriched functional tracks). |
-| `--col-cov-k` | `4.0` | Coverage confidence smoothing constant `out_ceff / (out_ceff + k)`. |
+| `--col-weight` / `--no-col-weight` | `True` | Reference-free outgroup-only Felsenstein-LRT (`phyloP_free`) conservation weighting, mirroring GPN-Star's `fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))`: `0.25×` distant neutral, `1.0×` flank next to conserved core, `3.0×` weakly conserved (`LRT=4`), capped `16.0×` ultra-conserved (`LRT>=30`), `1.0×` on `msa_drop`/`evo_ctx_drop` rows. Zero extra Felsenstein pass and zero target leak. |
 
 ### Optimization, Logging & Checkpointing
 

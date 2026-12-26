@@ -315,6 +315,35 @@ def make_clade_mlm_batch(
 # ---------------------------------------------------------------- evaluation
 
 
+def compute_fels_lrt_weights(
+    fels_lrt: torch.Tensor,                       # (B, L, T) >= 0 outgroup-only LRT
+    drop_mask: torch.Tensor | None = None,        # (B,) bool (msa_drop | evo_ctx_drop)
+) -> torch.Tensor:
+    """Reference-free GPN-Star-style conservation loss weight (zero target leak).
+
+    Mirrors GPN-Star's ``fmax(phyloP, 1.0) * (0.1 + max_smooth(phastCons, 7))``
+    purely from exact outgroup-only multi-rate Felsenstein LRT already computed
+    in the forward pass:
+      - distant neutral (LRT=0, flank=0):       0.25x
+      - neutral flank next to conserved core:   1.00x  (sharp element boundary)
+      - weakly conserved (LRT=4):               3.00x
+      - ultra-conserved catalytic (LRT>=30):   16.00x  (capped)
+      - dropped (N=1 / evo_ctx_drop) rows:      1.00x
+    """
+    b, l, t = fels_lrt.shape
+    lrt = fels_lrt.float().clamp(min=0.0)
+    lrt_sm = F.max_pool1d(
+        lrt.permute(0, 2, 1).reshape(b * t, 1, l),
+        kernel_size=7, stride=1, padding=3,
+    ).view(b, t, l).permute(0, 2, 1)
+    core = (1.0 + 0.5 * lrt).clamp(max=16.0)
+    flank = 0.25 + 0.75 * (lrt_sm / 4.0).clamp(max=1.0)
+    w = core * flank
+    if drop_mask is not None:
+        w = torch.where(drop_mask.bool()[:, None, None], torch.ones_like(w), w)
+    return w
+
+
 @torch.no_grad()
 def evaluate_tracks(
     model: nn.Module,
@@ -360,11 +389,8 @@ def evaluate_tracks(
                         span_prob=0.0,
                         keep_unmasked_prob=0.0,
                         source_drop_prob=0.0,
-                        col_weight=args.col_weight,
-                        col_exp=args.col_exp,
-                        col_floor=args.col_floor,
-                        col_cov_k=args.col_cov_k,
-                        mask_sources=(args.own_clade_mask_mode != "all_pos"),
+                        col_weight=False,
+                        mask_sources=False,
                         neutral_entropy_min=args.neutral_entropy_min,
                         neutral_min_clades=args.neutral_min_clades,
                         neutral_flank_radius=args.neutral_flank_radius,
@@ -387,11 +413,16 @@ def evaluate_tracks(
                             dist_scale=args.dist_scale,
                             mask_sel=m,
                             return_neutral=bool(args.neutral_head),
+                            return_fels_lrt=bool(args.col_weight),
                             neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                             is_identity_clade=bool(ct.get("is_identity_clade", False)),
                         )
+                    fels_lrt = None
                     if args.neutral_head:
-                        logits_m, n_logits = out
+                        if args.col_weight:
+                            logits_m, n_logits, fels_lrt = out
+                        else:
+                            logits_m, n_logits = out
                         if n_logits is not None:
                             nm = mb["neutral_mask"]
                             if nm.any():
@@ -399,9 +430,14 @@ def evaluate_tracks(
                                 neut_loss_sum += float(n_lu.item())
                                 neut_cnt_sum += float(nm.sum().item())
                     else:
-                        logits_m = out
+                        if args.col_weight:
+                            logits_m, fels_lrt = out
+                        else:
+                            logits_m = out
                     lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                     wm = mb["weight"][m].float()
+                    if fels_lrt is not None:
+                        wm = wm * compute_fels_lrt_weights(fels_lrt)[m]
                     loss_sum += float((lu * wm).sum().item())
                     w_sum += float(wm.sum().item())
             if dist.is_initialized():
@@ -436,7 +472,7 @@ def main() -> None:
                     help="repeatable name:window_dir[:weight], e.g. exon:data-root/windows/Amniota50_exon160:0.40")
     ap.add_argument("--phylo", type=Path, required=True, help="dir with pairwise.npy and optional species_stats.npy")
     ap.add_argument("--out", type=Path, required=True)
-    # Architecture (default = lean PhyloAxial ~34.2M, 5.8x smaller than 200M GPN-Star-V100)
+    # Core architecture (all winning PhyloAxial mechanisms baked in as defaults; ~34.33M params)
     ap.add_argument("--dim", type=int, default=512)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--cross-heads", type=int, default=None)
@@ -448,10 +484,6 @@ def main() -> None:
     ap.add_argument("--clade-row-layers", type=int, default=2,
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
-    ap.add_argument("--own-clade-mask-mode", choices=("masked_pos", "all_pos", "hybrid"), default="all_pos")
-    ap.add_argument("--row-gate", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--value-residual", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--diff-cross", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--clade-thres-list", default="0.05,0.12,0.20,0.28",
                     help="comma-separated UPGMA thresholds sampled uniformly per training step "
@@ -459,20 +491,12 @@ def main() -> None:
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--evo-ctx-version", type=int, choices=(1, 2, 3), default=3,
-                    help="1=legacy 9-dim; 2=17-dim star-tree; 3=(K+7)-dim exact multi-rate Felsenstein tree pruning")
     ap.add_argument("--fels-rates", default=",".join(str(r) for r in DEFAULT_FELS_RATES),
-                    help="comma-separated K80 rate multiplier grid for evo_ctx_version=3 (default: 8-rate down to 0.001)")
+                    help="comma-separated K80 rate multiplier grid (default: 8-rate down to 0.001)")
     ap.add_argument("--fels-logit-residual", action=argparse.BooleanOptionalAction, default=True,
                     help="add context-adaptive gated Felsenstein log-odds residual to ACGT output logits")
-    ap.add_argument("--fire-mode", choices=("log", "linear_log"), default="log",
-                    help="log=pure multi-scale log1p; linear_log=legacy v6")
-    ap.add_argument("--target-gap-proj", action=argparse.BooleanOptionalAction, default=False,
-                    help="legacy target gap-edge projection (False for exact symmetric->100way invariance)")
     ap.add_argument("--neutral-head", action=argparse.BooleanOptionalAction, default=True,
                     help="built-in hollow 7-mer NeutralLocalHead trained on hollow-flank neutral MSA cols")
-    ap.add_argument("--neutral-window-comp", action=argparse.BooleanOptionalAction, default=True,
-                    help="feed hollow window GC% and CpG O/E into NeutralLocalHead (distinguishes methylated DNA vs CpG islands)")
     ap.add_argument("--neutral-entropy-min", type=float, default=0.45,
                     help="minimum hollow ±flank clade-balanced Shannon entropy to treat col as putatively neutral")
     ap.add_argument("--neutral-min-clades", type=int, default=4,
@@ -481,13 +505,12 @@ def main() -> None:
                     help="hollow flanking radius (bp) for neutral column selection (0=legacy center-col filter)")
     ap.add_argument("--neutral-loss-weight", type=float, default=1.0,
                     help="loss multiplier for disjoint-parameter NeutralLocalHead")
-    ap.add_argument("--col-prior", type=float, default=0.10)
     ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.12,
-                    help="drop clade_evo_ctx AND output Felsenstein residual to uniform prior so CrossAttention never slacks")
+                    help="drop clade_evo_ctx AND output Felsenstein residual so CrossAttention never slacks")
     ap.add_argument("--no-stats", action="store_true")
     ap.add_argument("--stats-dropout", type=float, default=0.15)
     # Masking & augmentation
-    ap.add_argument("--num-targets", type=int, default=8)
+    ap.add_argument("--num-targets", type=int, default=16)
     ap.add_argument("--mlm-prob", type=float, default=0.15)
     ap.add_argument("--span-prob", type=float, default=0.012)
     ap.add_argument("--span-min", type=int, default=3)
@@ -498,11 +521,8 @@ def main() -> None:
     ap.add_argument("--msa-drop-prob", type=float, default=0.10)
     ap.add_argument("--revcomp-prob", type=float, default=0.0,
                     help="on-the-fly random revcomp prob (use 0.5 for single-strand stores, 0.0 for double-strand)")
-    # Loss weighting (unbiased outgroup-only gentle weighting; floor=1.5/exp=1.0 -> ~1.47x ratio)
+    # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free (0.25x neutral -> 1.0x flank -> 16.0x ultra-conserved)
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--col-exp", type=float, default=1.0)
-    ap.add_argument("--col-floor", type=float, default=1.5)
-    ap.add_argument("--col-cov-k", type=float, default=4.0)
     # Optimization
     ap.add_argument("--steps", type=int, default=0, help="explicit optimizer steps (overrides --epochs if > 0)")
     ap.add_argument("--epochs", type=float, default=2.0, help="effective epochs over sum of track train windows")
@@ -628,19 +648,19 @@ def main() -> None:
         stats_dim=stats_dim,
         stats_dropout=args.stats_dropout,
         multiscale_rope=True,
-        own_clade_mask_mode=args.own_clade_mask_mode,
+        own_clade_mask_mode="all_pos",
         clade_evo_ctx=args.clade_evo_ctx,
-        evo_ctx_version=args.evo_ctx_version,
+        evo_ctx_version=3,
         fels_n_rates=len(fels_rates),
         fels_logit_residual=args.fels_logit_residual,
-        col_prior=args.col_prior,
-        fire_mode=args.fire_mode,
-        use_target_gap_proj=args.target_gap_proj,
+        col_prior=0.10,
+        fire_mode="log",
+        use_target_gap_proj=False,
         neutral_head=args.neutral_head,
-        neutral_window_comp=args.neutral_window_comp,
-        row_gate=args.row_gate,
-        value_residual=args.value_residual,
-        diff_cross=args.diff_cross,
+        neutral_window_comp=True,
+        row_gate=True,
+        value_residual=True,
+        diff_cross=True,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -705,10 +725,10 @@ def main() -> None:
             "tgt_conv_blocks": args.tgt_conv_blocks,
             "clade_row_layers": args.clade_row_layers,
             "pool_heads": args.pool_heads,
-            "own_clade_mask_mode": args.own_clade_mask_mode,
-            "row_gate": args.row_gate,
-            "value_residual": args.value_residual,
-            "diff_cross": args.diff_cross,
+            "own_clade_mask_mode": "all_pos",
+            "row_gate": True,
+            "value_residual": True,
+            "diff_cross": True,
             "clade_thres": args.clade_thres,
             "clade_thres_list": thres_vals,
             "clade_auto_ratio": args.clade_auto_ratio,
@@ -730,21 +750,20 @@ def main() -> None:
             "source_drop_prob": args.source_drop_prob,
             "msa_drop_prob": args.msa_drop_prob,
             "clade_evo_ctx": args.clade_evo_ctx,
-            "evo_ctx_version": args.evo_ctx_version,
+            "evo_ctx_version": 3,
             "fels_rates": list(fels_rates),
             "fels_logit_residual": args.fels_logit_residual,
-            "fire_mode": args.fire_mode,
-            "use_target_gap_proj": args.target_gap_proj,
+            "fire_mode": "log",
+            "use_target_gap_proj": False,
             "neutral_head": args.neutral_head,
-            "neutral_window_comp": args.neutral_window_comp,
+            "neutral_window_comp": True,
             "neutral_entropy_min": args.neutral_entropy_min,
             "neutral_min_clades": args.neutral_min_clades,
             "neutral_flank_radius": args.neutral_flank_radius,
-            "col_prior": args.col_prior,
+            "col_prior": 0.10,
             "evo_ctx_drop_prob": args.evo_ctx_drop_prob,
             "col_weight": args.col_weight,
-            "col_exp": args.col_exp,
-            "col_floor": args.col_floor,
+            "col_weight_mode": "fels_lrt" if args.col_weight else "none",
             "tracks": [{"name": tr.name, "store": str(tr.store), "weight": round(tr.weight, 4), "train_win": tr.n_train} for tr in tracks],
             "total_train_win": tot_train_win,
             "total_steps": total_steps,
@@ -758,8 +777,8 @@ def main() -> None:
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
             f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades) for x in cs_list]} (H_tree={h_tree}) | "
-            f"evo_v={args.evo_ctx_version} fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} "
-            f"clade_row={args.clade_row_layers} fire={args.fire_mode} neut={args.neutral_head} | "
+            f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'} "
+            f"clade_row={args.clade_row_layers} neut={args.neutral_head} | "
             f"T={args.num_targets} | eff_b={eff_batch} | steps={total_steps:,} ({args.epochs} ep over {tot_train_win:,} win) | "
             f"tracks={[(t.name, round(t.weight,2), t.n_train) for t in tracks]}",
             flush=True,
@@ -823,11 +842,8 @@ def main() -> None:
                 keep_unmasked_prob=args.keep_unmasked_prob,
                 source_drop_prob=args.source_drop_prob,
                 source_drop_max_frac=args.source_drop_max_frac,
-                col_weight=args.col_weight,
-                col_exp=args.col_exp,
-                col_floor=args.col_floor,
-                col_cov_k=args.col_cov_k,
-                mask_sources=(args.own_clade_mask_mode != "all_pos"),
+                col_weight=False,
+                mask_sources=False,
                 neutral_entropy_min=args.neutral_entropy_min,
                 neutral_min_clades=args.neutral_min_clades,
                 neutral_flank_radius=args.neutral_flank_radius,
@@ -839,6 +855,13 @@ def main() -> None:
             evo_ctx_drop = None
             if args.clade_evo_ctx and args.evo_ctx_drop_prob > 0.0:
                 evo_ctx_drop = torch.rand((tokens.shape[0],), device=device) < float(args.evo_ctx_drop_prob)
+            drop_any = None
+            if msa_drop is not None and evo_ctx_drop is not None:
+                drop_any = msa_drop | evo_ctx_drop
+            elif msa_drop is not None:
+                drop_any = msa_drop
+            elif evo_ctx_drop is not None:
+                drop_any = evo_ctx_drop
             m = mb["weight"] > 0
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
@@ -862,15 +885,26 @@ def main() -> None:
                         dist_scale=args.dist_scale,
                         mask_sel=m,
                         return_neutral=bool(args.neutral_head),
+                        return_fels_lrt=bool(args.col_weight),
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                         is_identity_clade=bool(ct_step.get("is_identity_clade", False)),
                     )
+                fels_lrt = None
                 if args.neutral_head:
-                    logits_m, n_logits = out
+                    if args.col_weight:
+                        logits_m, n_logits, fels_lrt = out
+                    else:
+                        logits_m, n_logits = out
                 else:
-                    logits_m, n_logits = out, None
+                    if args.col_weight:
+                        logits_m, fels_lrt = out
+                        n_logits = None
+                    else:
+                        logits_m, n_logits = out, None
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
+                if fels_lrt is not None:
+                    wm = wm * compute_fels_lrt_weights(fels_lrt, drop_mask=drop_any)[m]
                 main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
                 loss = main_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:

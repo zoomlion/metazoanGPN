@@ -519,11 +519,14 @@ def pack_phylo_tree(
         root_to_leaf_paths.append(steps)
 
     P_edge_t = torch.from_numpy(P_edge).to(device)
+    r_neut_idx = int(np.argmin(np.abs(rates_np - 1.0)))
     return {
         "n_species": tree.n_species,
         "m_nodes": tree.m_nodes,
         "root_id": tree.root_id,
         "n_rates": len(tree.rates),
+        "rates": torch.from_numpy(rates_np.astype(np.float32)).to(device),
+        "r_neut_idx": r_neut_idx,
         "levels": level_pack,
         "levels_fused": levels_fused,
         "root_to_leaf_paths": root_to_leaf_paths,

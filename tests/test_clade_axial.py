@@ -1014,4 +1014,63 @@ def test_unbiased_outgroup_col_weight_and_hollow_flank_neutral_mask():
     assert mb_a["neutral_mask"][:, 18, :].any()
 
 
+def test_fels_lrt_zero_leak_and_weight_curve():
+    """Verify exact outgroup-only Felsenstein-LRT (phyloP_free) loss weighting:
+    1) bit-exact zero leak when flipping target's own clade base;
+    2) strictly higher on conserved column than random variable column;
+    3) zeroed under msa_drop_mask / evo_ctx_drop_mask;
+    4) exact 0.25x neutral / 1.0x flank / 16.0x ultra-conserved / 1.0x dropped weights.
+    """
+    from metazoangpn.training.train_clade_axial import compute_fels_lrt_weights
+
+    torch.manual_seed(7)
+    pw = _make_clustered_tree([2, 2, 2, 2, 2, 2], intra=0.05, inter=0.80)
+    cs = build_clade_structure(pw, clade_thres=0.06, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    model = CladeAxialMSA(
+        dim=64, heads=4, layers=2, ffn=128, d_src=32, src_conv_blocks=1,
+        pool_heads=2, stats_dim=0, fels_n_rates=8, fels_logit_residual=True,
+    ).eval()
+
+    b, l, n = 2, 24, 12
+    src_a = torch.randint(1, 5, (b, l, n))
+    src_a[:, 10, :] = 1  # strongly conserved column
+    src_b = src_a.clone()
+    src_b[:, 10, :2] = 3  # flip ALL members of target 0's clade
+    tgt_sp = torch.tensor([[0], [0]], dtype=torch.long)
+
+    with torch.no_grad():
+        _, lrt_a = model(
+            src_a[:, :, 0:1], src_a, tgt_sp, ct["clade_id"], ct["clade_onehot"],
+            ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
+            return_fels_lrt=True,
+        )
+        _, lrt_b = model(
+            src_b[:, :, 0:1], src_b, tgt_sp, ct["clade_id"], ct["clade_onehot"],
+            ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
+            return_fels_lrt=True,
+        )
+        _, lrt_d = model(
+            src_a[:, :, 0:1], src_a, tgt_sp, ct["clade_id"], ct["clade_onehot"],
+            ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"],
+            msa_drop_mask=torch.tensor([True, False]),
+            return_fels_lrt=True,
+        )
+    assert (lrt_a >= 0.0).all()
+    assert float((lrt_a - lrt_b).abs().max()) == 0.0
+    assert float(lrt_a[:, 10, 0].mean()) > float(lrt_a[:, 2, 0].mean())
+    assert float(lrt_d[0].abs().max()) == 0.0
+    assert float(lrt_d[1, 10, 0]) > 0.0
+
+    # Weight curve sanity
+    syn = torch.zeros((2, 32, 1), dtype=torch.float32)
+    syn[:, 16, 0] = 40.0  # ultra-conserved core
+    w = compute_fels_lrt_weights(syn, drop_mask=torch.tensor([False, True]))
+    assert np.isclose(float(w[0, 0, 0]), 0.25, atol=1e-5)    # distant neutral
+    assert np.isclose(float(w[0, 14, 0]), 1.0, atol=1e-5)    # ±2 bp flank next to core
+    assert np.isclose(float(w[0, 16, 0]), 16.0, atol=1e-5)   # capped ultra-conserved core
+    assert torch.allclose(w[1], torch.ones_like(w[1]))       # dropped row stays 1.0x
+
+
+
 

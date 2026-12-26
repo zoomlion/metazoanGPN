@@ -881,6 +881,14 @@ def build_felsenstein_evo_ctx(
     site_logL_k = torch.logsumexp(logL_t, dim=-1) - math.log(4.0)         # (B_src, L, T, K)
     rate_post = F.softmax(site_logL_k, dim=-1)                            # (B_src, L, T, K)
     log_l_tree = torch.log1p(len_t.clamp(min=0.0)).unsqueeze(-1)          # (B_src, L, T, 1)
+    fels_lrt: torch.Tensor | None = None
+    if return_residual:
+        r_neut_idx = int(phylo_pack.get("r_neut_idx", max(k_rates - 2, 0)))
+        r_neut_idx = max(0, min(r_neut_idx, k_rates - 1))
+        # Exact outgroup-only one-sided phyloP-equivalent LRT: 2 * max_{r<=1}(logL(r) - logL(r=1)) >= 0
+        fels_lrt = (
+            2.0 * (site_logL_k[..., : r_neut_idx + 1].amax(dim=-1) - site_logL_k[..., r_neut_idx])
+        ).clamp(min=0.0) * obs_t.to(site_logL_k.dtype)  # (B_src, L, T), exact 0.0 when no outgroup obs
 
     if log_p4_feat.shape[0] == 1 and b > 1:
         log_p4_feat = log_p4_feat.expand(b, -1, -1, -1)
@@ -890,6 +898,8 @@ def build_felsenstein_evo_ctx(
         obs_t = obs_t.expand(b, -1, -1)
         if z_fels is not None:
             z_fels = z_fels.expand(b, -1, -1, -1)
+        if fels_lrt is not None:
+            fels_lrt = fels_lrt.expand(b, -1, -1)
     if cached_fels is not None and drop_b is not None:
         keep = (~drop_b)[:, None, None]
         keep4 = keep.unsqueeze(-1)
@@ -899,6 +909,8 @@ def build_felsenstein_evo_ctx(
         log_l_tree = torch.where(keep4, log_l_tree, torch.zeros_like(log_l_tree))
         if z_fels is not None:
             z_fels = torch.where(keep4, z_fels, torch.zeros_like(z_fels))
+        if fels_lrt is not None:
+            fels_lrt = torch.where(keep, fels_lrt, torch.zeros_like(fels_lrt))
         obs_t = obs_t & keep
 
     # 4. Local ungapped target consistency (self_agree + hollow +-10 bp flank_agree)
@@ -916,11 +928,11 @@ def build_felsenstein_evo_ctx(
     ctx_blt = torch.cat([log_p4_feat, rate_post, log_l_tree, self_agree, flank_agree], dim=-1)  # (B, L, T, K+7)
     ctx_btl = ctx_blt.permute(0, 2, 1, 3).contiguous()  # (B, T, L, K+7)
     if return_residual:
-        assert z_fels is not None
+        assert z_fels is not None and fels_lrt is not None
         m_obs = has_obs_f
         if drop_b is not None:
             m_obs = m_obs * (~drop_b).to(torch.float32)[:, None, None, None]
-        return ctx_btl, z_fels, m_obs
+        return ctx_btl, z_fels, m_obs, fels_lrt
     return ctx_btl
 
 
@@ -1695,6 +1707,7 @@ class CladeAxialMSA(nn.Module):
         own_clade = F.one_hot(target_clades, num_classes=c).bool()  # (B, T, C)
         z_fels_out: torch.Tensor | None = None
         m_obs_out: torch.Tensor | None = None
+        fels_lrt_out: torch.Tensor | None = None
         if self.evo_ctx_proj is not None:
             if self.evo_ctx_version >= 3:
                 if phylo_pack is None and cached_fels is None:
@@ -1716,7 +1729,7 @@ class CladeAxialMSA(nn.Module):
                     return_residual=need_res,
                 )
                 if need_res:
-                    evo_ctx, z_fels_out, m_obs_out = evo_out  # type: ignore[misc]
+                    evo_ctx, z_fels_out, m_obs_out, fels_lrt_out = evo_out  # type: ignore[misc]
                 else:
                     evo_ctx = evo_out  # type: ignore[assignment]
             else:
@@ -1817,7 +1830,7 @@ class CladeAxialMSA(nn.Module):
             )
         h_out = x.permute(0, 2, 1, 3).contiguous()  # (B, L, T, D)
         if return_fels_res:
-            return h_out, z_fels_out, m_obs_out
+            return h_out, z_fels_out, m_obs_out, fels_lrt_out
         return h_out
 
     def forward_with_source_cache(
@@ -1904,13 +1917,15 @@ class CladeAxialMSA(nn.Module):
         query_pos: torch.Tensor | None = None,
         query_target: int = 0,
         return_neutral: bool = False,
+        return_fels_lrt: bool = False,
         neutral_seq_ids: torch.Tensor | None = None,
         neutral_mask_sel: torch.Tensor | None = None,
         source_cache: dict[str, object] | None = None,
         precomputed_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         is_identity_clade: bool = False,
         target_gap_free: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> torch.Tensor | tuple:
+        need_fels_out = bool(self.fels_logit_residual or return_fels_lrt)
         fh_out = self.forward_hidden(
             target_ids,
             source_ids,
@@ -1930,13 +1945,13 @@ class CladeAxialMSA(nn.Module):
             precomputed_fels=precomputed_fels,
             is_identity_clade=is_identity_clade,
             target_gap_free=target_gap_free,
-            return_fels_res=self.fels_logit_residual,
+            return_fels_res=need_fels_out,
         )
-        if self.fels_logit_residual:
-            h, z_fels, m_obs = fh_out  # type: ignore[misc]
+        if need_fels_out:
+            h, z_fels, m_obs, fels_lrt = fh_out  # type: ignore[misc]
         else:
             h = fh_out  # type: ignore[assignment]
-            z_fels, m_obs = None, None
+            z_fels, m_obs, fels_lrt = None, None, None
 
         if mask_sel is not None:
             h_norm = self.norm(h[mask_sel])
@@ -1963,9 +1978,9 @@ class CladeAxialMSA(nn.Module):
             main_logits[..., 1:5] = main_logits[..., 1:5] + delta
 
         if not return_neutral:
-            return main_logits
+            return (main_logits, fels_lrt) if return_fels_lrt else main_logits
         if self.neutral_head is None:
-            return main_logits, None
+            return (main_logits, None, fels_lrt) if return_fels_lrt else (main_logits, None)
         n_seq = target_ids if neutral_seq_ids is None else neutral_seq_ids
         n_logits = self.forward_neutral(
             n_seq,
@@ -1975,7 +1990,7 @@ class CladeAxialMSA(nn.Module):
             query_target=query_target,
             target_gap_free=target_gap_free,
         )
-        return main_logits, n_logits
+        return (main_logits, n_logits, fels_lrt) if return_fels_lrt else (main_logits, n_logits)
 
 
 def is_clade_axial_checkpoint(model_path: Path) -> bool:

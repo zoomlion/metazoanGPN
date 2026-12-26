@@ -37,7 +37,7 @@ from metazoangpn.models.clade_axial import (
     load_clade_axial,
     pack_clade_tensors,
 )
-from metazoangpn.phylo.felsenstein import felsenstein_revcomp_pair
+from metazoangpn.phylo.felsenstein import LEGACY_FELS_RATES, felsenstein_revcomp_pair
 
 COMP_LUT = np.array([0, 4, 3, 2, 1, 5], dtype=np.int64)
 BASE_TO_ID = {"A": 1, "C": 2, "G": 3, "T": 4}
@@ -196,12 +196,15 @@ def main() -> None:
         nwk_p = args.phylo / "4d_tree.nwk"
         sp_all = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
         sp_sub = [sp_all[int(i)] for i in sp_idx] if sp_all is not None else None
+        fels_rates_cfg = cfg.get("fels_rates")
+        fels_rates = tuple(float(r) for r in fels_rates_cfg) if fels_rates_cfg is not None else LEGACY_FELS_RATES
         ct = pack_clade_tensors(
             cs, device,
             tree_nwk_path=nwk_p if (nwk_p.is_file() and sp_sub is not None) else None,
             species_names=sp_sub,
             pairwise=pw_sub,
             dist_scale=dist_scale,
+            fels_rates=fels_rates,
         )
         if args.clamp_clade_dist > 0.0:
             ct["clade_dist"] = ct["clade_dist"].clamp(max=float(args.clamp_clade_dist))

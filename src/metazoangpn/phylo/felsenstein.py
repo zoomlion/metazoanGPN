@@ -34,7 +34,8 @@ import torch
 
 from metazoangpn.models.axial import DEFAULT_DIST_SCALE
 
-DEFAULT_FELS_RATES: tuple[float, ...] = (0.01, 0.04, 0.12, 0.35, 1.0, 3.0)
+LEGACY_FELS_RATES: tuple[float, ...] = (0.01, 0.04, 0.12, 0.35, 1.0, 3.0)
+DEFAULT_FELS_RATES: tuple[float, ...] = (0.001, 0.003, 0.01, 0.04, 0.12, 0.35, 1.0, 3.0)
 DEFAULT_FELS_KAPPA: float = 4.0
 
 

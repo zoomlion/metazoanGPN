@@ -36,6 +36,7 @@ from metazoangpn.models.clade_axial import (  # noqa: E402
     load_clade_axial,
     pack_clade_tensors,
 )
+from metazoangpn.phylo.felsenstein import LEGACY_FELS_RATES  # noqa: E402
 
 # token id complement: gap->gap, A<->T, C<->G, mask->mask
 COMPLEMENT = {0: 0, 1: 4, 2: 3, 3: 2, 4: 1, 5: 5}
@@ -192,12 +193,15 @@ def main() -> None:
         sp_txt = args.phylo / "species.txt"
         nwk_p = args.phylo / "4d_tree.nwk"
         sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else species
+        fels_rates_cfg = cfg.get("fels_rates")
+        fels_rates = tuple(float(r) for r in fels_rates_cfg) if fels_rates_cfg is not None else LEGACY_FELS_RATES
         ct = pack_clade_tensors(
             cs, torch.device(args.device),
             tree_nwk_path=nwk_p if nwk_p.is_file() else None,
             species_names=sp_names,
             pairwise=pairwise_np,
             dist_scale=dist_scale,
+            fels_rates=fels_rates,
         )
         mask_cols_np = np.where(cs.clade_id == cs.clade_id[query])[0]
         mask_cols_t = torch.from_numpy(mask_cols_np).to(device=args.device, dtype=torch.long)

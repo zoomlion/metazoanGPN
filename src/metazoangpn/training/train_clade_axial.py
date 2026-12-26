@@ -42,6 +42,7 @@ from metazoangpn.models.clade_axial import (
     build_clade_structure,
     pack_clade_tensors,
 )
+from metazoangpn.phylo.felsenstein import DEFAULT_FELS_RATES
 from metazoangpn.training.mask import sample_micro_spans
 from metazoangpn.training.train_mlm import ResumableDistributedSampler
 from metazoangpn.training.train_multi import lr_schedule_value
@@ -452,11 +453,18 @@ def main() -> None:
     ap.add_argument("--value-residual", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--diff-cross", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--clade-thres", type=float, default=0.05)
+    ap.add_argument("--clade-thres-list", default="0.05,0.12,0.20,0.28",
+                    help="comma-separated UPGMA thresholds sampled uniformly per training step "
+                         "(keeps VectorizedCladePool gradients live & adapts to inference ct; empty=use --clade-thres only)")
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--evo-ctx-version", type=int, choices=(1, 2, 3), default=3,
-                    help="1=legacy 9-dim; 2=17-dim star-tree; 3=13-dim exact multi-rate Felsenstein tree pruning")
+                    help="1=legacy 9-dim; 2=17-dim star-tree; 3=(K+7)-dim exact multi-rate Felsenstein tree pruning")
+    ap.add_argument("--fels-rates", default=",".join(str(r) for r in DEFAULT_FELS_RATES),
+                    help="comma-separated K80 rate multiplier grid for evo_ctx_version=3 (default: 8-rate down to 0.001)")
+    ap.add_argument("--fels-logit-residual", action=argparse.BooleanOptionalAction, default=True,
+                    help="add context-adaptive gated Felsenstein log-odds residual to ACGT output logits")
     ap.add_argument("--fire-mode", choices=("log", "linear_log"), default="log",
                     help="log=pure multi-scale log1p; linear_log=legacy v6")
     ap.add_argument("--target-gap-proj", action=argparse.BooleanOptionalAction, default=False,
@@ -474,8 +482,8 @@ def main() -> None:
     ap.add_argument("--neutral-loss-weight", type=float, default=1.0,
                     help="loss multiplier for disjoint-parameter NeutralLocalHead")
     ap.add_argument("--col-prior", type=float, default=0.10)
-    ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.08,
-                    help="drop clade_evo_ctx to uniform prior on this fraction of steps so CrossAttention never slacks")
+    ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.12,
+                    help="drop clade_evo_ctx AND output Felsenstein residual to uniform prior so CrossAttention never slacks")
     ap.add_argument("--no-stats", action="store_true")
     ap.add_argument("--stats-dropout", type=float, default=0.15)
     # Masking & augmentation
@@ -533,19 +541,40 @@ def main() -> None:
     np.random.seed(args.seed + rank)
 
     pw_np = np.load(args.phylo / "pairwise.npy").astype(np.float32)
-    cs: CladeStructure = build_clade_structure(
-        pw_np, clade_thres=args.clade_thres, auto_ratio=args.clade_auto_ratio,
-    )
+    fels_rates = tuple(float(x.strip()) for x in args.fels_rates.split(",") if x.strip())
     sp_txt = args.phylo / "species.txt"
     nwk_p = args.phylo / "4d_tree.nwk"
     sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
-    ct = pack_clade_tensors(
-        cs, device,
-        tree_nwk_path=nwk_p if (nwk_p.is_file() and sp_names is not None) else None,
-        species_names=sp_names,
-        pairwise=pw_np,
-        dist_scale=args.dist_scale,
-    )
+    nwk_arg = nwk_p if (nwk_p.is_file() and sp_names is not None) else None
+
+    if args.clade_thres_list.strip():
+        thres_vals = [float(x.strip()) for x in args.clade_thres_list.split(",") if x.strip()]
+    else:
+        thres_vals = [float(args.clade_thres)]
+    # Pre-pack unique clade structures (deduplicating identical partitions; startup < 0.2s)
+    cs_list: list[CladeStructure] = []
+    ct_list: list[dict[str, object]] = []
+    seen_parts: set[tuple[int, ...]] = set()
+    for tv in thres_vals:
+        cs_i = build_clade_structure(pw_np, clade_thres=tv, auto_ratio=args.clade_auto_ratio)
+        part_key = tuple(int(x) for x in cs_i.clade_id.tolist())
+        if part_key in seen_parts and cs_list:
+            continue
+        seen_parts.add(part_key)
+        cs_list.append(cs_i)
+        ct_list.append(
+            pack_clade_tensors(
+                cs_i, device,
+                tree_nwk_path=nwk_arg,
+                species_names=sp_names,
+                pairwise=pw_np,
+                dist_scale=args.dist_scale,
+                fels_rates=fels_rates,
+            )
+        )
+    # Primary clade structure (used for fixed comparable validation & config metadata)
+    cs = cs_list[0]
+    ct = ct_list[0]
 
     stats_gpu = None
     stats_dim = 0
@@ -602,6 +631,8 @@ def main() -> None:
         own_clade_mask_mode=args.own_clade_mask_mode,
         clade_evo_ctx=args.clade_evo_ctx,
         evo_ctx_version=args.evo_ctx_version,
+        fels_n_rates=len(fels_rates),
+        fels_logit_residual=args.fels_logit_residual,
         col_prior=args.col_prior,
         fire_mode=args.fire_mode,
         use_target_gap_proj=args.target_gap_proj,
@@ -621,6 +652,8 @@ def main() -> None:
         model.load_state_dict(st)
 
     if args.compile:
+        if len(ct_list) > 1:
+            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 16)
         raw_m = model
         raw_m._eager_forward_hidden = raw_m.forward_hidden  # type: ignore[attr-defined]
         raw_m.forward_hidden = torch.compile(raw_m.forward_hidden)  # type: ignore[method-assign]
@@ -674,10 +707,13 @@ def main() -> None:
             "value_residual": args.value_residual,
             "diff_cross": args.diff_cross,
             "clade_thres": args.clade_thres,
+            "clade_thres_list": thres_vals,
             "clade_auto_ratio": args.clade_auto_ratio,
             "n_species": cs.n_species,
             "n_clades": cs.n_clades,
+            "n_clades_list": [c_i.n_clades for c_i in cs_list],
             "eff_clade_thres": cs.eff_thres,
+            "eff_clade_thres_list": [round(c_i.eff_thres, 4) for c_i in cs_list],
             "dist_scale": args.dist_scale,
             "stats_dim": stats_dim,
             "stats_dropout": args.stats_dropout,
@@ -692,6 +728,8 @@ def main() -> None:
             "msa_drop_prob": args.msa_drop_prob,
             "clade_evo_ctx": args.clade_evo_ctx,
             "evo_ctx_version": args.evo_ctx_version,
+            "fels_rates": list(fels_rates),
+            "fels_logit_residual": args.fels_logit_residual,
             "fire_mode": args.fire_mode,
             "use_target_gap_proj": args.target_gap_proj,
             "neutral_head": args.neutral_head,
@@ -716,8 +754,9 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
-            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={cs.n_clades} (thres={cs.eff_thres:.3f}, H_tree={h_tree}) | "
-            f"evo_v={args.evo_ctx_version} clade_row={args.clade_row_layers} fire={args.fire_mode} neut={args.neutral_head} | "
+            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades) for x in cs_list]} (H_tree={h_tree}) | "
+            f"evo_v={args.evo_ctx_version} fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} "
+            f"clade_row={args.clade_row_layers} fire={args.fire_mode} neut={args.neutral_head} | "
             f"T={args.num_targets} | eff_b={eff_batch} | steps={total_steps:,} ({args.epochs} ep over {tot_train_win:,} win) | "
             f"tracks={[(t.name, round(t.weight,2), t.n_train) for t in tracks]}",
             flush=True,
@@ -758,6 +797,7 @@ def main() -> None:
             pg["lr"] = lr_cur
 
         opt.zero_grad(set_to_none=True)
+        ct_step = ct_list[int(rng_pick.integers(len(ct_list)))] if len(ct_list) > 1 else ct
         step_loss = 0.0
         for micro in range(args.grad_accum):
             t_idx = int(rng_pick.choice(len(tracks), p=track_probs))
@@ -770,8 +810,8 @@ def main() -> None:
 
             mb = make_clade_mlm_batch(
                 tokens,
-                ct["clade_id"],
-                ct["clade_onehot"],
+                ct_step["clade_id"],
+                ct_step["clade_onehot"],
                 num_targets=args.num_targets,
                 mlm_prob=args.mlm_prob,
                 span_prob=args.span_prob,
@@ -806,12 +846,12 @@ def main() -> None:
                         mb["target_ids"],
                         mb["source_ids"],
                         mb["target_species"],
-                        ct["clade_id"],
-                        ct["clade_onehot"],
-                        ct["in_clade_dist"],
-                        ct["clade_dist"],
-                        in_clade_min_dist=ct["in_clade_min_dist"],
-                        phylo_pack=ct.get("phylo_pack"),
+                        ct_step["clade_id"],
+                        ct_step["clade_onehot"],
+                        ct_step["in_clade_dist"],
+                        ct_step["clade_dist"],
+                        in_clade_min_dist=ct_step["in_clade_min_dist"],
+                        phylo_pack=ct_step.get("phylo_pack"),
                         target_mask_pos=mb["target_mask_pos"],
                         target_stats=tgt_st,
                         msa_drop_mask=msa_drop,
@@ -820,7 +860,7 @@ def main() -> None:
                         mask_sel=m,
                         return_neutral=bool(args.neutral_head),
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
-                        is_identity_clade=bool(ct.get("is_identity_clade", False)),
+                        is_identity_clade=bool(ct_step.get("is_identity_clade", False)),
                     )
                 if args.neutral_head:
                     logits_m, n_logits = out

@@ -1,19 +1,20 @@
-"""Train the v6 Species-Agnostic Clade-Cross Axial MSA Transformer (CladeAxialMSA).
+"""Train the PhyloAxial v7.1 Species-Agnostic Clade-Cross Axial MSA Transformer.
 
-Key upgrades over v5 ``train_mlm.py``:
+Key features:
   1. **Multi-track balanced streaming** across arbitrary named window stores
-     (e.g. ``exon160:0.40``, ``cne160:0.15``, ``theria160:0.10``,
-     ``prom5utr:0.20``, ``utr3:0.15``) with per-track validation loss reporting.
-  2. **100% clean clade-masked supervision** on ``T`` dynamically sampled
-     diverse target species per example (all species in each target's UPGMA
-     clade are masked in ``source_ids`` *before* ``SourceLocalEncoder``, while
-     all non-target clades remain clean), plus 3–4 bp micro-span masking and
-     BERT 90/10 input retention (10% unmasked in ``target_ids`` while still
-     blocked in ``source_ids`` and ``ColCrossAttention``).
-  3. **All-N native training + random non-target source dropout** (exposing the
-     model to sparse, balanced, and heavily skewed clade densities) +
-     ``msa_drop_prob`` pure ``N=1`` single-sequence syntax training guided by
-     full-MSA evolutionary column weights.
+     (e.g. ``exon160:0.54``, ``cne160:0.34``, ``prom5utr:0.06``, ``utr3:0.06``)
+     with per-track validation loss reporting.
+  2. **Zero-leak clade-blocked supervision** on ``T`` dynamically sampled
+     diverse target species per example (``own_clade_mask_mode="all_pos"``
+     keeps ``source_ids`` free of ``MASK_ID`` holes, matching VEP inference),
+     plus 3–4 bp micro-span masking and BERT 95/5 input retention.
+  3. **Tree-depth-adaptive & reference-free**:
+       - Ratio-based UPGMA clade partitioning (``--clade-ratio-list``, clamped
+         below by ``--clade-thres`` anti-leak floor ``0.05``) with physical
+         branch lengths untouched in FIRE & Felsenstein.
+       - 8-rate gated zero-mean Felsenstein output residual + startup-calibrated
+         outgroup-only ``fels_lrt`` (``phyloP_free``) conservation loss weighting
+         preserved on ``msa_drop`` / ``evo_ctx_drop`` rows (zero forward leak).
   4. **DDP + bf16 + ``torch.compile`` + WSD/cosine LR + exact resume**.
 """
 
@@ -38,7 +39,6 @@ from torch.utils.data import DataLoader, Dataset, Subset
 from metazoangpn.models.axial import DEFAULT_DIST_SCALE, GAP, MASK_ID, VOCAB
 from metazoangpn.models.clade_axial import (
     CladeAxialMSA,
-    CladeStructure,
     build_clade_structure,
     build_clade_structures_by_ratios,
     pack_clade_tensors,
@@ -212,7 +212,6 @@ def make_clade_mlm_batch(
         span_bt = sample_micro_spans(valid_bt, span_prob, span_min=span_min, span_max=span_max)
         base_mask |= span_bt.view(b, t, l).permute(0, 2, 1) & tgt_valid
 
-    # Also occasionally mask full alignment columns across all T targets (~1.5% prob) for global consistency
     # Guarantee at least one masked token per example so loss is always well-defined
     empty = ~base_mask.any(dim=(1, 2))
     if empty.any():
@@ -414,14 +413,35 @@ def calibrate_fels_lrt_scale(
     return scale_val
 
 
+def _unpack_model_out(
+    out: object,
+    *,
+    return_neutral: bool,
+    return_fels_lrt: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Unpack ``CladeAxialMSA.forward`` return value into ``(logits, n_logits, fels_lrt)``."""
+    if return_neutral and return_fels_lrt:
+        logits_m, n_logits, fels_lrt = out  # type: ignore[misc]
+        return logits_m, n_logits, fels_lrt
+    if return_neutral:
+        logits_m, n_logits = out  # type: ignore[misc]
+        return logits_m, n_logits, None
+    if return_fels_lrt:
+        logits_m, fels_lrt = out  # type: ignore[misc]
+        return logits_m, None, fels_lrt
+    return out, None, None  # type: ignore[return-value]
+
+
 @torch.no_grad()
 def evaluate_tracks(
     model: nn.Module,
     tracks: list[TrackState],
-    ct: dict[str, torch.Tensor],
+    ct: dict[str, object],
     stats_gpu: torch.Tensor | None,
     args: argparse.Namespace,
     device: torch.device,
+    *,
+    fels_lrt_scale: float = 30.0,
 ) -> tuple[float, dict[str, float]]:
     was_training = model.training
     model.eval()
@@ -487,27 +507,21 @@ def evaluate_tracks(
                             neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                             is_identity_clade=bool(ct.get("is_identity_clade", False)),
                         )
-                    fels_lrt = None
-                    if args.neutral_head:
-                        if args.col_weight:
-                            logits_m, n_logits, fels_lrt = out
-                        else:
-                            logits_m, n_logits = out
-                        if n_logits is not None:
-                            nm = mb["neutral_mask"]
-                            if nm.any():
-                                n_lu = F.cross_entropy(n_logits[nm].float(), mb["raw_targets"][nm], reduction="sum")
-                                neut_loss_sum += float(n_lu.item())
-                                neut_cnt_sum += float(nm.sum().item())
-                    else:
-                        if args.col_weight:
-                            logits_m, fels_lrt = out
-                        else:
-                            logits_m = out
+                    logits_m, n_logits, fels_lrt = _unpack_model_out(
+                        out,
+                        return_neutral=bool(args.neutral_head),
+                        return_fels_lrt=bool(args.col_weight),
+                    )
+                    if n_logits is not None:
+                        nm = mb["neutral_mask"]
+                        if nm.any():
+                            n_lu = F.cross_entropy(n_logits[nm].float(), mb["raw_targets"][nm], reduction="sum")
+                            neut_loss_sum += float(n_lu.item())
+                            neut_cnt_sum += float(nm.sum().item())
                     lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                     wm = mb["weight"][m].float()
                     if fels_lrt is not None:
-                        wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=getattr(args, "_fels_lrt_scale", 30.0))[m]
+                        wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=fels_lrt_scale)[m]
                     loss_sum += float((lu * wm).sum().item())
                     w_sum += float(wm.sum().item())
             if dist.is_initialized():
@@ -788,7 +802,6 @@ def main() -> None:
             )
     else:
         fels_lrt_scale = 30.0
-    args._fels_lrt_scale = fels_lrt_scale
 
     if rank == 0:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -969,18 +982,11 @@ def main() -> None:
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                         is_identity_clade=bool(ct_step.get("is_identity_clade", False)),
                     )
-                fels_lrt = None
-                if args.neutral_head:
-                    if args.col_weight:
-                        logits_m, n_logits, fels_lrt = out
-                    else:
-                        logits_m, n_logits = out
-                else:
-                    if args.col_weight:
-                        logits_m, fels_lrt = out
-                        n_logits = None
-                    else:
-                        logits_m, n_logits = out, None
+                logits_m, n_logits, fels_lrt = _unpack_model_out(
+                    out,
+                    return_neutral=bool(args.neutral_head),
+                    return_fels_lrt=bool(args.col_weight),
+                )
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
                 if fels_lrt is not None:
@@ -1021,7 +1027,9 @@ def main() -> None:
             t_log = time.time()
 
         if (args.val_every > 0 and step % args.val_every == 0) or step == total_steps:
-            val_loss, per_tr = evaluate_tracks(model, tracks, ct, stats_gpu, args, device)
+            val_loss, per_tr = evaluate_tracks(
+                model, tracks, ct, stats_gpu, args, device, fels_lrt_scale=fels_lrt_scale,
+            )
             if rank == 0:
                 detail = " ".join(f"{k}={v:.4f}" for k, v in per_tr.items())
                 improved = val_loss < best_val

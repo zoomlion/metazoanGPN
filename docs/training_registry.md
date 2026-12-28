@@ -16,24 +16,26 @@ Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params)
 | `Fabaceae50` | Plantae | 50 | `160` | 2.43M / 0.64M (no `Glycine_max`) | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.51 / 4.84 | 0.1583 | `gpu0:checkpoints/fabaceae50_phylo_axial_v71` | **0.4907 / 0.7910** | Done (keep) |
 | `Brassicaceae50` | Plantae | 50 | `160` | 2.58M / 1.17M | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.05 / 2.62 | 0.1112 | `gpu0:checkpoints/brassicaceae50_phylo_axial_v71` | 0.4808 / 0.7898 | Done (keep) |
 | `Hymenoptera50` | Insecta | 50 | `160` | 1.25M / 0.32M | 0.60/0.40 | `v7.1` | 16 / 240 / 30,000 | 4.59 / 8.94 | 0.1729 | `gpu0:checkpoints/hymenoptera50_phylo_axial_v71` | 0.4650 / 0.7889 | Done (keep) |
+| `Drosophila50` | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | `v6` | — | — | — | `gpu1:checkpoints/drosophila50_phylo_axial` | 0.4801 / 0.7898 | Done (baseline) |
+| **`Drosophila50`** | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | **`v7.2`** | 16 / 192 / 18,000 | 1.86 / 1.67 | **0.0623** | `gpu1:checkpoints/drosophila50_phylo_axial_v72` | 0.4779 / 0.7901 *(ClinVar=0.8921 +0.57pp, OMIM=0.6987 +0.89pp, COSMIC=0.3484 -2.11pp)* | Done (`v7.2` audit) |
 | `Cephalopoda14` | Mollusca | 14 | `160` | 1.03M / 0.17M | 0.60/0.40 | `v7.1` | 14 / 240 / 15,000* | 2.99 / 8.36 | 0.2178 | `gpu1:checkpoints/cephalopoda14_phylo_axial_v71` | — | Early-stopped @15k (`VERSION_NOTE.txt`) |
 
 ## 2. Approved Next Batch: Plan ① + ② (6 Clades, Deadline-Optimized for Tomorrow 12:00 CST)
 
-Following `Amniota50 v7.2` (`auto_phys` lifted pure backbone `head(LN(h))` `+3.20 pp`, but `evo_ctx_version=4` coincided with `-0.60 pp` net 5-BM loss):
-- **`gpu0`** (`scripts/run_queue_gpu0_autophys_v3.sh`) was immediately pivoted (only `step 400` sunk on `Teleostei50`) to **`v7.2_v3`** (`--clade-mode auto_phys --evo-ctx-version 3`).
-- **`gpu1`** (`scripts/run_queue_gpu1_v72.sh`) lets already-58%-done `Drosophila50 v7.2` finish (~02:00 CST) as a 2nd independent check of `evo_v4` vs `Dros50 v6 (0.4801)` before deciding whether `Mammalia50` & `Gnathostomata50` use `evo_v4` or `evo_v3`.
+Following **two independent `v7.2` audits** — `Amniota50 v7.2` (`−0.60 pp` AP, `COSMIC −1.16 pp`, `head(LN(h)) +3.20 pp`) and `Drosophila50 v7.2` (`−0.22 pp` AP, `COSMIC −2.11 pp`, `ClinVar +0.57 pp`, `OMIM +0.89 pp`) — both **`gpu0`** (`scripts/run_queue_gpu0_autophys_v3.sh`) and **`gpu1`** (`scripts/run_queue_gpu1_autophys_v3.sh`) pivoted to **`v7.2_v3`** (`--clade-mode auto_phys --evo-ctx-version 3`):
+- **`gpu0`** pivoted at `Teleostei50 step 400`.
+- **`gpu1`** let `Drosophila50 v7.2` finish as the 2nd datapoint, then pivoted at `Mammalia50 step 1,200` (saving 9.2 h on `Mammalia50` + `Gnathostomata50`).
 
 | Priority | Clade | Action | Data | Exon / CNE train win | Track mix | Node / `eff_b` | Steps / Warmup | Win ep / CNE ep | Planned window (CST) |
 |---|---|---|---|---|---|---|---|---|---|
-| ① | `Drosophila50` | `v6 → v7.2 (evo_v4)` | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | ~20:52 → ~02:02 (`5.1 h`) |
-| ① | `Mammalia50` | `v5 → v7.2 / v7.2_v3*` | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | ~02:02 → ~07:10 (`5.1 h`) |
-| ① | `Gnathostomata50` | `v5 → v7.2 / v7.2_v3*` | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | ~07:10 → ~11:45 (`4.6 h`) |
-| ② | `Teleostei50` | New `v7.2_v3 (evo_v3)` | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | ~23:58 → ~05:55 (`6.0 h`) |
-| ② | `Poaceae50` | New `v7.2_v3 (evo_v3, incl. rice)` | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | ~05:55 → ~11:20 (`5.4 h`) |
-| ② | `Aphididae25` | New `v7.2_v3 (evo_v3, CpG_OE 1.99)` | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | ~11:20 → ~16:45 (`5.4 h`) |
+| ① | `Drosophila50` | `v6 → v7.2 (evo_v4)` | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | `20:52 → 02:03` (`DONE`) |
+| ① | `Mammalia50` | `v5 → v7.2_v3 (evo_v3)` | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | `02:30 → ~07:40` (`5.1 h`) |
+| ① | `Gnathostomata50` | `v5 → v7.2_v3 (evo_v3)` | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | `~07:40 → ~12:15` (`4.6 h`) |
+| ② | `Teleostei50` | New `v7.2_v3 (evo_v3)` | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | `23:58 → ~06:05` (`6.1 h`) |
+| ② | `Poaceae50` | New `v7.2_v3 (evo_v3, incl. rice)` | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | `~06:05 → ~11:30` (`5.4 h`) |
+| ② | `Aphididae25` | New `v7.2_v3 (evo_v3, CpG_OE 1.99)` | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | `~11:30 → ~16:55` (`5.4 h`) |
 
-- **By tomorrow `12:00 CST`**: `Amniota50 v7.2` + `Drosophila50 v7.2` + `Mammalia50` + `Gnathostomata50` + `Teleostei50 v7.2_v3` + `Poaceae50 v7.2_v3` (**6 updated/new models complete**); `Aphididae25 v7.2_v3` finishes ~16:45. (`*` Decision on `evo_v4` vs `evo_v3` at ~02:09 CST once `Drosophila50 v7.2` finishes.)
+- **By tomorrow `12:15 CST`**: `Amniota50 v7.2` + `Drosophila50 v7.2` + `Mammalia50 v7.2_v3` + `Gnathostomata50 v7.2_v3` + `Teleostei50 v7.2_v3` + `Poaceae50 v7.2_v3` (**6 updated/new models complete**); `Aphididae25 v7.2_v3` finishes ~16:55.
 
 ## 3. Deferred / Optional Clades (Ready on `gpu0`)
 

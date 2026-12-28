@@ -40,6 +40,7 @@ from metazoangpn.models.axial import DEFAULT_DIST_SCALE, GAP, MASK_ID, VOCAB
 from metazoangpn.models.clade_axial import (
     CladeAxialMSA,
     build_clade_structure,
+    build_clade_structures_auto_phys,
     build_clade_structures_by_ratios,
     pack_clade_tensors,
 )
@@ -569,10 +570,16 @@ def main() -> None:
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
     ap.add_argument("--clade-thres", type=float, default=0.05)
+    ap.add_argument("--clade-mode", choices=("auto_phys", "ratio", "fixed"), default="auto_phys",
+                    help="auto_phys=log-uniform [h_low, h_high] bounded by min_thres/max_thres/min_clade_frac")
+    ap.add_argument("--clade-max-thres", type=float, default=0.28)
+    ap.add_argument("--clade-min-clade-frac", type=float, default=0.30)
+    ap.add_argument("--clade-n-levels", type=int, default=5)
     ap.add_argument("--clade-ratio-list", default="0.90,0.80,0.68,0.50",
-                    help="comma-separated UPGMA C/N compression ratios sampled per step "
-                         "(clamped below by --clade-thres to prevent twin-species leaks; empty=use --clade-thres only)")
+                    help="used when --clade-mode ratio")
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
+    ap.add_argument("--evo-ctx-version", type=int, default=4,
+                    help="3=v7.1 (K+7 dims), 4=v7.2 (+hollow env_lrt_15, env_lrt_31, env_hicons_31 -> K+10 dims)")
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--fels-rates", default=",".join(str(r) for r in DEFAULT_FELS_RATES),
@@ -651,8 +658,17 @@ def main() -> None:
     sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
     nwk_arg = nwk_p if (nwk_p.is_file() and sp_names is not None) else None
 
-    # Pre-pack unique clade structures (scale-invariant UPGMA compression ratios; startup < 0.2s)
-    if args.clade_ratio_list.strip():
+    # Pre-pack unique clade structures (startup < 0.2s)
+    if args.clade_mode == "auto_phys":
+        ratio_vals = ()
+        cs_list = build_clade_structures_auto_phys(
+            pw_np,
+            min_thres=float(args.clade_thres),
+            max_thres=float(args.clade_max_thres),
+            min_clade_frac=float(args.clade_min_clade_frac),
+            n_levels=int(args.clade_n_levels),
+        )
+    elif args.clade_mode == "ratio" and args.clade_ratio_list.strip():
         ratio_vals = tuple(float(x.strip()) for x in args.clade_ratio_list.split(",") if x.strip())
         cs_list = build_clade_structures_by_ratios(
             pw_np, ratios=ratio_vals, min_thres=float(args.clade_thres), min_clades=4,
@@ -729,7 +745,7 @@ def main() -> None:
         multiscale_rope=True,
         own_clade_mask_mode="all_pos",
         clade_evo_ctx=args.clade_evo_ctx,
-        evo_ctx_version=3,
+        evo_ctx_version=int(args.evo_ctx_version),
         fels_n_rates=len(fels_rates),
         fels_logit_residual=args.fels_logit_residual,
         col_prior=0.10,
@@ -752,7 +768,7 @@ def main() -> None:
 
     if args.compile:
         if len(ct_list) > 1:
-            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 16)
+            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 2 * len(ct_list) + 8)
             # PyTorch 2.6 DDPOptimizer crashes on SymInt outputs across subgraph splits
             # when clade dimension C varies across steps (AttributeError: 'int' has no 'meta').
             torch._dynamo.config.optimize_ddp = False
@@ -821,7 +837,11 @@ def main() -> None:
             "row_gate": True,
             "value_residual": True,
             "diff_cross": True,
+            "clade_mode": args.clade_mode,
             "clade_thres": args.clade_thres,
+            "clade_max_thres": args.clade_max_thres,
+            "clade_min_clade_frac": args.clade_min_clade_frac,
+            "clade_n_levels": args.clade_n_levels,
             "clade_ratio_list": list(ratio_vals),
             "clade_auto_ratio": args.clade_auto_ratio,
             "fels_lrt_scale": round(fels_lrt_scale, 4),
@@ -843,7 +863,7 @@ def main() -> None:
             "source_drop_prob": args.source_drop_prob,
             "msa_drop_prob": args.msa_drop_prob,
             "clade_evo_ctx": args.clade_evo_ctx,
-            "evo_ctx_version": 3,
+            "evo_ctx_version": int(args.evo_ctx_version),
             "fels_rates": list(fels_rates),
             "fels_logit_residual": args.fels_logit_residual,
             "fire_mode": "log",

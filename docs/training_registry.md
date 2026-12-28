@@ -1,0 +1,64 @@
+# PhyloAxial Training Registry (All 16 Clades)
+
+Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params) clade models across `gpu0` (4× RTX 3090, `eff_b=256`, `~250 win/s` at `T=16`) and `gpu1` (3× RTX 3090, `eff_b=192`, `~187 win/s` at `T=16`).
+
+- **v7.2 recipe** (commit `f374c3c`): `--clade-mode auto_phys` (`min_thres=0.05`, `max_thres=0.28`, `min_clade_frac=0.30`, `n_levels=5`, multiplicity weights), `--evo-ctx-version 4` (18-dim: adds hollow ungapped bounded `p_slow = P(r<=0.12)` `env15/env31/hicons31`), `--fels-logit-residual`, `--neutral-head`, `--schedule wsd`, `--lr 2.5e-4`, `--warmup ~6.7%`, `--compile`.
+- **v7.1 recipe** (legacy pre-v7.2): `--clade-mode ratio (0.9,0.8,0.68,0.5)`, `--evo-ctx-version 3` (15-dim).
+- **Human 5-BM**: `multiz100way`, `n=86,068`, `ct=0.20`, `α=0.5`, unified `−LLR` (ClinVar/COSMIC/OMIM) and `abs(LLR)` (UKB_cod/UKB_nc).
+
+## 1. Active & Completed Models
+
+| Clade | Kingdom | N | Data | Exon / CNE train win | Track mix | Version | T / eff_b / steps | Win ep / CNE ep | `best_val` | Checkpoint path | 5-BM Mean AP / AUROC (α=0.5) | Status |
+|---|---|---:|---|---|---|---|---|---|---|---|---|---|
+| `Amniota50` | Vertebrata | 50 | `160` | 3.16M / 1.32M (+0.28M prom/utr) | 0.54/0.34/0.06/0.06 | `v7.1` | 16 / 192 / 30,000 | 1.21 / 1.48 | 0.1602 | `gpu1:checkpoints/amniota50_phylo_axial_v71` | 0.4831 / 0.7899 | Done (baseline) |
+| **`Amniota50`** | Vertebrata | 50 | `160` | 3.16M / 1.32M | 0.55/0.45 | **`v7.2`** | 16 / 256 / 22,500 | 1.29 / 1.96 | *running* (12k=0.1435) | `gpu0:checkpoints/amniota50_phylo_axial_v72` | *pending* (~23:45) | **Running** (`~23:35`) |
+| `Fabaceae50` | Plantae | 50 | `160` | 2.43M / 0.64M (no `Glycine_max`) | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.51 / 4.84 | 0.1583 | `gpu0:checkpoints/fabaceae50_phylo_axial_v71` | **0.4907 / 0.7910** | Done (keep) |
+| `Brassicaceae50` | Plantae | 50 | `160` | 2.58M / 1.17M | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.05 / 2.62 | 0.1112 | `gpu0:checkpoints/brassicaceae50_phylo_axial_v71` | 0.4808 / 0.7898 | Done (keep) |
+| `Hymenoptera50` | Insecta | 50 | `160` | 1.25M / 0.32M | 0.60/0.40 | `v7.1` | 16 / 240 / 30,000 | 4.59 / 8.94 | 0.1729 | `gpu0:checkpoints/hymenoptera50_phylo_axial_v71` | 0.4650 / 0.7889 | Done (keep) |
+| `Cephalopoda14` | Mollusca | 14 | `160` | 1.03M / 0.17M | 0.60/0.40 | `v7.1` | 14 / 240 / 15,000* | 2.99 / 8.36 | 0.2178 | `gpu1:checkpoints/cephalopoda14_phylo_axial_v71` | — | Early-stopped @15k (`VERSION_NOTE.txt`) |
+
+## 2. Approved Next Batch: Plan ① + ② (6 Clades, Deadline-Optimized for Tomorrow 12:00 CST)
+
+All 6 clades below use `v7.2` (`auto_phys` + multiplicity weights + `evo_ctx_version=4` bounded `p_slow`, `T=16`, `warmup ≈ 6.7%`). Queue scripts: `scripts/run_queue_gpu1_v72.sh` and `scripts/run_queue_gpu0_v72.sh`.
+
+| Priority | Clade | Action | Data | Exon / CNE train win | Track mix | Node / `eff_b` | Steps / Warmup | Win ep / CNE ep | Planned window (CST) |
+|---|---|---|---|---|---|---|---|---|---|
+| ① | `Drosophila50` | `v6 → v7.2` | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | ~20:55 → ~02:00 (`5.1 h`) |
+| ① | `Mammalia50` | `v5 → v7.2` | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | ~02:00 → ~07:05 (`5.1 h`) |
+| ① | `Gnathostomata50` | `v5 → v7.2` | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | ~07:05 → ~11:40 (`4.6 h`) |
+| ② | `Teleostei50` | New `v7.2` | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | ~23:40 → ~05:40 (`6.0 h`) |
+| ② | `Poaceae50` | New `v7.2` (incl. rice) | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | ~05:40 → ~11:05 (`5.4 h`) |
+| ② | `Aphididae25` | New `v7.2` (`CpG_OE 1.99`) | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | ~11:05 → ~16:30 (`5.4 h`) |
+
+- **By tomorrow `12:00 CST`**: `Amniota50 v7.2` + `Drosophila50 v7.2` + `Mammalia50 v7.2` + `Gnathostomata50 v7.2` + `Teleostei50 v7.2` + `Poaceae50 v7.2` (**6 new `v7.2` models complete**); `Aphididae25 v7.2` finishes ~16:30.
+
+## 3. Deferred / Optional Clades (Ready on `gpu0`)
+
+| Tier | Clade | N | Exon / CNE train win | `CpG_OE` range | Suggested steps (@b256) | Est. `gpu0` (4c) |
+|---|---|---:|---|---|---|---|
+| T2 | `Anura27` | 27 | 2.82M / 2.88M (5.70M) | 0.306–0.596 | 24,000 | 6.8 h |
+| T2 | `Araneae25` | 25 | 1.74M / 0.82M (2.56M) | 0.752–0.917 | 16,000 | 4.6 h |
+| T3 | `Nymphalidae48` | 48 | 1.76M / 1.05M (2.81M) | 1.009–1.247 | 18,000 | 5.1 h |
+| T3 | `Erebidae26` | 26 | 1.73M / 3.06M (4.79M) | 0.964–1.098 | 21,000 | 6.0 h |
+| T3 | `Rosaceae31` | 31 | 2.23M / 2.20M (4.43M) | 0.519–0.797 | 21,000 | 6.0 h |
+
+## 4. Exact `auto_phys` Clade Partitions (`v7.2`, `n_levels=5`)
+
+| Clade | `[(eff_thres, C, weight), ...]` |
+|---|---|
+| `Amniota50_exon64` | `[0.070(49):0.40, 0.140(47):0.20, 0.198(42):0.20, 0.280(30):0.20]` |
+| `Gnathostomata50_exon64` | `[0.050(47):0.20, 0.077(44):0.40, 0.182(42):0.20, 0.280(34):0.20]` |
+| `Mammalia50_exon64` | `[0.050(41):0.20, 0.077(39):0.40, 0.182(33):0.20, 0.280(22):0.20]` |
+| `Drosophila50_exon64` | `[0.050(48):0.20, 0.077(39):0.20, 0.118(33):0.20, 0.182(27):0.20, 0.280(24):0.20]` |
+| `Teleostei50_exon160` | `[0.071(49):0.20, 0.100(45):0.20, 0.141(39):0.20, 0.199(36):0.40]` |
+| `Poaceae50_exon160` | `[0.050(44):0.20, 0.077(41):0.20, 0.118(36):0.20, 0.182(27):0.20, 0.280(17):0.20]` |
+| `Aphididae25_exon160` | `[0.050(23):0.20, 0.077(21):0.20, 0.118(18):0.20, 0.182(16):0.20, 0.280(13):0.20]` |
+| `Fabaceae50_exon160` | `[0.050(48):0.20, 0.077(46):0.20, 0.118(42):0.20, 0.182(37):0.20, 0.280(26):0.20]` |
+| `Brassicaceae50_exon160` | `[0.050(47):0.20, 0.076(42):0.20, 0.116(35):0.20, 0.178(27):0.20, 0.271(16):0.20]` |
+| `Hymenoptera50_exon160` | `[0.050(46):0.40, 0.118(42):0.20, 0.182(41):0.20, 0.280(36):0.20]` |
+| `Cephalopoda14_exon160` | `[0.050(11):0.20, 0.077(10):0.20, 0.118(9):0.20, 0.182(8):0.20, 0.280(6):0.20]` |
+| `Anura27_exon160` | `[0.050(24):0.20, 0.077(23):0.20, 0.118(21):0.20, 0.182(19):0.20, 0.280(17):0.20]` |
+| `Araneae25_exon160` | `[0.076(24):0.20, 0.106(23):0.20, 0.146(22):0.20, 0.202(19):0.20, 0.280(15):0.20]` |
+| `Nymphalidae48_exon160` | `[0.050(46):0.20, 0.077(43):0.20, 0.118(39):0.20, 0.182(33):0.20, 0.280(26):0.20]` |
+| `Erebidae26_exon160` | `[0.182(25):0.50, 0.280(22):0.50]` |
+| `Rosaceae31_exon160` | `[0.050(18):0.20, 0.059(16):0.20, 0.070(14):0.20, 0.083(12):0.20, 0.098(10):0.20]` |

@@ -275,7 +275,8 @@ def build_clade_structures_auto_phys(
     n_levels: int = 5,
     first_merge_cap: float = 0.12,
     max_clade_size: int = 0,
-) -> list[CladeStructure]:
+    return_weights: bool = False,
+) -> list[CladeStructure] | tuple[list[CladeStructure], list[float]]:
     """Build physically-anchored, log-uniform UPGMA clade partitions across ANY tree shape.
 
     Avoids both failure modes of pure ratio slicing:
@@ -314,21 +315,28 @@ def build_clade_structures_auto_phys(
         grid = np.geomspace(h_low, h_high, num=k_pts)
 
     out: list[CladeStructure] = []
-    seen: set[tuple[int, ...]] = set()
+    counts: list[int] = []
+    key_to_idx: dict[tuple[int, ...], int] = {}
     for h in grid:
         cs = build_clade_structure(pw, clade_thres=float(h), auto_ratio=0.0, max_clade_size=max_clade_size)
         key = tuple(int(x) for x in cs.clade_id.tolist())
-        if key in seen:
+        if key in key_to_idx:
+            # Preserve log-uniform sampling mass when two grid points hit the same clade_id
+            counts[key_to_idx[key]] += 1
             continue
-        # If we already have real merged partitions (C < N), drop redundant singleton C == N
-        if cs.n_clades == n and any(x.n_clades < n for x in out):
-            continue
-        seen.add(key)
+        key_to_idx[key] = len(out)
         out.append(cs)
+        counts.append(1)
     if any(x.n_clades < n for x in out):
-        out = [x for x in out if x.n_clades < n]
+        kept = [(x, c) for x, c in zip(out, counts) if x.n_clades < n]
+        out = [x for x, _ in kept]
+        counts = [c for _, c in kept]
     if not out:
-        out.append(build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0, max_clade_size=max_clade_size))
+        out = [build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0, max_clade_size=max_clade_size)]
+        counts = [1]
+    if return_weights:
+        tot = float(sum(counts))
+        return out, [c / tot for c in counts]
     return out
 
 
@@ -979,9 +987,10 @@ def build_felsenstein_evo_ctx(
       - ``[4..4+K-1]``: ``rate_post[K]`` — exact posterior over evolutionary rates.
       - ``[4+K]``: ``log1p(L_tree)`` — exact pruned non-redundant Steiner subtree length.
       - ``[5+K..6+K]``: ``[self_agree, flank_agree]`` — ungapped local alignment consistency.
-      - (v4 only) ``[7+K..9+K]``: ``[env_lrt_15, env_lrt_31, env_hicons_31]`` — strictly hollow
-        (center-excluded), ungapped, outgroup-only neighborhood conservation envelope
-        (``±7 bp`` & ``±15 bp`` mean ``log1p(fels_lrt)``, plus ``±15 bp`` fraction with ``fels_lrt >= 2.0``).
+      - (v4 only) ``[7+K..9+K]``: ``[env_pslow_15, env_pslow_31, env_hicons_31]`` — strictly hollow
+        (center-excluded), ungapped, outgroup-only bounded Bayesian slow-rate posterior envelope
+        (``p_slow = P(r <= 0.12 | outgroups)``, in ``[0, 1]``; ``±7 bp`` & ``±15 bp`` means plus
+        ``±15 bp`` fraction with ``p_slow >= 0.5`` — zero raw-LRT ``tree_sum`` drift).
 
     When ``return_residual=True``, also returns ``(z_fels, m_obs)`` aligned with ``(B, L, T, *)``:
       - ``z_fels``: unscaled ``clamp(log_p4, -25, 0)`` zero-mean centered across ACGT
@@ -1032,8 +1041,7 @@ def build_felsenstein_evo_ctx(
     rate_post = F.softmax(site_logL_k, dim=-1)                            # (B_src, L, T, K)
     log_l_tree = torch.log1p(len_t.clamp(min=0.0)).unsqueeze(-1)          # (B_src, L, T, 1)
     fels_lrt: torch.Tensor | None = None
-    need_lrt = bool(return_residual or version >= 4)
-    if need_lrt:
+    if return_residual:
         r_neut_idx = int(phylo_pack.get("r_neut_idx", max(k_rates - 2, 0)))
         r_neut_idx = max(0, min(r_neut_idx, k_rates - 1))
         # Exact outgroup-only one-sided phyloP-equivalent LRT: 2 * max_{r<=1}(logL(r) - logL(r=1)) >= 0
@@ -1081,20 +1089,21 @@ def build_felsenstein_evo_ctx(
 
     feats = [log_p4_feat, rate_post, log_l_tree, self_agree, flank_agree]
     if version >= 4:
-        assert fels_lrt is not None
-        # Strictly zeroed under msa_drop / evo_ctx_drop via has_obs_f (zero forward leak)
+        # Bounded scale-invariant slow-rate posterior p_slow = P(r <= 0.12 | outgroups) in [0, 1]
+        # (rates grid: [0.001, 0.003, 0.01, 0.04, 0.12, 0.35, 1.0, 3.0] -> first <= 0.12 bins).
+        # Strictly zeroed under msa_drop / evo_ctx_drop via has_obs_f (zero forward leak).
         obs_2d = has_obs_f.squeeze(-1)
-        lrt_fwd = (fels_lrt.float().clamp(min=0.0) * obs_2d)
-        lrt_log = torch.log1p(lrt_fwd) / math.log1p(10.0)
-        lrt_hi = ((lrt_fwd >= 2.0).to(torch.float32) * obs_2d)
+        n_slow = max(1, min(k_rates - 1, k_rates - 3))  # 5 of 8 rates (<= 0.12)
+        p_slow = (rate_post[..., :n_slow].sum(dim=-1).float() * obs_2d)
+        p_hi = ((p_slow >= 0.5).to(torch.float32) * obs_2d)
         lv_bt = obs_2d.permute(0, 2, 1).reshape(bt, l, 1)
-        ll_bt = (lrt_log.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
-        lh_bt = (lrt_hi.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
-        s15 = hollow_ungapped_flank_sum(ll_bt, perm_bt, ug_valid_bt, flank_radius=7)
+        ps_bt = (p_slow.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
+        ph_bt = (p_hi.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
+        s15 = hollow_ungapped_flank_sum(ps_bt, perm_bt, ug_valid_bt, flank_radius=7)
         c15 = hollow_ungapped_flank_sum(lv_bt, perm_bt, ug_valid_bt, flank_radius=7)
         env15 = (s15 / c15.clamp(min=1.0)).view(b, t, l, 1).permute(0, 2, 1, 3)
-        s31 = hollow_ungapped_flank_sum(ll_bt, perm_bt, ug_valid_bt, flank_radius=15)
-        h31 = hollow_ungapped_flank_sum(lh_bt, perm_bt, ug_valid_bt, flank_radius=15)
+        s31 = hollow_ungapped_flank_sum(ps_bt, perm_bt, ug_valid_bt, flank_radius=15)
+        h31 = hollow_ungapped_flank_sum(ph_bt, perm_bt, ug_valid_bt, flank_radius=15)
         c31 = hollow_ungapped_flank_sum(lv_bt, perm_bt, ug_valid_bt, flank_radius=15)
         c31_safe = c31.clamp(min=1.0)
         env31 = (s31 / c31_safe).view(b, t, l, 1).permute(0, 2, 1, 3)

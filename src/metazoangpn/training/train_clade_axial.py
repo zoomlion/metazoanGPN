@@ -661,21 +661,26 @@ def main() -> None:
     # Pre-pack unique clade structures (startup < 0.2s)
     if args.clade_mode == "auto_phys":
         ratio_vals = ()
-        cs_list = build_clade_structures_auto_phys(
+        cs_list, cs_probs_list = build_clade_structures_auto_phys(
             pw_np,
             min_thres=float(args.clade_thres),
             max_thres=float(args.clade_max_thres),
             min_clade_frac=float(args.clade_min_clade_frac),
             n_levels=int(args.clade_n_levels),
+            return_weights=True,
         )
+        cs_probs = np.asarray(cs_probs_list, dtype=np.float64)
+        cs_probs /= cs_probs.sum()
     elif args.clade_mode == "ratio" and args.clade_ratio_list.strip():
         ratio_vals = tuple(float(x.strip()) for x in args.clade_ratio_list.split(",") if x.strip())
         cs_list = build_clade_structures_by_ratios(
             pw_np, ratios=ratio_vals, min_thres=float(args.clade_thres), min_clades=4,
         )
+        cs_probs = np.full(len(cs_list), 1.0 / len(cs_list), dtype=np.float64)
     else:
         ratio_vals = ()
         cs_list = [build_clade_structure(pw_np, clade_thres=float(args.clade_thres), auto_ratio=args.clade_auto_ratio)]
+        cs_probs = np.array([1.0], dtype=np.float64)
     ct_list: list[dict[str, object]] = [
         pack_clade_tensors(
             cs_i, device,
@@ -850,6 +855,7 @@ def main() -> None:
             "n_clades_list": [c_i.n_clades for c_i in cs_list],
             "eff_clade_thres": cs.eff_thres,
             "eff_clade_thres_list": [round(c_i.eff_thres, 4) for c_i in cs_list],
+            "clade_level_weights": [round(float(x), 4) for x in cs_probs.tolist()],
             "dist_scale": args.dist_scale,
             "stats_dim": stats_dim,
             "stats_dropout": args.stats_dropout,
@@ -889,7 +895,7 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
-            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades) for x in cs_list]} (H_tree={h_tree}) | "
+            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades, round(float(w),2)) for x, w in zip(cs_list, cs_probs)]} (H_tree={h_tree}) | "
             f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'}"
             f"(p99={fels_lrt_scale:.2f}) "
             f"clade_row={args.clade_row_layers} neut={args.neutral_head} | "
@@ -939,7 +945,7 @@ def main() -> None:
             pg["lr"] = lr_cur
 
         opt.zero_grad(set_to_none=True)
-        ct_step = ct_list[int(rng_ct.integers(len(ct_list)))] if len(ct_list) > 1 else ct
+        ct_step = ct_list[int(rng_ct.choice(len(ct_list), p=cs_probs))] if len(ct_list) > 1 else ct
         step_loss = 0.0
         for micro in range(args.grad_accum):
             t_idx = int(rng_pick.choice(len(tracks), p=track_probs))

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 4-GPU Amniota50 PhyloAxial v7.2 training:
-#   - clade_mode=auto_phys (log-uniform [0.070, 0.280], 4 unique levels, zero dead-gradient)
-#   - evo_ctx_version=4 (+3 hollow outgroup-only env15/env31/hicons31 -> 18 dims)
+#   - clade_mode=auto_phys (log-uniform [0.070, 0.280], multiplicity weights [0.40, 0.20, 0.20, 0.20])
+#   - evo_ctx_version=4 (+3 hollow outgroup-only bounded p_slow env15/env31/hicons31 -> 18 dims)
 #   - clean 2-track mix: exon160 (0.55) + cne160 (0.45) (drops noisy prom5utr/utr3)
-#   - eff_b=256 (16x4x4), 30,000 steps (~1.71 ep over 4.48M win), WSD
+#   - eff_b=256 (16x4x4), T=16, 22,500 steps (= 5.76M win / 92.16M target seqs, EXACT match to Amn50 v7.1!)
 set -euo pipefail
 
 cd /public/home/zhengjiangmin/project/GPN
@@ -14,7 +14,7 @@ export PYTHONPATH="src"
 export OMP_NUM_THREADS=4
 
 echo "================================================================"
-echo "[$(date '+%F %T')] Start Amniota50 PhyloAxial v7.2 (auto_phys + evo_v4 + exon55/cne45, 30k steps, 4 GPUs)"
+echo "[$(date '+%F %T')] Start Amniota50 PhyloAxial v7.2 (auto_phys+w + evo_v4_pslow + exon55/cne45, 22.5k steps, 4 GPUs)"
 echo "================================================================"
 
 CUDA_VISIBLE_DEVICES=0,1,2,3 "$TORCHRUN" --standalone --nproc_per_node=4 \
@@ -31,13 +31,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$TORCHRUN" --standalone --nproc_per_node=4 \
   --evo-ctx-version 4 \
   --batch 16 \
   --grad-accum 4 \
-  --steps 30000 \
+  --steps 22500 \
   --lr 2.5e-4 \
   --schedule wsd \
-  --warmup 2000 \
+  --warmup 1500 \
   --val-every 3000 \
-  --save-every 6000 \
+  --save-every 7500 \
   --compile \
-  2>&1 | tee logs/train_amniota50_phylo_axial_v72_30k.log
+  2>&1 | tee logs/train_amniota50_phylo_axial_v72_22k5.log
 
-echo "[$(date '+%F %T')] DONE Amniota50 PhyloAxial v7.2 (30k steps)"
+echo "[$(date '+%F %T')] DONE Amniota50 PhyloAxial v7.2 (22,500 steps)"

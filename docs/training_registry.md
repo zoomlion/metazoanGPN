@@ -3,6 +3,7 @@
 Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params) clade models across `gpu0` (4× RTX 3090, `eff_b=256`, `~250 win/s` at `T=16`) and `gpu1` (3× RTX 3090, `eff_b=192`, `~187 win/s` at `T=16`).
 
 - **v7.2 recipe** (commit `f374c3c`): `--clade-mode auto_phys` (`min_thres=0.05`, `max_thres=0.28`, `min_clade_frac=0.30`, `n_levels=5`, multiplicity weights), `--evo-ctx-version 4` (18-dim: adds hollow ungapped bounded `p_slow = P(r<=0.12)` `env15/env31/hicons31`), `--fels-logit-residual`, `--neutral-head`, `--schedule wsd`, `--lr 2.5e-4`, `--warmup ~6.7%`, `--compile`.
+- **`v7.2_v3` recipe** (post-`Amniota50 v7.2` pivot): keeps `--clade-mode auto_phys` (`+3.20 pp` pure backbone `head(LN(h))` gain), reverts `--evo-ctx-version 3` (15-dim, matching `Fab50`/`Brass50`/`Hymen50 v7.1`) after `Amniota50 v7.2` regressed `-0.60 pp` net on 5-BM (`0.4831 -> 0.4771`).
 - **v7.1 recipe** (legacy pre-v7.2): `--clade-mode ratio (0.9,0.8,0.68,0.5)`, `--evo-ctx-version 3` (15-dim).
 - **Human 5-BM**: `multiz100way`, `n=86,068`, `ct=0.20`, `α=0.5`, unified `−LLR` (ClinVar/COSMIC/OMIM) and `abs(LLR)` (UKB_cod/UKB_nc).
 
@@ -11,7 +12,7 @@ Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params)
 | Clade | Kingdom | N | Data | Exon / CNE train win | Track mix | Version | T / eff_b / steps | Win ep / CNE ep | `best_val` | Checkpoint path | 5-BM Mean AP / AUROC (α=0.5) | Status |
 |---|---|---:|---|---|---|---|---|---|---|---|---|---|
 | `Amniota50` | Vertebrata | 50 | `160` | 3.16M / 1.32M (+0.28M prom/utr) | 0.54/0.34/0.06/0.06 | `v7.1` | 16 / 192 / 30,000 | 1.21 / 1.48 | 0.1602 | `gpu1:checkpoints/amniota50_phylo_axial_v71` | 0.4831 / 0.7899 | Done (baseline) |
-| **`Amniota50`** | Vertebrata | 50 | `160` | 3.16M / 1.32M | 0.55/0.45 | **`v7.2`** | 16 / 256 / 22,500 | 1.29 / 1.96 | *running* (12k=0.1435) | `gpu0:checkpoints/amniota50_phylo_axial_v72` | *pending* (~23:45) | **Running** (`~23:35`) |
+| **`Amniota50`** | Vertebrata | 50 | `160` | 3.16M / 1.32M | 0.55/0.45 | **`v7.2`** | 16 / 256 / 22,500 | 1.29 / 1.96 | **0.1411** | `gpu0:checkpoints/amniota50_phylo_axial_v72` | 0.4771 / 0.7881 *(ClinVar=0.8955, head(h)=0.6866 +3.2pp, but -0.60pp vs v7.1)* | Done (`v7.2` audit) |
 | `Fabaceae50` | Plantae | 50 | `160` | 2.43M / 0.64M (no `Glycine_max`) | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.51 / 4.84 | 0.1583 | `gpu0:checkpoints/fabaceae50_phylo_axial_v71` | **0.4907 / 0.7910** | Done (keep) |
 | `Brassicaceae50` | Plantae | 50 | `160` | 2.58M / 1.17M | 0.60/0.40 | `v7.1` | 16 / 256 / 30,000 | 2.05 / 2.62 | 0.1112 | `gpu0:checkpoints/brassicaceae50_phylo_axial_v71` | 0.4808 / 0.7898 | Done (keep) |
 | `Hymenoptera50` | Insecta | 50 | `160` | 1.25M / 0.32M | 0.60/0.40 | `v7.1` | 16 / 240 / 30,000 | 4.59 / 8.94 | 0.1729 | `gpu0:checkpoints/hymenoptera50_phylo_axial_v71` | 0.4650 / 0.7889 | Done (keep) |
@@ -19,18 +20,20 @@ Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params)
 
 ## 2. Approved Next Batch: Plan ① + ② (6 Clades, Deadline-Optimized for Tomorrow 12:00 CST)
 
-All 6 clades below use `v7.2` (`auto_phys` + multiplicity weights + `evo_ctx_version=4` bounded `p_slow`, `T=16`, `warmup ≈ 6.7%`). Queue scripts: `scripts/run_queue_gpu1_v72.sh` and `scripts/run_queue_gpu0_v72.sh`.
+Following `Amniota50 v7.2` (`auto_phys` lifted pure backbone `head(LN(h))` `+3.20 pp`, but `evo_ctx_version=4` coincided with `-0.60 pp` net 5-BM loss):
+- **`gpu0`** (`scripts/run_queue_gpu0_autophys_v3.sh`) was immediately pivoted (only `step 400` sunk on `Teleostei50`) to **`v7.2_v3`** (`--clade-mode auto_phys --evo-ctx-version 3`).
+- **`gpu1`** (`scripts/run_queue_gpu1_v72.sh`) lets already-58%-done `Drosophila50 v7.2` finish (~02:00 CST) as a 2nd independent check of `evo_v4` vs `Dros50 v6 (0.4801)` before deciding whether `Mammalia50` & `Gnathostomata50` use `evo_v4` or `evo_v3`.
 
 | Priority | Clade | Action | Data | Exon / CNE train win | Track mix | Node / `eff_b` | Steps / Warmup | Win ep / CNE ep | Planned window (CST) |
 |---|---|---|---|---|---|---|---|---|---|
-| ① | `Drosophila50` | `v6 → v7.2` | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | ~20:55 → ~02:00 (`5.1 h`) |
-| ① | `Mammalia50` | `v5 → v7.2` | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | ~02:00 → ~07:05 (`5.1 h`) |
-| ① | `Gnathostomata50` | `v5 → v7.2` | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | ~07:05 → ~11:40 (`4.6 h`) |
-| ② | `Teleostei50` | New `v7.2` | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | ~23:40 → ~05:40 (`6.0 h`) |
-| ② | `Poaceae50` | New `v7.2` (incl. rice) | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | ~05:40 → ~11:05 (`5.4 h`) |
-| ② | `Aphididae25` | New `v7.2` (`CpG_OE 1.99`) | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | ~11:05 → ~16:30 (`5.4 h`) |
+| ① | `Drosophila50` | `v6 → v7.2 (evo_v4)` | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | ~20:52 → ~02:02 (`5.1 h`) |
+| ① | `Mammalia50` | `v5 → v7.2 / v7.2_v3*` | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | ~02:02 → ~07:10 (`5.1 h`) |
+| ① | `Gnathostomata50` | `v5 → v7.2 / v7.2_v3*` | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | ~07:10 → ~11:45 (`4.6 h`) |
+| ② | `Teleostei50` | New `v7.2_v3 (evo_v3)` | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | ~23:58 → ~05:55 (`6.0 h`) |
+| ② | `Poaceae50` | New `v7.2_v3 (evo_v3, incl. rice)` | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | ~05:55 → ~11:20 (`5.4 h`) |
+| ② | `Aphididae25` | New `v7.2_v3 (evo_v3, CpG_OE 1.99)` | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | ~11:20 → ~16:45 (`5.4 h`) |
 
-- **By tomorrow `12:00 CST`**: `Amniota50 v7.2` + `Drosophila50 v7.2` + `Mammalia50 v7.2` + `Gnathostomata50 v7.2` + `Teleostei50 v7.2` + `Poaceae50 v7.2` (**6 new `v7.2` models complete**); `Aphididae25 v7.2` finishes ~16:30.
+- **By tomorrow `12:00 CST`**: `Amniota50 v7.2` + `Drosophila50 v7.2` + `Mammalia50` + `Gnathostomata50` + `Teleostei50 v7.2_v3` + `Poaceae50 v7.2_v3` (**6 updated/new models complete**); `Aphididae25 v7.2_v3` finishes ~16:45. (`*` Decision on `evo_v4` vs `evo_v3` at ~02:09 CST once `Drosophila50 v7.2` finishes.)
 
 ## 3. Deferred / Optional Clades (Ready on `gpu0`)
 

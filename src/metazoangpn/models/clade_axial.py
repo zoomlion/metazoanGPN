@@ -340,6 +340,108 @@ def build_clade_structures_auto_phys(
     return out
 
 
+def apply_sister_shield(
+    cs: CladeStructure,
+    pairwise: np.ndarray,
+    shield_adj: np.ndarray,
+) -> CladeStructure:
+    """Merge any clusters connected by an empirical sister-leak edge (``shield_adj``).
+
+    Preserves exact unmodified physical branch lengths from ``pairwise`` in
+    ``clade_dist``, ``in_clade_dist``, and ``in_clade_min_dist`` so FIRE and
+    Felsenstein are untouched while guaranteeing zero cross-clade twin-species leaks.
+    """
+    n = cs.n_species
+    adj = np.asarray(shield_adj, dtype=bool)
+    if n <= 1 or adj.shape != (n, n):
+        return cs
+    sym = adj | adj.T
+    np.fill_diagonal(sym, False)
+    if not sym.any():
+        return cs
+
+    parent = list(range(cs.n_clades))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[max(rx, ry)] = min(rx, ry)
+
+    cid_old = cs.clade_id
+    xs, ys = np.nonzero(np.triu(sym, 1))
+    merged_any = False
+    for i, j in zip(xs.tolist(), ys.tolist()):
+        ci, cj = int(cid_old[i]), int(cid_old[j])
+        if _find(ci) != _find(cj):
+            _union(ci, cj)
+            merged_any = True
+    if not merged_any:
+        return cs
+
+    pw = np.maximum(0.5 * (np.asarray(pairwise, dtype=np.float64) + np.asarray(pairwise, dtype=np.float64).T), 0.0)
+    np.fill_diagonal(pw, 0.0)
+    groups: dict[int, list[int]] = {}
+    for sp in range(n):
+        groups.setdefault(_find(int(cid_old[sp])), []).append(sp)
+    clusters = sorted((sorted(v) for v in groups.values()), key=lambda c: c[0])
+    c_cnt = len(clusters)
+    clade_id = np.empty(n, dtype=np.int64)
+    clade_size = np.empty(c_cnt, dtype=np.float32)
+    clade_dist = np.empty((n, c_cnt), dtype=np.float32)
+    in_clade_dist = np.zeros(n, dtype=np.float32)
+    in_clade_min_dist = np.zeros(n, dtype=np.float32)
+    for cid, members in enumerate(clusters):
+        idx = np.asarray(members, dtype=np.int64)
+        clade_id[idx] = cid
+        clade_size[cid] = float(len(members))
+        clade_dist[:, cid] = pw[:, idx].mean(axis=1).astype(np.float32)
+        if len(members) > 1:
+            sub_pw = pw[np.ix_(idx, idx)].copy()
+            in_clade_dist[idx] = (sub_pw.sum(axis=1) / float(len(members) - 1)).astype(np.float32)
+            np.fill_diagonal(sub_pw, np.inf)
+            in_clade_min_dist[idx] = sub_pw.min(axis=1).astype(np.float32)
+    return CladeStructure(
+        n_species=n,
+        n_clades=c_cnt,
+        eff_thres=cs.eff_thres,
+        clade_id=clade_id,
+        in_clade_dist=in_clade_dist,
+        in_clade_min_dist=in_clade_min_dist,
+        clade_dist=clade_dist,
+        clade_size=clade_size,
+    )
+
+
+def apply_sister_shield_to_list(
+    cs_list: list[CladeStructure],
+    probs: np.ndarray,
+    pairwise: np.ndarray,
+    shield_adj: np.ndarray,
+) -> tuple[list[CladeStructure], np.ndarray]:
+    """Apply ``apply_sister_shield`` to every tier and deduplicate while summing weights."""
+    out: list[CladeStructure] = []
+    weights: list[float] = []
+    seen: dict[tuple[int, ...], int] = {}
+    for cs_i, p_i in zip(cs_list, probs.tolist()):
+        cs_s = apply_sister_shield(cs_i, pairwise, shield_adj)
+        key = tuple(int(x) for x in cs_s.clade_id.tolist())
+        if key in seen:
+            weights[seen[key]] += float(p_i)
+        else:
+            seen[key] = len(out)
+            out.append(cs_s)
+            weights.append(float(p_i))
+    w_arr = np.asarray(weights, dtype=np.float64)
+    w_arr /= max(float(w_arr.sum()), 1e-12)
+    return out, w_arr
+
+
 def pack_clade_tensors(
     cs: CladeStructure,
     device: torch.device,

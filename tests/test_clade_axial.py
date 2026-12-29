@@ -1346,6 +1346,48 @@ def test_verify_species_column_order_catches_anchor_shift(tmp_path: pathlib.Path
         verify_species_column_order(t_ok, pw, sps)
 
 
+def test_apply_sister_shield_preserves_physical_dists_and_merges_transitively():
+    from metazoangpn.models.clade_axial import apply_sister_shield_to_list
+
+    # 6 species in 3 singletons-like spaced pairs (true distances untouched by shield)
+    pw = np.array([
+        [0.00, 0.09, 0.14, 0.60, 0.62, 0.64],
+        [0.09, 0.00, 0.10, 0.60, 0.62, 0.64],
+        [0.14, 0.10, 0.00, 0.60, 0.62, 0.64],
+        [0.60, 0.60, 0.60, 0.00, 0.08, 0.50],
+        [0.62, 0.62, 0.62, 0.08, 0.00, 0.50],
+        [0.64, 0.64, 0.64, 0.50, 0.50, 0.00],
+    ], dtype=np.float32)
+    cs_a = build_clade_structure(pw, clade_thres=0.05, auto_ratio=0.0)  # C=6
+    cs_b = build_clade_structure(pw, clade_thres=0.10, auto_ratio=0.0)  # (0,1), (2), (3,4), (5) -> C=4
+    assert cs_a.n_clades == 6 and cs_b.n_clades == 4
+
+    # Shield forces transitive merge (0-1) and (1-2) -> {0,1,2} in ONE clade!
+    shield = np.zeros((6, 6), dtype=bool)
+    shield[0, 1] = shield[1, 0] = True
+    shield[1, 2] = shield[2, 1] = True
+    cs_out, w_out = apply_sister_shield_to_list([cs_a, cs_b], np.array([0.4, 0.6]), pw, shield)
+    assert len(cs_out) == 2
+    assert np.isclose(w_out.sum(), 1.0)
+    # In BOTH tiers, {0,1,2} MUST share the same clade_id!
+    for c_i in cs_out:
+        assert c_i.clade_id[0] == c_i.clade_id[1] == c_i.clade_id[2]
+        assert c_i.clade_id[0] != c_i.clade_id[3]
+    # Physical distance from sp0 to sp2 inside clade MUST remain exact unmodified pw (0.14)!
+    # Mean of other members for sp0 is (0.09 + 0.14) / 2 = 0.115; min is 0.09.
+    assert np.isclose(cs_out[0].in_clade_dist[0], 0.115, atol=1e-5)
+    assert np.isclose(cs_out[0].in_clade_min_dist[0], 0.09, atol=1e-5)
+    assert np.isclose(cs_out[0].clade_dist[3, cs_out[0].clade_id[0]], 0.60, atol=1e-5)
+
+    # Deduplication sums weights cleanly when two tiers collapse to identical clade_id
+    shield[3, 4] = shield[4, 3] = True
+    cs_dedup, w_dedup = apply_sister_shield_to_list([cs_a, cs_b], np.array([0.4, 0.6]), pw, shield)
+    assert len(cs_dedup) == 1
+    assert cs_dedup[0].n_clades == 3
+    assert np.isclose(w_dedup[0], 1.0)
+
+
+
 
 
 

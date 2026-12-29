@@ -2,6 +2,7 @@
   "name": "Amniota50_cne64",
   "anchor": "Homo_sapiens",
   "species": [
+    "Homo_sapiens",
     "Ornithorhynchus_anatinus",
     "Tachyglossus_aculeatus",
     "Monodelphis_domestica",
@@ -16,7 +17,6 @@
     "Heterohyrax_brucei",
     "Elephantulus_edwardii",
     "Echinops_telfairi",
-    "Homo_sapiens",
     "Macaca_fascicularis",
     "Tupaia_chinensis",
     "Galeopterus_variegatus",

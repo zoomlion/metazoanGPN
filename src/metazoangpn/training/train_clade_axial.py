@@ -39,6 +39,7 @@ from torch.utils.data import DataLoader, Dataset, Subset
 from metazoangpn.models.axial import DEFAULT_DIST_SCALE, GAP, MASK_ID, VOCAB
 from metazoangpn.models.clade_axial import (
     CladeAxialMSA,
+    apply_sister_shield_to_list,
     build_clade_structure,
     build_clade_structures_auto_phys,
     build_clade_structures_by_ratios,
@@ -719,18 +720,25 @@ def verify_species_column_order(
     pw_np: np.ndarray,
     sp_names: list[str] | None,
     *,
-    n_samples: int = 256,
+    n_samples: int = 512,
     min_shared_bp: int = 500,
     min_global_r: float = 0.70,
     max_col0_jump: float = 0.20,
+    anti_leak_max_pid: float = 0.95,
+    min_dead_cov: float = 0.05,
 ) -> dict[str, object]:
     """Fail fast if window ``.npy`` species columns disagree with ``pairwise.npy``.
 
-    Catches the silent ``CladeSpec.__post_init__`` anchor-to-col-0 shift where
-    ``train.npy`` reorders species while ``species.txt`` / ``pairwise.npy`` /
-    ``4d_tree.nwk`` / ``species_stats.npy`` stay in the raw order.
+    In the same single disk pass (< 0.5 s), also:
+      1) flags near-empty dead species rows (``cov < min_dead_cov``), and
+      2) calibrates the universal sequence-identity ``shield_adj`` graph
+         (all pairs with ``emp_pid >= anti_leak_max_pid`` and ``shared_bp >= min_shared_bp``)
+         so ``apply_sister_shield_to_list`` blocks twin-species leaks identically
+         across all kingdoms without clade-specific ``min_thres`` magic numbers.
     """
-    info: dict[str, object] = {"checked": True}
+    n_sp = int(pw_np.shape[0])
+    shield_adj = np.zeros((n_sp, n_sp), dtype=bool)
+    info: dict[str, object] = {"checked": True, "shield_adj": shield_adj, "dead_species": [], "anti_leak_pairs": 0}
     # 1. Exact string-order check whenever species_order.txt is present
     if sp_names is not None:
         for t in tracks:
@@ -744,7 +752,6 @@ def verify_species_column_order(
                     )
 
     # 2. Empirical divergence vs pairwise.npy sanity check (catches legacy stores too)
-    n_sp = int(pw_np.shape[0])
     if n_sp < 4 or not tracks:
         info["skipped"] = "n_sp<4"
         return info
@@ -765,17 +772,30 @@ def verify_species_column_order(
     idx = np.linspace(0, len(arr) - 1, num=min(n_samples, len(arr)), dtype=np.int64)
     sub = np.array(arr[idx])
     acgt = (sub >= 1) & (sub <= 4)
+    cov_sp = acgt.mean(axis=(0, 1))
+    dead_species = [
+        (i, sp_names[i] if (sp_names and i < len(sp_names)) else str(i), round(float(cov_sp[i]), 4))
+        for i in range(n_sp) if float(cov_sp[i]) < min_dead_cov
+    ]
+    info["dead_species"] = dead_species
+
     emp = np.full((n_sp, n_sp), np.nan, dtype=np.float64)
     leaks: list[tuple[int, int, float, float, int]] = []
+    n_shield = 0
     for i in range(n_sp):
         for j in range(i + 1, n_sp):
             both = acgt[:, :, i] & acgt[:, :, j]
             nb = int(both.sum())
             if nb >= min_shared_bp:
-                d = float(1.0 - (sub[:, :, i][both] == sub[:, :, j][both]).mean())
+                pid = float((sub[:, :, i][both] == sub[:, :, j][both]).mean())
+                d = 1.0 - pid
                 emp[i, j] = emp[j, i] = d
                 if (not is_cne_only) and d < 0.08 and float(pw_np[i, j]) > 0.25:
                     leaks.append((i, j, round(d, 4), round(float(pw_np[i, j]), 4), nb))
+                if (not is_cne_only) and anti_leak_max_pid > 0.0 and pid >= anti_leak_max_pid:
+                    shield_adj[i, j] = shield_adj[j, i] = True
+                    n_shield += 1
+    info["anti_leak_pairs"] = n_shield
 
     tri = np.triu(np.ones((n_sp, n_sp), dtype=bool), 1)
     m = np.isfinite(emp) & tri
@@ -851,6 +871,9 @@ def main() -> None:
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
     ap.add_argument("--clade-thres", type=float, default=0.05)
+    ap.add_argument("--anti-leak-max-pid", type=float, default=0.95,
+                    help="universal empirical exon-identity shield: merge any pair with emp_pid >= this into same clade (0 disables)")
+    ap.add_argument("--anti-leak-min-bp", type=int, default=500)
     ap.add_argument("--clade-mode", choices=("auto_phys", "ratio", "fixed"), default="auto_phys",
                     help="auto_phys=log-uniform [h_low, h_high] bounded by min_thres/max_thres/min_clade_frac")
     ap.add_argument("--clade-max-thres", type=float, default=0.28)
@@ -959,44 +982,6 @@ def main() -> None:
     sp_names = [l.strip() for l in sp_txt.read_text().splitlines() if l.strip()] if sp_txt.is_file() else None
     nwk_arg = nwk_p if (nwk_p.is_file() and sp_names is not None) else None
 
-    # Pre-pack unique clade structures (startup < 0.2s)
-    if args.clade_mode == "auto_phys":
-        ratio_vals = ()
-        cs_list, cs_probs_list = build_clade_structures_auto_phys(
-            pw_np,
-            min_thres=float(args.clade_thres),
-            max_thres=float(args.clade_max_thres),
-            min_clade_frac=float(args.clade_min_clade_frac),
-            n_levels=int(args.clade_n_levels),
-            return_weights=True,
-        )
-        cs_probs = np.asarray(cs_probs_list, dtype=np.float64)
-        cs_probs /= cs_probs.sum()
-    elif args.clade_mode == "ratio" and args.clade_ratio_list.strip():
-        ratio_vals = tuple(float(x.strip()) for x in args.clade_ratio_list.split(",") if x.strip())
-        cs_list = build_clade_structures_by_ratios(
-            pw_np, ratios=ratio_vals, min_thres=float(args.clade_thres), min_clades=4,
-        )
-        cs_probs = np.full(len(cs_list), 1.0 / len(cs_list), dtype=np.float64)
-    else:
-        ratio_vals = ()
-        cs_list = [build_clade_structure(pw_np, clade_thres=float(args.clade_thres), auto_ratio=args.clade_auto_ratio)]
-        cs_probs = np.array([1.0], dtype=np.float64)
-    ct_list: list[dict[str, object]] = [
-        pack_clade_tensors(
-            cs_i, device,
-            tree_nwk_path=nwk_arg,
-            species_names=sp_names,
-            pairwise=pw_np,
-            dist_scale=args.dist_scale,
-            fels_rates=fels_rates,
-        )
-        for cs_i in cs_list
-    ]
-    # Primary clade structure (used for fixed comparable validation & config metadata)
-    cs = cs_list[0]
-    ct = ct_list[0]
-
     stats_gpu = None
     stats_dim = 0
     sp_stats_path = args.phylo / "species_stats.npy"
@@ -1032,21 +1017,87 @@ def main() -> None:
             )
         )
 
-    # Mandatory pre-flight species column-order gate (DDP-safe rank-0 check)
+    # Mandatory pre-flight species column-order gate + universal empirical sister-shield calibration (DDP-safe)
+    n_sp = int(pw_np.shape[0])
+    shield_adj = np.zeros((n_sp, n_sp), dtype=bool)
+    dead_species: list[tuple[int, str, float]] = []
+    anti_leak_pairs = 0
     if not args.skip_species_order_check:
         check_err: list[str | None] = [None]
-        check_info: list[dict[str, object] | None] = [None]
+        check_meta: list[dict[str, object] | None] = [None]
         if rank == 0:
             try:
-                check_info[0] = verify_species_column_order(tracks, pw_np, sp_names)
+                res = verify_species_column_order(
+                    tracks, pw_np, sp_names,
+                    min_shared_bp=int(args.anti_leak_min_bp),
+                    anti_leak_max_pid=float(args.anti_leak_max_pid),
+                )
+                shield_adj = np.asarray(res.pop("shield_adj"), dtype=bool)
+                dead_species = list(res.get("dead_species", []))  # type: ignore[arg-type]
+                anti_leak_pairs = int(res.get("anti_leak_pairs", 0))
+                check_meta[0] = res
             except Exception as exc:
                 check_err[0] = str(exc)
         if world > 1:
             dist.broadcast_object_list(check_err, src=0)
         if check_err[0] is not None:
             raise RuntimeError(check_err[0])
-        if rank == 0 and check_info[0] is not None:
-            print(f"[pre-flight] species order OK: {check_info[0]}", flush=True)
+        if world > 1:
+            sh_t = torch.from_numpy(shield_adj.astype(np.uint8)).to(device)
+            dist.broadcast(sh_t, src=0)
+            shield_adj = sh_t.cpu().numpy().astype(bool)
+            anti_leak_pairs = int(np.triu(shield_adj, 1).sum())
+        if rank == 0 and check_meta[0] is not None:
+            print(f"[pre-flight] species order OK: {check_meta[0]}", flush=True)
+            if dead_species:
+                print(f"[WARNING] dead/near-empty species (cov<0.05): {dead_species}", flush=True)
+
+    # Pre-pack unique clade structures (startup < 0.2s)
+    if args.clade_mode == "auto_phys":
+        ratio_vals = ()
+        cs_list, cs_probs_list = build_clade_structures_auto_phys(
+            pw_np,
+            min_thres=float(args.clade_thres),
+            max_thres=float(args.clade_max_thres),
+            min_clade_frac=float(args.clade_min_clade_frac),
+            n_levels=int(args.clade_n_levels),
+            return_weights=True,
+        )
+        cs_probs = np.asarray(cs_probs_list, dtype=np.float64)
+        cs_probs /= cs_probs.sum()
+    elif args.clade_mode == "ratio" and args.clade_ratio_list.strip():
+        ratio_vals = tuple(float(x.strip()) for x in args.clade_ratio_list.split(",") if x.strip())
+        cs_list = build_clade_structures_by_ratios(
+            pw_np, ratios=ratio_vals, min_thres=float(args.clade_thres), min_clades=4,
+        )
+        cs_probs = np.full(len(cs_list), 1.0 / len(cs_list), dtype=np.float64)
+    else:
+        ratio_vals = ()
+        cs_list = [build_clade_structure(pw_np, clade_thres=float(args.clade_thres), auto_ratio=args.clade_auto_ratio)]
+        cs_probs = np.array([1.0], dtype=np.float64)
+    if float(args.anti_leak_max_pid) > 0.0 and shield_adj.any():
+        cs_sh, probs_sh = apply_sister_shield_to_list(cs_list, cs_probs, pw_np, shield_adj)
+        if all(c_i.n_clades >= 2 for c_i in cs_sh):
+            cs_list, cs_probs = cs_sh, probs_sh
+        elif rank == 0:
+            print("[WARNING] sister shield skipped: would collapse clade count < 2", flush=True)
+    if rank == 0:
+        tiers = [(round(c_i.eff_thres, 3), c_i.n_clades, round(float(w_i), 3)) for c_i, w_i in zip(cs_list, cs_probs)]
+        print(f"[pre-flight] shielded clades (anti_leak_max_pid={args.anti_leak_max_pid}, pairs={anti_leak_pairs}): {tiers}", flush=True)
+    ct_list: list[dict[str, object]] = [
+        pack_clade_tensors(
+            cs_i, device,
+            tree_nwk_path=nwk_arg,
+            species_names=sp_names,
+            pairwise=pw_np,
+            dist_scale=args.dist_scale,
+            fels_rates=fels_rates,
+        )
+        for cs_i in cs_list
+    ]
+    # Primary clade structure (used for fixed comparable validation & config metadata)
+    cs = cs_list[0]
+    ct = ct_list[0]
 
     eff_batch = args.batch * args.grad_accum * world
     total_steps = args.steps if args.steps > 0 else max(1, int(round((tot_train_win * args.epochs) / eff_batch)))
@@ -1165,6 +1216,9 @@ def main() -> None:
             "clade_max_thres": args.clade_max_thres,
             "clade_min_clade_frac": args.clade_min_clade_frac,
             "clade_n_levels": args.clade_n_levels,
+            "anti_leak_max_pid": float(args.anti_leak_max_pid),
+            "anti_leak_pairs": anti_leak_pairs,
+            "dead_species": dead_species,
             "clade_ratio_list": list(ratio_vals),
             "clade_auto_ratio": args.clade_auto_ratio,
             "fels_lrt_scale": round(fels_lrt_scale, 4),

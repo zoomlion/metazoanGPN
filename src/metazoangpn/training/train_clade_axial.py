@@ -184,6 +184,9 @@ def make_clade_mlm_batch(
     neutral_entropy_min: float = 0.45,
     neutral_min_clades: int = 4,
     neutral_flank_radius: int = 6,
+    full_col_blackout_prob: float = 0.0,
+    blackout_min: int = 8,
+    blackout_max: int = 16,
 ) -> dict[str, torch.Tensor]:
     """Build a 100% zero-leak clade-masked training batch for ``CladeAxialMSA``.
 
@@ -212,6 +215,22 @@ def make_clade_mlm_batch(
         valid_bt = tgt_valid.permute(0, 2, 1).reshape(b * t, l)
         span_bt = sample_micro_spans(valid_bt, span_prob, span_min=span_min, span_max=span_max)
         base_mask |= span_bt.view(b, t, l).permute(0, 2, 1) & tgt_valid
+
+    # Optional v8 full-column motif blackout: on ~full_col_blackout_prob of windows, mask ONE
+    # contiguous 8-16 bp block across ALL target AND ALL N source species so same-column copying
+    # is physically impossible while ~116 bp of flanking 50-species MSA remains intact.
+    full_col_mask = torch.zeros((b, l), dtype=torch.bool, device=device)
+    if full_col_blackout_prob > 0.0 and l > max(blackout_min, 2):
+        b_lo = max(1, min(int(blackout_min), l - 2))
+        b_hi = max(b_lo, min(int(blackout_max), l - 2))
+        do_bo = torch.rand((b,), device=device) < float(full_col_blackout_prob)
+        bo_rows = torch.nonzero(do_bo, as_tuple=False).flatten().tolist()
+        if bo_rows:
+            blens = torch.randint(b_lo, b_hi + 1, (len(bo_rows),), device=device).tolist()
+            for row, blen in zip(bo_rows, blens):
+                st = int(torch.randint(0, l - blen + 1, (1,), device=device).item())
+                full_col_mask[row, st : st + blen] = True
+        base_mask |= full_col_mask[:, :, None] & tgt_valid
 
     # Guarantee at least one masked token per example so loss is always well-defined
     empty = ~base_mask.any(dim=(1, 2))
@@ -254,6 +273,12 @@ def make_clade_mlm_batch(
         tgt_oh.scatter_(1, target_species, True)
         sp_drop = sp_drop & (~tgt_oh)
         source_ids = source_ids.masked_fill(sp_drop[:, None, :], GAP)
+
+    # Preserve un-blacked-out source_ids strictly for no_grad ground-truth fels_lrt / p_slow targets;
+    # physically overwrite blacked-out columns with GAP in model-visible source_ids.
+    fels_source_ids = source_ids.clone()
+    if full_col_mask.any():
+        source_ids = source_ids.masked_fill(full_col_mask[:, :, None], GAP)
 
     # Compute clade-balanced base distribution ONCE for both unbiased outgroup weighting and hollow-flank neutral mask
     oh_f = clade_onehot.to(torch.float32)
@@ -310,6 +335,8 @@ def make_clade_mlm_batch(
         "labels": labels,
         "weight": w_tok,
         "neutral_mask": neutral_mask,
+        "full_col_mask": full_col_mask,
+        "fels_source_ids": fels_source_ids,
     }
 
 
@@ -423,23 +450,55 @@ def calibrate_fels_lrt_scale(
     return scale_val
 
 
+def _add_neutral_prior(
+    logits_m: torch.Tensor,
+    n_logits_m: torch.Tensor | None,
+    scale: float,
+) -> torch.Tensor:
+    """Add ``scale * stop_grad(centered_log_softmax(neutral[1:5]))`` to ``ACGT`` logits.
+
+    Zero shift relative to GAP/MASK and exact zero gradient from main loss into ``neutral_head``.
+    """
+    if n_logits_m is None or scale <= 0.0:
+        return logits_m.float()
+    n_lp = F.log_softmax(n_logits_m[..., 1:5].detach().float(), dim=-1)
+    n_centered = n_lp - n_lp.mean(dim=-1, keepdim=True)
+    out = logits_m.float().clone()
+    out[..., 1:5] = out[..., 1:5] + float(scale) * n_centered
+    return out
+
+
 def _unpack_model_out(
     out: object,
     *,
     return_neutral: bool,
     return_fels_lrt: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Unpack ``CladeAxialMSA.forward`` return value into ``(logits, n_logits, fels_lrt)``."""
+    return_pslow_aux: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, torch.Tensor | None] | None]:
+    """Unpack ``CladeAxialMSA.forward`` return value into ``(logits, n_logits, fels_lrt, aux_dict)``."""
+    aux_dict: dict[str, torch.Tensor | None] | None = None
+    if return_pslow_aux:
+        if return_neutral and return_fels_lrt:
+            logits_m, n_logits, fels_lrt, aux_dict = out  # type: ignore[misc]
+            return logits_m, n_logits, fels_lrt, aux_dict
+        if return_neutral:
+            logits_m, n_logits, aux_dict = out  # type: ignore[misc]
+            return logits_m, n_logits, None, aux_dict
+        if return_fels_lrt:
+            logits_m, fels_lrt, aux_dict = out  # type: ignore[misc]
+            return logits_m, None, fels_lrt, aux_dict
+        logits_m, aux_dict = out  # type: ignore[misc]
+        return logits_m, None, None, aux_dict
     if return_neutral and return_fels_lrt:
         logits_m, n_logits, fels_lrt = out  # type: ignore[misc]
-        return logits_m, n_logits, fels_lrt
+        return logits_m, n_logits, fels_lrt, None
     if return_neutral:
         logits_m, n_logits = out  # type: ignore[misc]
-        return logits_m, n_logits, None
+        return logits_m, n_logits, None, None
     if return_fels_lrt:
         logits_m, fels_lrt = out  # type: ignore[misc]
-        return logits_m, None, fels_lrt
-    return out, None, None  # type: ignore[return-value]
+        return logits_m, None, fels_lrt, None
+    return out, None, None, None  # type: ignore[return-value]
 
 
 @torch.no_grad()
@@ -522,7 +581,7 @@ def evaluate_tracks(
                             neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                             is_identity_clade=bool(ct.get("is_identity_clade", False)),
                         )
-                    logits_m, n_logits, fels_lrt = _unpack_model_out(
+                    logits_m, n_logits, fels_lrt, _ = _unpack_model_out(
                         out,
                         return_neutral=bool(args.neutral_head),
                         return_fels_lrt=bool(args.col_weight),
@@ -533,7 +592,12 @@ def evaluate_tracks(
                             n_lu = F.cross_entropy(n_logits[nm].float(), mb["raw_targets"][nm], reduction="sum")
                             neut_loss_sum += float(n_lu.item())
                             neut_cnt_sum += float(nm.sum().item())
-                    lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                    logits_eval = (
+                        _add_neutral_prior(logits_m, n_logits[m] if n_logits is not None else None, 1.0)
+                        if getattr(args, "neutral_prior_decouple", False)
+                        else logits_m.float()
+                    )
+                    lu = F.cross_entropy(logits_eval, mb["labels"][m], reduction="none", ignore_index=-100)
                     w_base = mb["weight"][m].float()
                     wm = w_base
                     if fels_lrt is not None:
@@ -581,6 +645,64 @@ def evaluate_tracks(
                 neut_loss_sum, neut_cnt_sum = float(nbuf[0].item()), float(nbuf[1].item())
             if neut_cnt_sum > 0.0:
                 per_track["neutral7"] = neut_loss_sum / neut_cnt_sum
+        if getattr(args, "pslow_aux", False) and getattr(target, "pslow_head", None) is not None:
+            # Pure N=1 check: verify DNA -> (p_slow, demeaned Δp_slow) reflects real sequence grammar
+            ps_pr, ps_tr, dps_pr, dps_tr = [], [], [], []
+            with torch.random.fork_rng(devices=rng_devices):
+                torch.manual_seed(1234)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed_all(1234)
+                for tr in tracks[:2]:
+                    if tr.val_loader is None:
+                        continue
+                    for i, tok_u8 in enumerate(tr.val_loader):
+                        if i >= 2:
+                            break
+                        tokens = tok_u8.to(device, non_blocking=True).long()
+                        mb = make_clade_mlm_batch(
+                            tokens, ct["clade_id"], ct["clade_onehot"],
+                            num_targets=args.num_targets, mlm_prob=args.mlm_prob,
+                            span_prob=0.0, keep_unmasked_prob=0.0, source_drop_prob=0.0,
+                            col_weight=False, mask_sources=False,
+                        )
+                        m = mb["weight"] > 0
+                        tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
+                        n1_m = torch.ones((tokens.shape[0],), dtype=torch.bool, device=device)
+                        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                            out_p = model(
+                                mb["target_ids"], mb["source_ids"], mb["target_species"],
+                                ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                                in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct.get("phylo_pack"),
+                                target_mask_pos=mb["target_mask_pos"], target_stats=tgt_st,
+                                msa_drop_mask=n1_m, dist_scale=args.dist_scale, mask_sel=m,
+                                return_neutral=False, return_fels_lrt=True, return_pslow_aux=True,
+                                is_identity_clade=bool(ct.get("is_identity_clade", False)),
+                            )
+                        _, _, _, aux_p = _unpack_model_out(out_p, return_neutral=False, return_fels_lrt=True, return_pslow_aux=True)
+                        if aux_p is not None and aux_p["pslow_true"] is not None and aux_p["pslow_obs"] is not None:
+                            pt = aux_p["pslow_true"].float()
+                            po = aux_p["pslow_obs"].bool()
+                            cnt_w = po.float().sum(dim=1, keepdim=True)
+                            pmean = (pt * po.float()).sum(dim=1, keepdim=True) / cnt_w.clamp(min=1.0)
+                            dt = pt - pmean
+                            sel = po[m]
+                            if sel.any():
+                                pr = aux_p["pslow_pred"].float()
+                                ps_pr.append(torch.sigmoid(pr[:, 0])[sel].cpu())
+                                ps_tr.append(pt[m][sel].cpu())
+                            sel_d = (po & (cnt_w >= 16.0))[m]
+                            if sel_d.any():
+                                pr = aux_p["pslow_pred"].float()
+                                dps_pr.append(pr[:, 1][sel_d].cpu())
+                                dps_tr.append(dt[m][sel_d].cpu())
+            if ps_pr and int(sum(x.numel() for x in ps_pr)) >= 16:
+                a_p = torch.cat(ps_pr); a_t = torch.cat(ps_tr)
+                if float(a_p.std()) > 1e-6 and float(a_t.std()) > 1e-6:
+                    per_track["pslow_n1_r"] = float(torch.corrcoef(torch.stack([a_p, a_t]))[0, 1].item())
+            if dps_pr and int(sum(x.numel() for x in dps_pr)) >= 16:
+                d_p = torch.cat(dps_pr); d_t = torch.cat(dps_tr)
+                if float(d_p.std()) > 1e-6 and float(d_t.std()) > 1e-6:
+                    per_track["dpslow_n1_r"] = float(torch.corrcoef(torch.stack([d_p, d_t]))[0, 1].item())
     finally:
         if compiled_fh is not None:
             target.forward_hidden = compiled_fh
@@ -620,7 +742,7 @@ def main() -> None:
                     help="used when --clade-mode ratio")
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
     ap.add_argument("--evo-ctx-version", type=int, default=3,
-                    help="3=v7.1/v7.3 default (K+7=15 dims); 4=archived v7.2 (+hollow env_pslow_15, env_pslow_31, hicons_31 -> K+10=18 dims)")
+                    help="3=v7.1/v7.3 (K+7=15 dims); 4=archived v7.2 (K+10=18 dims); 5=v8 (K+3=11 dims, NO log_p4_feat)")
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--fels-rates", default=",".join(str(r) for r in DEFAULT_FELS_RATES),
@@ -637,6 +759,16 @@ def main() -> None:
                     help="hollow flanking radius (bp) for neutral column selection (0=legacy center-col filter)")
     ap.add_argument("--neutral-loss-weight", type=float, default=1.0,
                     help="loss multiplier for disjoint-parameter NeutralLocalHead")
+    ap.add_argument("--neutral-prior-decouple", action=argparse.BooleanOptionalAction, default=False,
+                    help="v8: add stop_grad(centered neutral log_softmax) to ACGT logits during training so head learns pure selection")
+    ap.add_argument("--neutral-prior-warmup", type=int, default=1000,
+                    help="linear warmup steps for neutral prior weight (0->1)")
+    ap.add_argument("--fels-res-drop-prob", type=float, default=0.0,
+                    help="v8: decoupled dropout probability on output β·z_fels residual (m_obs=0; keeps CrossAttn+rate_post ON)")
+    ap.add_argument("--pslow-aux", action=argparse.BooleanOptionalAction, default=False,
+                    help="v8: training-only linear head predicting (p_slow, demeaned Δp_slow) on N=1 and blackout cols")
+    ap.add_argument("--pslow-aux-weight", type=float, default=0.5,
+                    help="loss multiplier for DNA -> (p_slow, Δp_slow) auxiliary head")
     ap.add_argument("--evo-ctx-drop-prob", type=float, default=0.12,
                     help="drop clade_evo_ctx AND output Felsenstein residual so CrossAttention never slacks")
     ap.add_argument("--no-stats", action="store_true")
@@ -648,6 +780,10 @@ def main() -> None:
     ap.add_argument("--span-min", type=int, default=3)
     ap.add_argument("--span-max", type=int, default=4)
     ap.add_argument("--keep-unmasked-prob", type=float, default=0.05)
+    ap.add_argument("--full-col-blackout-prob", type=float, default=0.0,
+                    help="v8: fraction of windows receiving 1 contiguous 8-16 bp full-column all-species blackout")
+    ap.add_argument("--blackout-min", type=int, default=8)
+    ap.add_argument("--blackout-max", type=int, default=16)
     ap.add_argument("--source-drop-prob", type=float, default=0.15)
     ap.add_argument("--source-drop-max-frac", type=float, default=0.35)
     ap.add_argument("--msa-drop-prob", type=float, default=0.10)
@@ -806,6 +942,7 @@ def main() -> None:
         row_gate=True,
         value_residual=True,
         diff_cross=True,
+        pslow_aux=bool(args.pslow_aux),
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -921,6 +1058,14 @@ def main() -> None:
             "use_target_gap_proj": False,
             "neutral_head": args.neutral_head,
             "neutral_window_comp": True,
+            "neutral_prior_decouple": bool(args.neutral_prior_decouple),
+            "neutral_prior_warmup": int(args.neutral_prior_warmup),
+            "fels_res_drop_prob": float(args.fels_res_drop_prob),
+            "pslow_aux": bool(args.pslow_aux),
+            "pslow_aux_weight": float(args.pslow_aux_weight),
+            "full_col_blackout_prob": float(args.full_col_blackout_prob),
+            "blackout_min": int(args.blackout_min),
+            "blackout_max": int(args.blackout_max),
             "neutral_entropy_min": args.neutral_entropy_min,
             "neutral_min_clades": args.neutral_min_clades,
             "neutral_flank_radius": args.neutral_flank_radius,
@@ -1020,6 +1165,9 @@ def main() -> None:
                 neutral_entropy_min=args.neutral_entropy_min,
                 neutral_min_clades=args.neutral_min_clades,
                 neutral_flank_radius=args.neutral_flank_radius,
+                full_col_blackout_prob=args.full_col_blackout_prob,
+                blackout_min=args.blackout_min,
+                blackout_max=args.blackout_max,
             )
             msa_drop = None
             if args.msa_drop_prob > 0.0:
@@ -1028,8 +1176,18 @@ def main() -> None:
             evo_ctx_drop = None
             if args.clade_evo_ctx and args.evo_ctx_drop_prob > 0.0:
                 evo_ctx_drop = torch.rand((tokens.shape[0],), device=device) < float(args.evo_ctx_drop_prob)
+            fels_res_drop = None
+            if args.fels_logit_residual and args.fels_res_drop_prob > 0.0:
+                fels_res_drop = torch.rand((tokens.shape[0],), device=device) < float(args.fels_res_drop_prob)
             m = mb["weight"] > 0
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
+            lam_prior = (
+                min(1.0, float(step) / max(1, int(args.neutral_prior_warmup)))
+                if (args.neutral_prior_decouple and args.neutral_head)
+                else 0.0
+            )
+            use_pslow_step = bool(args.pslow_aux and args.pslow_aux_weight > 0.0)
+            use_bo = bool(args.full_col_blackout_prob > 0.0)
 
             sync_ctx = model.no_sync() if (world > 1 and micro < args.grad_accum - 1) else nullcontext()
             with sync_ctx:
@@ -1051,20 +1209,30 @@ def main() -> None:
                         dist_scale=args.dist_scale,
                         mask_sel=m,
                         return_neutral=bool(args.neutral_head),
-                        return_fels_lrt=bool(args.col_weight),
+                        return_fels_lrt=bool(args.col_weight or use_pslow_step),
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                         is_identity_clade=bool(ct_step.get("is_identity_clade", False)),
+                        full_col_mask=mb["full_col_mask"] if use_bo else None,
+                        fels_source_ids=mb["fels_source_ids"] if use_bo else None,
+                        fels_res_drop_mask=fels_res_drop,
+                        return_pslow_aux=use_pslow_step,
                     )
-                logits_m, n_logits, fels_lrt = _unpack_model_out(
+                logits_m, n_logits, fels_lrt, aux_dict = _unpack_model_out(
                     out,
                     return_neutral=bool(args.neutral_head),
-                    return_fels_lrt=bool(args.col_weight),
+                    return_fels_lrt=bool(args.col_weight or use_pslow_step),
+                    return_pslow_aux=use_pslow_step,
                 )
-                lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                logits_train = (
+                    _add_neutral_prior(logits_m, n_logits[m] if n_logits is not None else None, lam_prior)
+                    if args.neutral_prior_decouple
+                    else logits_m.float()
+                )
+                lu = F.cross_entropy(logits_train, mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
-                if fels_lrt is not None:
-                    # Preserve full outgroup-only fels_lrt weighting even on msa_drop / evo_ctx_drop rows
-                    # (zero forward leak; prevents 4-5x gradient starvation & gives free MSA->N=1 distillation).
+                if args.col_weight and fels_lrt is not None:
+                    # Preserve full outgroup-only fels_lrt weighting even on msa_drop / blackout / evo_ctx_drop rows
+                    # (zero forward leak; prevents 4-5x gradient starvation & gives free MSA->N=1/blackout distillation).
                     wm = wm * compute_fels_lrt_weights(
                         fels_lrt, lrt_scale=fels_lrt_scale,
                         mode=args.fels_weight_mode, log1p_k=args.fels_log1p_k,
@@ -1079,7 +1247,28 @@ def main() -> None:
                         reduction="none",
                     ).view_as(nm_f)
                     neut_loss = (n_lu * nm_f).sum() / nm_f.sum().clamp(min=1.0) + 0.0 * n_logits.float().sum()
-                    loss = main_loss + float(args.neutral_loss_weight) * neut_loss
+                    loss = loss + float(args.neutral_loss_weight) * neut_loss
+                if aux_dict is not None and aux_dict["pslow_true"] is not None and aux_dict["pslow_obs"] is not None:
+                    pr = aux_dict["pslow_pred"].float()
+                    pt = aux_dict["pslow_true"].float()
+                    po = aux_dict["pslow_obs"].bool()
+                    bo_m = mb["full_col_mask"][:, :, None]
+                    n1_m = msa_drop[:, None, None] if msa_drop is not None else torch.zeros((tokens.shape[0], 1, 1), dtype=torch.bool, device=device)
+                    aux_sel_full = (n1_m | bo_m) & po
+                    aux_sel_m = aux_sel_full[m]
+                    if aux_sel_m.any():
+                        bce_raw = F.binary_cross_entropy_with_logits(pr[:, 0][aux_sel_m], pt[m][aux_sel_m])
+                    else:
+                        bce_raw = pr[:, 0].sum() * 0.0
+                    cnt_w = po.float().sum(dim=1, keepdim=True)
+                    pmean = (pt * po.float()).sum(dim=1, keepdim=True) / cnt_w.clamp(min=1.0)
+                    dt = pt - pmean
+                    aux_d_m = (aux_sel_full & (cnt_w >= 16.0))[m]
+                    if aux_d_m.any():
+                        sl1_d = F.smooth_l1_loss(pr[:, 1][aux_d_m], dt[m][aux_d_m], beta=0.1)
+                    else:
+                        sl1_d = pr[:, 1].sum() * 0.0
+                    loss = loss + float(args.pslow_aux_weight) * (bce_raw + sl1_d) + 0.0 * pr.sum()
                 (loss / args.grad_accum).backward()
             step_loss += float(main_loss.detach().item()) / args.grad_accum
 

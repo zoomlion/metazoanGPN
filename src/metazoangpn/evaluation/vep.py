@@ -162,7 +162,7 @@ def main() -> None:
     parser.add_argument("--mask-clade-thres", type=float, default=0.0,
                         help="mask all close relatives with pairwise[query, s] <= this at center pos to prevent 2-hop leak")
     parser.add_argument("--neutral-alpha", type=float, default=0.0,
-                        help="CladeAxial v6.1 single-pass cLLR: score = LLR_main - neutral_alpha * LLR_neutral")
+                        help="CladeAxial single-pass cLLR (v6/v7: main - alpha*neut; v8 neutral_prior_decouple: main + (1-alpha)*neut)")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -181,8 +181,10 @@ def main() -> None:
 
     pairwise_np = np.load(args.phylo / "pairwise.npy")
     is_v6 = is_clade_axial_checkpoint(args.model)
+    neutral_prior_decouple = False
     if is_v6:
         model, cfg = load_clade_axial(args.model, torch.device(args.device))
+        neutral_prior_decouple = bool(cfg.get("neutral_prior_decouple", False))
         dist_scale = float(cfg.get("dist_scale", DEFAULT_DIST_SCALE)) if args.dist_scale is None else float(args.dist_scale)
         stats_dim = int(cfg.get("stats_dim", 0))
         cs = build_clade_structure(
@@ -402,7 +404,10 @@ def main() -> None:
                 + (nr.gather(1, rev_alt[:, None]).squeeze(1) - nr.gather(1, rev_ref[:, None]).squeeze(1))
             ) * 0.5
             neut_np = n_sc.cpu().numpy()
-            if args.neutral_alpha != 0.0:
+            if neutral_prior_decouple:
+                # v8: main_logits is already pure selection (alpha=1.0), so alpha=0..1 maps to +(1-alpha)*neut
+                scores = scores + (1.0 - float(args.neutral_alpha)) * n_sc
+            elif args.neutral_alpha != 0.0:
                 scores = scores - float(args.neutral_alpha) * n_sc
         scores = scores.cpu().numpy()
         for position in range(b):

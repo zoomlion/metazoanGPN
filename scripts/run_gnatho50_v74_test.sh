@@ -34,7 +34,7 @@ CUDA_VISIBLE_DEVICES=0,1,2 .venv/bin/torchrun --standalone --nproc_per_node=3 \
   --schedule wsd \
   --warmup 1050 \
   --val-every 3000 \
-  --save-every 8000 \
+  --save-every 6000 \
   --compile \
   2>&1 | tee "logs/train_gnathostomata50_phylo_axial_v74_16k.log"
 echo "[$(date '+%F %T')] DONE Gnathostomata50 v7.4 log1p5"

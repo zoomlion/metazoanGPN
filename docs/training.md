@@ -1,8 +1,10 @@
 # PhyloAxial Training Guide (`train_clade_axial.py`)
 
-This document lists the **complete CLI default parameters** and copy-paste manual training / evaluation commands for **PhyloAxial (`CladeAxialMSA`, `34.33M` params, `evo_ctx_version=3`, 8-rate Felsenstein residual)** as of commit `74fd987` (+ multi-`ct` DDP fix).
+This document lists the **complete CLI default parameters** and copy-paste manual training / evaluation commands for **PhyloAxial `v7.3` (`CladeAxialMSA`, `34.33M` params, `--clade-mode auto_phys`, `evo_ctx_version=3`, 8-rate Felsenstein residual)**.
 
 > All training runs use **100% reference-free, species-agnostic** inputs (`pairwise.npy` + `4d_tree.nwk` + `species.txt` + optional `species_stats.npy`). When `4d_tree.nwk` and `species.txt` are present in `--phylo`, exact multi-rate K80 Felsenstein Inside-Outside tree pruning is enabled automatically; otherwise it falls back to Neighbor-Joining on `pairwise.npy`.
+>
+> **Version note**: `v7.1` = `ratio + evo_ctx_version=3` (15 dims); `v7.2` (archived) = `auto_phys + evo_ctx_version=4` (18 dims, dropped after `Amniota50`/`Drosophila50` audits); **`v7.3` (default)** = `auto_phys + evo_ctx_version=3` (15 dims). For clades with promoter/UTR tracks (e.g. `Amniota50`), **keep `prom5utr` and `utr3`** — dropping them hurt `OMIM PLS/upstream/3'UTR` by `2.1–4.5 pp`.
 
 ---
 
@@ -61,8 +63,8 @@ Add `--clade-row-layers 1` to save `~0.48M` params (`33.84M`) and `~12%` forward
 
 ### Architecture (`34.33M` params with `stats_dim=18`)
 
-All verified winning mechanisms are now **hardwired as defaults** (legacy ablation flags `--own-clade-mask-mode`, `--row-gate`, `--value-residual`, `--diff-cross`, `--fire-mode`, `--target-gap-proj`, `--evo-ctx-version`, `--neutral-window-comp`, `--col-prior`, `--col-exp`, `--col-floor`, `--col-cov-k` were removed from the CLI):
-- `own_clade_mask_mode="all_pos"` (zero-leak clean sources), `row_gate=True`, `value_residual=True`, `diff_cross=True`, `fire_mode="log"`, `target_gap_proj=False`, `evo_ctx_version=3`, `neutral_window_comp=True`.
+All verified winning mechanisms are now **hardwired as defaults** (legacy ablation flags `--own-clade-mask-mode`, `--row-gate`, `--value-residual`, `--diff-cross`, `--fire-mode`, `--target-gap-proj`, `--neutral-window-comp`, `--col-prior`, `--col-exp`, `--col-floor`, `--col-cov-k` were removed from the CLI; `--evo-ctx-version` defaults to `3`, keeping `4` strictly for loading archived `v7.2` checkpoints):
+- `own_clade_mask_mode="all_pos"` (zero-leak clean sources), `row_gate=True`, `value_residual=True`, `diff_cross=True`, `fire_mode="log"`, `target_gap_proj=False`, `clade_mode="auto_phys"`, `evo_ctx_version=3`, `neutral_window_comp=True`.
 
 | Flag | Default | Notes |
 |---|---|---|
@@ -83,9 +85,14 @@ All verified winning mechanisms are now **hardwired as defaults** (legacy ablati
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--clade-thres` | `0.05` | Physical anti-leak floor for UPGMA (always groups twin sister species with `d < 0.05` together; fallback single threshold when `--clade-ratio-list ""`). |
-| `--clade-ratio-list` | `"0.90,0.80,0.68,0.50"` | Tree-depth-invariant UPGMA `C / N` compression ratios sampled per training step, clamped below by `--clade-thres` (e.g. `Amniota50 -> [45, 40, 34, 25]`; physical branch lengths in FIRE/Felsenstein remain 100% untouched). |
-| `--clade-auto-ratio` | `0.20` | Shallow-tree adaptive threshold cap (`min(clade_thres, auto_ratio * median_d)`). |
+| `--clade-mode` | `"auto_phys"` | `auto_phys` (`v7.3` default: physically-anchored log-uniform partitions with multiplicity weights), `ratio` (`v7.1`), or `fixed`. |
+| `--clade-thres` | `0.05` | Physical anti-leak floor for UPGMA (always groups twin sister species with `d < 0.05` together). |
+| `--clade-max-thres` | `0.28` | Upper physical cutoff cap for `auto_phys`. |
+| `--clade-min-clade-frac` | `0.30` | Shallow-tree floor (`min_clades = max(4, round(frac * N))`) for `auto_phys`. |
+| `--clade-n-levels` | `5` | Number of log-uniform grid points sampled in `auto_phys`. |
+| `--clade-ratio-list` | `"0.90,0.80,0.68,0.50"` | Used only when `--clade-mode ratio` (`v7.1`). |
+| `--clade-auto-ratio` | `0.20` | Shallow-tree adaptive threshold cap used only when `--clade-mode fixed`. |
+| `--evo-ctx-version` | `3` | `3` = `v7.1`/`v7.3` default (`K+7 = 15` dims); `4` = archived `v7.2` (`K+10 = 18` dims, kept for checkpoint compatibility). |
 | `--dist-scale` | `1.0` | Physical substitution distance divisor (`DEFAULT_DIST_SCALE`). |
 | `--clade-evo-ctx` / `--no-clade-evo-ctx` | `True` | Enables evolutionary context injection into target stream. |
 | `--fels-rates` | `"0.001,0.003,0.01,0.04,0.12,0.35,1.0,3.0"` | 8-rate K80 grid (slow end extended down to `0.001` to avoid deep-tree saturation at `L > 3.5`). Legacy 6-rate checkpoints auto-detected on load. |

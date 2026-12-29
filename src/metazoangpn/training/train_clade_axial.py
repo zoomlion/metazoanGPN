@@ -578,8 +578,8 @@ def main() -> None:
     ap.add_argument("--clade-ratio-list", default="0.90,0.80,0.68,0.50",
                     help="used when --clade-mode ratio")
     ap.add_argument("--clade-auto-ratio", type=float, default=0.20)
-    ap.add_argument("--evo-ctx-version", type=int, default=4,
-                    help="3=v7.1 (K+7 dims), 4=v7.2 (+hollow env_lrt_15, env_lrt_31, env_hicons_31 -> K+10 dims)")
+    ap.add_argument("--evo-ctx-version", type=int, default=3,
+                    help="3=v7.1/v7.3 default (K+7=15 dims); 4=archived v7.2 (+hollow env_pslow_15, env_pslow_31, hicons_31 -> K+10=18 dims)")
     ap.add_argument("--dist-scale", type=float, default=DEFAULT_DIST_SCALE)
     ap.add_argument("--clade-evo-ctx", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--fels-rates", default=",".join(str(r) for r in DEFAULT_FELS_RATES),

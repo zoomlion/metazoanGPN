@@ -49,7 +49,7 @@ Following **two independent `v7.2` (`evo_v4`) audits** — `Amniota50 v7.2` (`�
 | T3 | `Erebidae26` | 26 | 1.73M / 3.06M (4.79M) | 0.964–1.098 | 21,000 | 6.0 h |
 | T3 | `Rosaceae31` | 31 | 2.23M / 2.20M (4.43M) | 0.519–0.797 | 21,000 | 6.0 h |
 
-## 4. Exact `auto_phys` Clade Partitions (`v7.2`, `n_levels=5`)
+## 4. Exact `auto_phys` Clade Partitions (`v7.2 / v7.3`, `n_levels=5`)
 
 | Clade | `[(eff_thres, C, weight), ...]` |
 |---|---|

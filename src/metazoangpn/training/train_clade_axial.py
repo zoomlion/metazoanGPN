@@ -714,6 +714,124 @@ def evaluate_tracks(
 # ---------------------------------------------------------------- main
 
 
+def verify_species_column_order(
+    tracks: list[TrackState],
+    pw_np: np.ndarray,
+    sp_names: list[str] | None,
+    *,
+    n_samples: int = 256,
+    min_shared_bp: int = 500,
+    min_global_r: float = 0.70,
+    max_col0_jump: float = 0.20,
+) -> dict[str, object]:
+    """Fail fast if window ``.npy`` species columns disagree with ``pairwise.npy``.
+
+    Catches the silent ``CladeSpec.__post_init__`` anchor-to-col-0 shift where
+    ``train.npy`` reorders species while ``species.txt`` / ``pairwise.npy`` /
+    ``4d_tree.nwk`` / ``species_stats.npy`` stay in the raw order.
+    """
+    info: dict[str, object] = {"checked": True}
+    # 1. Exact string-order check whenever species_order.txt is present
+    if sp_names is not None:
+        for t in tracks:
+            ord_p = t.store / "species_order.txt"
+            if ord_p.is_file():
+                ord_sps = [l.strip() for l in ord_p.read_text().splitlines() if l.strip()]
+                if ord_sps != sp_names:
+                    raise RuntimeError(
+                        f"Species column order mismatch in track {t.name!r}: "
+                        f"{ord_p} ({ord_sps[:3]}...) != phylo/species.txt ({sp_names[:3]}...)"
+                    )
+
+    # 2. Empirical divergence vs pairwise.npy sanity check (catches legacy stores too)
+    n_sp = int(pw_np.shape[0])
+    if n_sp < 4 or not tracks:
+        info["skipped"] = "n_sp<4"
+        return info
+    chosen = next((t for t in tracks if "exon" in t.name.lower()), None)
+    is_cne_only = chosen is None
+    if chosen is None:
+        chosen = tracks[0]
+    arr = np.load(str(chosen.store / "train.npy"), mmap_mode="r")
+    if arr.shape[2] != n_sp:
+        raise RuntimeError(
+            f"Species count mismatch in track {chosen.name!r}: "
+            f"train.npy has N={arr.shape[2]}, pairwise.npy has N={n_sp}"
+        )
+    if len(arr) < 16:
+        info["skipped"] = "few_windows"
+        return info
+
+    idx = np.linspace(0, len(arr) - 1, num=min(n_samples, len(arr)), dtype=np.int64)
+    sub = np.array(arr[idx])
+    acgt = (sub >= 1) & (sub <= 4)
+    emp = np.full((n_sp, n_sp), np.nan, dtype=np.float64)
+    leaks: list[tuple[int, int, float, float, int]] = []
+    for i in range(n_sp):
+        for j in range(i + 1, n_sp):
+            both = acgt[:, :, i] & acgt[:, :, j]
+            nb = int(both.sum())
+            if nb >= min_shared_bp:
+                d = float(1.0 - (sub[:, :, i][both] == sub[:, :, j][both]).mean())
+                emp[i, j] = emp[j, i] = d
+                if (not is_cne_only) and d < 0.08 and float(pw_np[i, j]) > 0.25:
+                    leaks.append((i, j, round(d, 4), round(float(pw_np[i, j]), 4), nb))
+
+    tri = np.triu(np.ones((n_sp, n_sp), dtype=bool), 1)
+    m = np.isfinite(emp) & tri
+    if int(m.sum()) < 10:
+        info["skipped"] = "few_valid_pairs"
+        return info
+
+    r_global = float(np.corrcoef(emp[m], pw_np[m])[0, 1])
+    min_r = 0.55 if is_cne_only else min_global_r
+
+    col0_jump = 0.0
+    col0_best = 0
+    col0_r = float("nan")
+    ok0 = np.isfinite(emp[0]).copy()
+    ok0[0] = False
+    if int(ok0.sum()) >= 5:
+        col0_r = float(np.corrcoef(emp[0, ok0], pw_np[0, ok0])[0, 1])
+        best_r = col0_r
+        for j in range(1, n_sp):
+            okj = ok0.copy()
+            okj[j] = False
+            if int(okj.sum()) >= 5:
+                rj = float(np.corrcoef(emp[0, okj], pw_np[j, okj])[0, 1])
+                if rj > best_r:
+                    best_r, col0_best = rj, j
+        col0_jump = best_r - col0_r
+
+    info.update({
+        "track": chosen.name,
+        "r_emp_pw": round(r_global, 4),
+        "col0_r": round(col0_r, 4) if np.isfinite(col0_r) else None,
+        "col0_best": int(col0_best),
+        "col0_jump": round(col0_jump, 4),
+        "n_twin_leaks": len(leaks),
+    })
+
+    errs: list[str] = []
+    if r_global < min_r:
+        errs.append(f"r(emp, pw)={r_global:.4f} < {min_r:.2f}")
+    if np.isfinite(col0_r) and col0_jump > max_col0_jump:
+        lbl_best = sp_names[col0_best] if (sp_names and col0_best < len(sp_names)) else str(col0_best)
+        errs.append(
+            f"col 0 matches species[{col0_best}] ({lbl_best}) much better than species[0] "
+            f"(r={col0_r:+.3f} -> {col0_r + col0_jump:+.3f}, jump={col0_jump:+.3f} > {max_col0_jump:.2f})"
+        )
+    if leaks:
+        errs.append(f"{len(leaks)} severe twin-species leak pair(s) (emp<0.08 & pw>0.25): {leaks[:3]}")
+    if errs:
+        raise RuntimeError(
+            f"Species column-order pre-flight check FAILED on track {chosen.name!r}: "
+            + "; ".join(errs)
+            + ". Reorder species.txt / pairwise.npy / species_stats.npy to match train.npy (anchor at col 0)."
+        )
+    return info
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--track", action="append", required=True,
@@ -815,6 +933,8 @@ def main() -> None:
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--init-from", type=Path, default=None)
+    ap.add_argument("--skip-species-order-check", action="store_true",
+                    help="skip startup species-column-order assertion (synthetic unit tests only)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -911,6 +1031,22 @@ def main() -> None:
                 sampler=samp, loader=loader, it=iter(loader), val_loader=val_loader,
             )
         )
+
+    # Mandatory pre-flight species column-order gate (DDP-safe rank-0 check)
+    if not args.skip_species_order_check:
+        check_err: list[str | None] = [None]
+        check_info: list[dict[str, object] | None] = [None]
+        if rank == 0:
+            try:
+                check_info[0] = verify_species_column_order(tracks, pw_np, sp_names)
+            except Exception as exc:
+                check_err[0] = str(exc)
+        if world > 1:
+            dist.broadcast_object_list(check_err, src=0)
+        if check_err[0] is not None:
+            raise RuntimeError(check_err[0])
+        if rank == 0 and check_info[0] is not None:
+            print(f"[pre-flight] species order OK: {check_info[0]}", flush=True)
 
     eff_batch = args.batch * args.grad_accum * world
     total_steps = args.steps if args.steps > 0 else max(1, int(round((tot_train_win * args.epochs) / eff_batch)))

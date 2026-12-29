@@ -312,8 +312,10 @@ def main() -> None:
         }
 
     mean_gap = round(sum_win_gap / max(n_win_kept, 1), 4)
+    (args.out / "species_order.txt").write_text("\n".join(spec.species) + "\n")
     manifest = {
         "clade": args.clade,
+        "anchor": spec.anchor,
         "source": str(args.elements),
         "single_strand": args.single_strand,
         "validation_frac": args.validation_frac,

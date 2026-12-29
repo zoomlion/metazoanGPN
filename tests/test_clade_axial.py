@@ -1295,6 +1295,58 @@ def test_v8_neutral_prior_decouple_and_fels_res_drop_and_pslow_aux():
     assert float(aux_d["pslow_true"].min()) >= 0.0 and float(aux_d["pslow_true"].max()) <= 1.0
 
 
+def test_verify_species_column_order_catches_anchor_shift(tmp_path: pathlib.Path):
+    from metazoangpn.training.train_clade_axial import TrackState, verify_species_column_order
+
+    # Build a synthetic 12-species MSA with clear tree distance structure (3 clades x 4)
+    rng = np.random.default_rng(123)
+    n, l, m = 12, 128, 32
+    sps = [f"sp{i}" for i in range(n)]
+    clades = [i // 4 for i in range(n)]
+    pw = np.full((n, n), 0.55, dtype=np.float32)
+    for i in range(n):
+        for j in range(n):
+            if clades[i] == clades[j]:
+                pw[i, j] = 0.04
+    np.fill_diagonal(pw, 0.0)
+
+    root = rng.integers(1, 5, size=(m, l), dtype=np.uint8)
+    arr = np.empty((m, l, n), dtype=np.uint8)
+    for c in range(3):
+        cseq = root.copy()
+        fl = rng.random((m, l)) < 0.35
+        cseq[fl] = ((cseq[fl] % 4) + 1).astype(np.uint8)
+        for s in range(c * 4, (c + 1) * 4):
+            sseq = cseq.copy()
+            sf = rng.random((m, l)) < 0.02
+            sseq[sf] = ((sseq[sf] % 4) + 1).astype(np.uint8)
+            arr[:, :, s] = sseq
+
+    # Aligned store passes both exact species_order.txt and empirical check
+    d_ok = tmp_path / "exon_ok"
+    d_ok.mkdir()
+    np.save(d_ok / "train.npy", arr)
+    (d_ok / "species_order.txt").write_text("\n".join(sps) + "\n")
+    t_ok = [TrackState(name="exon", store=d_ok, weight=1.0, n_train=m, sampler=None, loader=None, it=None, val_loader=None)]
+    info = verify_species_column_order(t_ok, pw, sps)
+    assert info["n_twin_leaks"] == 0 and info["r_emp_pw"] > 0.90
+
+    # Anchor shift (sp8 moved to col 0 in train.npy, without updating pairwise/species.txt) MUST fail
+    perm = [8] + [i for i in range(n) if i != 8]
+    d_bad = tmp_path / "exon_bad"
+    d_bad.mkdir()
+    np.save(d_bad / "train.npy", arr[:, :, perm])
+    t_bad = [TrackState(name="exon", store=d_bad, weight=1.0, n_train=m, sampler=None, loader=None, it=None, val_loader=None)]
+    with pytest.raises(RuntimeError, match="pre-flight check FAILED"):
+        verify_species_column_order(t_bad, pw, sps)
+
+    # species_order.txt mismatch MUST fail immediately even with matching arrays
+    (d_ok / "species_order.txt").write_text("\n".join([sps[i] for i in perm]) + "\n")
+    with pytest.raises(RuntimeError, match="Species column order mismatch"):
+        verify_species_column_order(t_ok, pw, sps)
+
+
+
 
 
 

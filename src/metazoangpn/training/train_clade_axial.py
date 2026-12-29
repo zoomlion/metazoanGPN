@@ -348,16 +348,16 @@ def compute_fels_lrt_weights(
     fels_lrt: torch.Tensor,                       # (B, L, T) >= 0 outgroup-only LRT
     lrt_scale: float = 30.0,                      # tree-depth-adaptive clade LRT_p99 (>= 2.0)
     drop_mask: torch.Tensor | None = None,        # (B,) bool (optional manual override)
-    mode: str = "log1p5",                         # "log1p5" (v7.4: 0.5x->5.0x) | "linear16" (v7.1/v7.3: 0.25x->16.0x)
-    log1p_k: float = 5.0,                         # saturation curvature for log1p5 mode
+    mode: str = "linear16",                       # "linear16" (canonical best: 0.25x->16.0x) | "log1p5" (ablation: 0.5x->5.0x)
+    log1p_k: float = 5.0,                         # saturation curvature for log1p5 ablation
 ) -> torch.Tensor:
     """Tree-depth-adaptive reference-free GPN-Star-style conservation loss weight.
 
     Normalizes exact outgroup-only Felsenstein LRT by the clade's own empirical p99
     ``lrt_scale`` (calibrated once at startup in < 1s) while requiring ``LRT >= 1.0``
     so shallow 2-species matches never get falsely amplified.
-      - ``log1p5`` (v7.4 default, 10x range): distant neutral 0.50x -> flank 1.00x -> p99 core 5.00x
-      - ``linear16`` (v7.1/v7.3 legacy, 64x range): distant neutral 0.25x -> flank 1.00x -> p99 core 16.00x
+      - ``linear16`` (canonical default, 64x range): distant neutral 0.25x -> flank 1.00x -> p99 core 16.00x
+      - ``log1p5`` (ablation, 10x range): distant neutral 0.50x -> flank 1.00x -> p99 core 5.00x
     """
     b, l, t = fels_lrt.shape
     lrt = fels_lrt.float().clamp(min=0.0)
@@ -530,7 +530,7 @@ def evaluate_tracks(
     hi_loss_sum = hi_cnt_sum = 0.0
     neut_loss_sum = 0.0
     neut_cnt_sum = 0.0
-    w_mode = getattr(args, "fels_weight_mode", "log1p5")
+    w_mode = getattr(args, "fels_weight_mode", "linear16")
     w_k = float(getattr(args, "fels_log1p_k", 5.0))
     try:
         for tr in tracks:
@@ -932,10 +932,10 @@ def main() -> None:
                     help="on-the-fly random revcomp prob (use 0.5 for single-strand stores, 0.0 for double-strand)")
     # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--fels-weight-mode", choices=("log1p5", "linear16"), default="log1p5",
-                    help="log1p5=v7.4 default (0.5x->5.0x log1p, 10x range); linear16=v7.1/v7.3 legacy (0.25x->16.0x, 64x range)")
+    ap.add_argument("--fels-weight-mode", choices=("linear16", "log1p5"), default="linear16",
+                    help="linear16=canonical best default (0.25x->16.0x); log1p5=[ablation] 0.5x->5.0x log1p")
     ap.add_argument("--fels-log1p-k", type=float, default=5.0,
-                    help="saturation curvature k for --fels-weight-mode log1p5")
+                    help="[ablation] saturation curvature k for --fels-weight-mode log1p5")
     # Optimization
     ap.add_argument("--steps", type=int, default=0, help="explicit optimizer steps (overrides --epochs if > 0)")
     ap.add_argument("--epochs", type=float, default=2.0, help="effective epochs over sum of track train windows")

@@ -320,15 +320,16 @@ def compute_fels_lrt_weights(
     fels_lrt: torch.Tensor,                       # (B, L, T) >= 0 outgroup-only LRT
     lrt_scale: float = 30.0,                      # tree-depth-adaptive clade LRT_p99 (>= 2.0)
     drop_mask: torch.Tensor | None = None,        # (B,) bool (optional manual override)
+    mode: str = "log1p5",                         # "log1p5" (v7.4: 0.5x->5.0x) | "linear16" (v7.1/v7.3: 0.25x->16.0x)
+    log1p_k: float = 5.0,                         # saturation curvature for log1p5 mode
 ) -> torch.Tensor:
     """Tree-depth-adaptive reference-free GPN-Star-style conservation loss weight.
 
     Normalizes exact outgroup-only Felsenstein LRT by the clade's own empirical p99
     ``lrt_scale`` (calibrated once at startup in < 1s) while requiring ``LRT >= 1.0``
-    so shallow 2-species matches never get falsely amplified:
-      - distant neutral (LRT=0, flank=0):        0.25x
-      - neutral flank next to conserved core:    1.00x  (sharp element boundary)
-      - clade top-1% conserved core (LRT=p99):  16.00x  (capped)
+    so shallow 2-species matches never get falsely amplified.
+      - ``log1p5`` (v7.4 default, 10x range): distant neutral 0.50x -> flank 1.00x -> p99 core 5.00x
+      - ``linear16`` (v7.1/v7.3 legacy, 64x range): distant neutral 0.25x -> flank 1.00x -> p99 core 16.00x
     """
     b, l, t = fels_lrt.shape
     lrt = fels_lrt.float().clamp(min=0.0)
@@ -340,9 +341,17 @@ def compute_fels_lrt_weights(
         lrt.permute(0, 2, 1).reshape(b * t, 1, l),
         kernel_size=7, stride=1, padding=3,
     ).view(b, t, l).permute(0, 2, 1)
-    core = (1.0 + 15.0 * lrt_norm).clamp(max=16.0)
     flank_thr = max(0.2 * scale, 1.0)
-    flank = 0.25 + 0.75 * (lrt_sm / flank_thr).clamp(max=1.0)
+    f_frac = (lrt_sm / flank_thr).clamp(max=1.0)
+    if mode == "log1p5":
+        k = max(float(log1p_k), 0.1)
+        core = (1.0 + 4.0 * torch.log1p(k * lrt_norm) / math.log1p(k)).clamp(max=5.0)
+        flank = 0.50 + 0.50 * f_frac
+    elif mode == "linear16":
+        core = (1.0 + 15.0 * lrt_norm).clamp(max=16.0)
+        flank = 0.25 + 0.75 * f_frac
+    else:
+        raise ValueError(f"Unsupported fels_weight_mode={mode!r}; expected 'log1p5' or 'linear16'")
     w = core * flank
     if drop_mask is not None:
         w = torch.where(drop_mask.bool()[:, None, None], torch.ones_like(w), w)
@@ -456,8 +465,13 @@ def evaluate_tracks(
     per_track: dict[str, float] = {}
     weighted_sum = 0.0
     weight_tot = 0.0
+    uw_loss_sum = uw_cnt_sum = 0.0
+    mod_loss_sum = mod_cnt_sum = 0.0
+    hi_loss_sum = hi_cnt_sum = 0.0
     neut_loss_sum = 0.0
     neut_cnt_sum = 0.0
+    w_mode = getattr(args, "fels_weight_mode", "log1p5")
+    w_k = float(getattr(args, "fels_log1p_k", 5.0))
     try:
         for tr in tracks:
             if tr.val_loader is None:
@@ -520,9 +534,23 @@ def evaluate_tracks(
                             neut_loss_sum += float(n_lu.item())
                             neut_cnt_sum += float(nm.sum().item())
                     lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
-                    wm = mb["weight"][m].float()
+                    w_base = mb["weight"][m].float()
+                    wm = w_base
                     if fels_lrt is not None:
-                        wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=fels_lrt_scale)[m]
+                        lrt_m = fels_lrt[m].float()
+                        wm = wm * compute_fels_lrt_weights(
+                            fels_lrt, lrt_scale=fels_lrt_scale, mode=w_mode, log1p_k=w_k,
+                        )[m]
+                        mod_sel = (lrt_m >= 1.0) & (lrt_m < 5.0)
+                        hi_sel = lrt_m >= 5.0
+                        if mod_sel.any():
+                            mod_loss_sum += float((lu[mod_sel] * w_base[mod_sel]).sum().item())
+                            mod_cnt_sum += float(w_base[mod_sel].sum().item())
+                        if hi_sel.any():
+                            hi_loss_sum += float((lu[hi_sel] * w_base[hi_sel]).sum().item())
+                            hi_cnt_sum += float(w_base[hi_sel].sum().item())
+                    uw_loss_sum += float((lu * w_base).sum().item())
+                    uw_cnt_sum += float(w_base.sum().item())
                     loss_sum += float((lu * wm).sum().item())
                     w_sum += float(wm.sum().item())
             if dist.is_initialized():
@@ -533,6 +561,19 @@ def evaluate_tracks(
             per_track[tr.name] = val_t
             weighted_sum += tr.weight * val_t
             weight_tot += tr.weight
+        if dist.is_initialized():
+            sbuf = torch.tensor(
+                [uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum],
+                dtype=torch.float64, device=device,
+            )
+            dist.all_reduce(sbuf, op=dist.ReduceOp.SUM)
+            uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum = [float(x) for x in sbuf.tolist()]
+        if uw_cnt_sum > 0.0:
+            per_track["uw"] = uw_loss_sum / uw_cnt_sum
+        if mod_cnt_sum > 0.0:
+            per_track["modLRT"] = mod_loss_sum / mod_cnt_sum
+        if hi_cnt_sum > 0.0:
+            per_track["hiLRT"] = hi_loss_sum / hi_cnt_sum
         if args.neutral_head:
             if dist.is_initialized():
                 nbuf = torch.tensor([neut_loss_sum, neut_cnt_sum], dtype=torch.float64, device=device)
@@ -612,8 +653,12 @@ def main() -> None:
     ap.add_argument("--msa-drop-prob", type=float, default=0.10)
     ap.add_argument("--revcomp-prob", type=float, default=0.0,
                     help="on-the-fly random revcomp prob (use 0.5 for single-strand stores, 0.0 for double-strand)")
-    # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free (0.25x neutral -> 1.0x flank -> 16.0x ultra-conserved)
+    # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--fels-weight-mode", choices=("log1p5", "linear16"), default="log1p5",
+                    help="log1p5=v7.4 default (0.5x->5.0x log1p, 10x range); linear16=v7.1/v7.3 legacy (0.25x->16.0x, 64x range)")
+    ap.add_argument("--fels-log1p-k", type=float, default=5.0,
+                    help="saturation curvature k for --fels-weight-mode log1p5")
     # Optimization
     ap.add_argument("--steps", type=int, default=0, help="explicit optimizer steps (overrides --epochs if > 0)")
     ap.add_argument("--epochs", type=float, default=2.0, help="effective epochs over sum of track train windows")
@@ -883,6 +928,8 @@ def main() -> None:
             "evo_ctx_drop_prob": args.evo_ctx_drop_prob,
             "col_weight": args.col_weight,
             "col_weight_mode": "fels_lrt" if args.col_weight else "none",
+            "fels_weight_mode": args.fels_weight_mode,
+            "fels_log1p_k": float(args.fels_log1p_k),
             "tracks": [{"name": tr.name, "store": str(tr.store), "weight": round(tr.weight, 4), "train_win": tr.n_train} for tr in tracks],
             "total_train_win": tot_train_win,
             "total_steps": total_steps,
@@ -896,8 +943,8 @@ def main() -> None:
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         print(
             f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades, round(float(w),2)) for x, w in zip(cs_list, cs_probs)]} (H_tree={h_tree}) | "
-            f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'}"
-            f"(p99={fels_lrt_scale:.2f}) "
+            f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt:' + args.fels_weight_mode if args.col_weight else 'none'}"
+            f"(p99={fels_lrt_scale:.2f},k={args.fels_log1p_k:.1f}) "
             f"clade_row={args.clade_row_layers} neut={args.neutral_head} | "
             f"T={args.num_targets} | eff_b={eff_batch} | steps={total_steps:,} ({args.epochs} ep over {tot_train_win:,} win) | "
             f"tracks={[(t.name, round(t.weight,2), t.n_train) for t in tracks]}",
@@ -1018,7 +1065,10 @@ def main() -> None:
                 if fels_lrt is not None:
                     # Preserve full outgroup-only fels_lrt weighting even on msa_drop / evo_ctx_drop rows
                     # (zero forward leak; prevents 4-5x gradient starvation & gives free MSA->N=1 distillation).
-                    wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=fels_lrt_scale)[m]
+                    wm = wm * compute_fels_lrt_weights(
+                        fels_lrt, lrt_scale=fels_lrt_scale,
+                        mode=args.fels_weight_mode, log1p_k=args.fels_log1p_k,
+                    )[m]
                 main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
                 loss = main_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:

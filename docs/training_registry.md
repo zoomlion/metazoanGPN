@@ -19,9 +19,10 @@ Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params)
 | `Drosophila50` | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | `v6` | — | — | — | `gpu1:checkpoints/drosophila50_phylo_axial` | 0.4801 / 0.7898 | Done (baseline) |
 | **`Drosophila50`** | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | **`v7.2`** | 16 / 192 / 18,000 | 1.86 / 1.67 | **0.0623** | `gpu1:checkpoints/drosophila50_phylo_axial_v72` | 0.4779 / 0.7901 *(ClinVar=0.8921 +0.57pp, OMIM=0.6987 +0.89pp, COSMIC=0.3484 -2.11pp)* | Done (`v7.2` audit) |
 | `Cephalopoda14` | Mollusca | 14 | `160` | 1.03M / 0.17M | 0.60/0.40 | `v7.1` | 14 / 240 / 15,000* | 2.99 / 8.36 | 0.2178 | `gpu1:checkpoints/cephalopoda14_phylo_axial_v71` | — | Early-stopped @15k (`VERSION_NOTE.txt`) |
-| **`Teleostei50`** | Vertebrata | 50 | `160` | 3.12M / 1.49M | 0.55/0.45 | **`v7.3`** | 16 / 256 / 21,000 | 1.17 / 1.63 | **0.1496** | `gpu0:checkpoints/teleostei50_phylo_axial_v72_v3` *(v7.3)* | *(pending eval)* | **Done** (`06:06 CST`) |
-| **`Mammalia50`** | Vertebrata | 50 | `64` | 1.42M / 0.46M | 0.55/0.45 | **`v7.3`** | 16 / 192 / 18,000 | 1.84 / 3.41 | **0.1044** | `gpu1:checkpoints/mammalia50_phylo_axial_v72_v3` *(v7.3)* | *(pending eval)* | **Done** (`07:39 CST`) |
-| **`Poaceae50`** | Plantae | 50 | `160` | 2.49M / 1.39M (incl. rice) | 0.55/0.45 | **`v7.3`** | 16 / 256 / 19,000 | 1.25 / 1.58 | **0.1298** | `gpu0:checkpoints/poaceae50_phylo_axial_v72_v3` *(v7.3)* | *(pending eval)* | **Done** (`11:25 CST`) |
+| **`Teleostei50`** | Vertebrata | 50 | `160` | 3.12M / 1.49M | 0.55/0.45 | **`v7.3`** | 16 / 256 / 21,000 | 1.17 / 1.63 | **0.1496** | `gpu0:checkpoints/teleostei50_phylo_axial_v72_v3` *(v7.3)* | 0.4669 / 0.7889 *(CV=0.8958, COS=0.3389, UKBc=0.2405, OMIM=0.6654, UKBnc=0.1936)* | **Done & eval'd** |
+| **`Mammalia50`** | Vertebrata | 50 | `64` | 1.42M / 0.46M | 0.55/0.45 | **`v7.3`** | 16 / 192 / 18,000 | 1.84 / 3.41 | **0.1044** | `gpu1:checkpoints/mammalia50_phylo_axial_v72_v3` *(v7.3)* | 0.4697 / 0.7830 *(CV=0.8942, COS=0.3753, UKBc=0.2310, OMIM=0.6570, UKBnc=0.1909)* | **Done & eval'd** |
+| **`Gnathostomata50`** | Vertebrata | 49 | `64` | 1.54M / 0.22M | 0.65/0.35 | **`v7.3`** | 16 / 192 / 16,000 | 1.75 / 4.98 | **0.1368** | `gpu1:checkpoints/gnathostomata50_phylo_axial_v72_v3` *(v7.3)* | 0.4770 / 0.7842 *(CV=0.8934, COS=0.3837, UKBc=0.2438, OMIM=0.6702, UKBnc=0.1939)* | **Done & eval'd** |
+| **`Poaceae50`** | Plantae | 50 | `160` | 2.49M / 1.39M (incl. rice) | 0.55/0.45 | **`v7.3`** | 16 / 256 / 19,000 | 1.25 / 1.58 | **0.1298** | `gpu0:checkpoints/poaceae50_phylo_axial_v72_v3` *(v7.3)* | **0.4840 / 0.7901** *(CV=0.9024, COS=0.3848, UKBc=0.2603 #1, OMIM=0.6831, UKBnc=0.1892)* | **Done & eval'd** |
 
 ## 2. Approved Next Batch: Plan ① + ② (6 Clades, Deadline-Optimized for Tomorrow 12:00 CST)
 
@@ -33,7 +34,7 @@ Following **two independent `v7.2` (`evo_v4`) audits** — `Amniota50 v7.2` (`�
 |---|---|---|---|---|---|---|---|---|---|
 | ① | `Drosophila50` | `v6 → v7.2` (archived `evo_v4`) | `exon64/cne64` | 818,804 / 1,042,954 | 0.50 / 0.50 | `gpu1` / 192 | **18,000** / 1,200 | 1.86 / 1.67 | `20:52 → 02:03` (`DONE`) |
 | ① | `Mammalia50` | `v5 → v7.3` (`auto_phys + evo_v3`) | `exon64/cne64` | 1,418,032 / 456,308 | 0.55 / 0.45 | `gpu1` / 192 | **18,000** / 1,200 | 1.84 / 3.41 | `02:30 → 07:39` (`DONE`) |
-| ① | `Gnathostomata50` | `v5 → v7.3` (`auto_phys + evo_v3`) | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | `07:40 → ~12:23` (`4.6 h`) |
+| ① | `Gnathostomata50` | `v5 → v7.3` (`auto_phys + evo_v3`) | `exon64/cne64` | 1,539,476 / 216,092 | 0.65 / 0.35 | `gpu1` / 192 | **16,000** / 1,050 | 1.75 / 4.98 | `07:40 → 12:23` (`DONE`) |
 | ② | `Teleostei50` | New `v7.3` (`auto_phys + evo_v3`) | `exon160/cne160` | 3,122,432 / 1,488,208 | 0.55 / 0.45 | `gpu0` / 256 | **21,000** / 1,400 | 1.17 / 1.63 | `23:58 → 06:06` (`DONE`) |
 | ② | `Poaceae50` | New `v7.3` (`auto_phys + evo_v3`, incl. rice) | `exon160/cne160` | 2,490,358 / 1,385,380 | 0.55 / 0.45 | `gpu0` / 256 | **19,000** / 1,250 | 1.25 / 1.58 | `06:07 → 11:25` (`DONE`) |
 | ② | `Aphididae25` | New `v7.3` (`auto_phys + evo_v3`, CpG_OE 1.99) | `exon160/cne160` | 1,367,792 / 1,863,720 | 0.50 / 0.50 | `gpu0` / 256 | **19,000** / 1,250 | 1.51 / 1.30 | `11:26 → ~16:20` (`~4.9 h`) |

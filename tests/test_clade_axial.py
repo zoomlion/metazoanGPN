@@ -1020,7 +1020,8 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     2) strictly higher on conserved column than random variable column;
     3) preserves real outgroup fels_lrt under msa_drop_mask / evo_ctx_drop_mask while
        keeping forward logits strictly invariant to perturbing source_ids (zero leak!);
-    4) exact 0.25x neutral / 1.0x flank / 16.0x ultra-conserved / 1.0x dropped weights.
+    4) exact v7.4 log1p5 (0.50x neutral / 1.0x flank / 5.0x p99) and legacy linear16
+       (0.25x / 1.0x / 16.0x) weight curves plus 1.0x dropped weights.
     """
     from metazoangpn.training.train_clade_axial import compute_fels_lrt_weights
 
@@ -1073,23 +1074,31 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     # Forward logits of msa_drop row 0 MUST stay 100% blind to outgroup source_ids
     assert float((lg_d1[0] - lg_d2[0]).abs().max()) == 0.0
 
-    # Weight curve sanity (adaptive lrt_scale + noise gate)
+    # Weight curve sanity: v7.4 default log1p5 (0.50x neutral -> 1.0x flank -> 5.0x p99)
     syn = torch.zeros((2, 32, 1), dtype=torch.float32)
     syn[:, 16, 0] = 30.0  # equals lrt_scale=30.0 (top-1% p99)
     syn[:, 4, 0] = 0.5    # shallow noise below gate -> stays 1.0x core
     w = compute_fels_lrt_weights(syn, lrt_scale=30.0, drop_mask=torch.tensor([False, True]))
-    assert np.isclose(float(w[0, 0, 0]), 0.25, atol=1e-5)    # distant neutral
+    assert np.isclose(float(w[0, 0, 0]), 0.50, atol=1e-5)    # distant neutral
     assert np.isclose(float(w[0, 14, 0]), 1.0, atol=1e-5)    # ±2 bp flank next to core
-    assert np.isclose(float(w[0, 16, 0]), 16.0, atol=1e-5)   # p99 -> 16.0x core
-    assert float(w[0, 4, 0]) < 0.5                           # shallow LRT=0.5 noise suppressed!
+    assert np.isclose(float(w[0, 16, 0]), 5.0, atol=1e-5)    # p99 -> 5.0x core
+    assert float(w[0, 4, 0]) < 0.7                           # shallow LRT=0.5 noise suppressed!
     assert torch.allclose(w[1], torch.ones_like(w[1]))       # explicit drop_mask still supported
 
-    # Shallow tree (p99=2.0): conserved core STILL reaches 16.0x (never collapses!)
+    # Shallow tree (p99=2.0): conserved core STILL reaches 5.0x (never collapses!)
     syn_sh = torch.zeros((1, 16, 1), dtype=torch.float32)
     syn_sh[0, 8, 0] = 2.0
     w_sh = compute_fels_lrt_weights(syn_sh, lrt_scale=2.0)
-    assert np.isclose(float(w_sh[0, 8, 0]), 16.0, atol=1e-5)
-    assert np.isclose(float(w_sh[0, 0, 0]), 0.25, atol=1e-5)
+    assert np.isclose(float(w_sh[0, 8, 0]), 5.0, atol=1e-5)
+    assert np.isclose(float(w_sh[0, 0, 0]), 0.50, atol=1e-5)
+
+    # Legacy v7.1/v7.3 linear16 mode remains exact (0.25x -> 1.0x -> 16.0x)
+    w_leg = compute_fels_lrt_weights(syn, lrt_scale=30.0, mode="linear16", drop_mask=torch.tensor([False, True]))
+    assert np.isclose(float(w_leg[0, 0, 0]), 0.25, atol=1e-5)
+    assert np.isclose(float(w_leg[0, 14, 0]), 1.0, atol=1e-5)
+    assert np.isclose(float(w_leg[0, 16, 0]), 16.0, atol=1e-5)
+    assert float(w_leg[0, 4, 0]) < 0.5
+    assert torch.allclose(w_leg[1], torch.ones_like(w_leg[1]))
 
 
 def test_build_clade_structures_by_ratios_scale_invariant():

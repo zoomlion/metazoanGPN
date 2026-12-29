@@ -19,6 +19,8 @@ Canonical tracking table for all `PhyloAxial` (`CladeAxialMSA`, `34.33M` params)
 | `Drosophila50` | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | `v6` | — | — | — | `gpu1:checkpoints/drosophila50_phylo_axial` | 0.4801 / 0.7898 | Done (baseline) |
 | **`Drosophila50`** | Insecta | 50 | `64` | 0.82M / 1.04M | 0.50/0.50 | **`v7.2`** | 16 / 192 / 18,000 | 1.86 / 1.67 | **0.0623** | `gpu1:checkpoints/drosophila50_phylo_axial_v72` | 0.4779 / 0.7901 *(ClinVar=0.8921 +0.57pp, OMIM=0.6987 +0.89pp, COSMIC=0.3484 -2.11pp)* | Done (`v7.2` audit) |
 | `Cephalopoda14` | Mollusca | 14 | `160` | 1.03M / 0.17M | 0.60/0.40 | `v7.1` | 14 / 240 / 15,000* | 2.99 / 8.36 | 0.2178 | `gpu1:checkpoints/cephalopoda14_phylo_axial_v71` | — | Early-stopped @15k (`VERSION_NOTE.txt`) |
+| **`Teleostei50`** | Vertebrata | 50 | `160` | 3.12M / 1.49M | 0.55/0.45 | **`v7.2_v3`** | 16 / 256 / 21,000 | 1.17 / 1.63 | **0.1496** | `gpu0:checkpoints/teleostei50_phylo_axial_v72_v3` | *(pending eval)* | **Done** (`06:06 CST`) |
+| **`Mammalia50`** | Vertebrata | 50 | `64` | 1.42M / 0.46M | 0.55/0.45 | **`v7.2_v3`** | 16 / 192 / 18,000 | 1.84 / 3.41 | **0.1044** | `gpu1:checkpoints/mammalia50_phylo_axial_v72_v3` | *(pending eval)* | **Done** (`07:39 CST`) |
 
 ## 2. Approved Next Batch: Plan ① + ② (6 Clades, Deadline-Optimized for Tomorrow 12:00 CST)
 

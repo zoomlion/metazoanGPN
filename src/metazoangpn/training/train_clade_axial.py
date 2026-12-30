@@ -753,19 +753,21 @@ def main() -> None:
     ap.add_argument("--clade-row-layers", type=int, default=2,
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
-    # Dual-tower v8.1 hyperparameters (used when --arch dual_phylo_axial)
-    ap.add_argument("--fusion-mode", choices=("bilinear", "additive"), default="bilinear",
-                    help="v8.1 pointwise bilinear SwiGLU + dead-zoned g_hom (default) vs legacy v8 additive")
-    ap.add_argument("--seq-layers", type=int, default=8)
-    ap.add_argument("--evo-layers", type=int, default=6)
-    ap.add_argument("--d-evo", type=int, default=384)
-    ap.add_argument("--evo-heads", type=int, default=6)
+    # Dual-tower v8.2 hyperparameters (used when --arch dual_phylo_axial)
+    ap.add_argument("--fusion-mode", choices=("entropy_film", "bilinear", "additive"), default="entropy_film",
+                    help="v8.2 3-scalar trimmed FiLM + sqrt(H_evo) entropy gate (default), v8.1 bilinear, or v8 additive")
+    ap.add_argument("--seq-layers", type=int, default=6)
+    ap.add_argument("--evo-layers", type=int, default=7)
+    ap.add_argument("--d-evo", type=int, default=512)
+    ap.add_argument("--evo-heads", type=int, default=8)
     ap.add_argument("--evo-cross-heads", type=int, default=None)
     ap.add_argument("--evo-ffn", type=int, default=1024)
-    ap.add_argument("--seq-aux-weight", type=float, default=0.35)
-    ap.add_argument("--evo-aux-weight", type=float, default=0.25)
+    ap.add_argument("--seq-aux-weight", type=float, default=0.20)
+    ap.add_argument("--evo-aux-weight", type=float, default=0.35)
     ap.add_argument("--tower2-drop-prob", type=float, default=0.05,
-                    help="v8.1: prob of routing main_logits to head_seq with rate_ctx_9 intact (default 0.05)")
+                    help="prob of routing main_logits to head_seq with rate_ctx_9 intact (default 0.05)")
+    ap.add_argument("--seq-fuse-drop-prob", type=float, default=0.15,
+                    help="v8.2: prob of dropping z_seq inside fusion so main Evo+FiLM trains standalone (default 0.15)")
     ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--anti-leak-max-pid", type=float, default=0.95,
                     help="universal empirical exon-identity shield: merge any pair with emp_pid >= this into same clade (0 disables)")
@@ -958,13 +960,13 @@ def main() -> None:
 
     is_dual = args.arch == "dual_phylo_axial"
     if args.dim is None:
-        args.dim = 384 if is_dual else 512
+        args.dim = 256 if is_dual else 512
     if args.heads is None:
-        args.heads = 6 if is_dual else 8
+        args.heads = 4 if is_dual else 8
     if args.ffn is None:
-        args.ffn = 1024 if is_dual else 1408
+        args.ffn = 768 if is_dual else 1408
     if args.d_src is None:
-        args.d_src = 256 if is_dual else 192
+        args.d_src = 192
     if args.msa_drop_prob is None:
         args.msa_drop_prob = 0.10
 
@@ -998,7 +1000,6 @@ def main() -> None:
             row_gate=True,
             value_residual=True,
             diff_cross=True,
-            fusion_mode=args.fusion_mode,
         ).to(device)
     else:
         model = CladeAxialMSA(
@@ -1028,7 +1029,6 @@ def main() -> None:
             row_gate=True,
             value_residual=True,
             diff_cross=True,
-            fusion_mode=args.fusion_mode,
         ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -1171,6 +1171,7 @@ def main() -> None:
                 "seq_aux_weight": float(args.seq_aux_weight),
                 "evo_aux_weight": float(args.evo_aux_weight),
                 "tower2_drop_prob": float(args.tower2_drop_prob),
+                "seq_fuse_drop_prob": float(args.seq_fuse_drop_prob),
             })
         else:
             cfg.update({
@@ -1180,8 +1181,8 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         arch_tag = (
-            f"PhyloAxial-v8.1({args.fusion_mode}) seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
-            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}"
+            f"PhyloAxial-v8.2({args.fusion_mode}) seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
+            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}/{args.seq_fuse_drop_prob}"
             if is_dual else "PhyloAxial"
         )
         print(
@@ -1266,15 +1267,21 @@ def main() -> None:
             )
             msa_drop = None
             tower2_drop = None
-            if is_dual and (args.msa_drop_prob > 0.0 or args.tower2_drop_prob > 0.0):
-                # Mutually exclusive modality dropout: [0, p_msa) -> N=1; [p_msa, p_msa+p_t2) -> Tower1+rate_ctx
+            seq_fuse_drop = None
+            if is_dual and (args.msa_drop_prob > 0.0 or args.tower2_drop_prob > 0.0 or args.seq_fuse_drop_prob > 0.0):
+                # Mutually exclusive modality dropout:
+                #   [0, p_msa) -> N=1; [p_msa, p_msa+p_t2) -> Tower1+rate_ctx;
+                #   [p_msa+p_t2, p_msa+p_t2+p_sf) -> Main Evo+FiLM alone (z_seq dropped in fusion)
                 u_drop = torch.rand((tokens.shape[0],), device=device)
-                if args.msa_drop_prob > 0.0:
-                    msa_drop = u_drop < float(args.msa_drop_prob)
-                if args.tower2_drop_prob > 0.0:
-                    tower2_drop = (u_drop >= float(args.msa_drop_prob)) & (
-                        u_drop < float(args.msa_drop_prob) + float(args.tower2_drop_prob)
-                    )
+                p_m = float(args.msa_drop_prob)
+                p_t2 = float(args.tower2_drop_prob)
+                p_sf = float(args.seq_fuse_drop_prob)
+                if p_m > 0.0:
+                    msa_drop = u_drop < p_m
+                if p_t2 > 0.0:
+                    tower2_drop = (u_drop >= p_m) & (u_drop < p_m + p_t2)
+                if p_sf > 0.0:
+                    seq_fuse_drop = (u_drop >= p_m + p_t2) & (u_drop < p_m + p_t2 + p_sf)
             elif args.msa_drop_prob > 0.0:
                 # Always pass fixed-shape (B,) bool tensor so torch.compile keeps one static graph
                 msa_drop = torch.rand((tokens.shape[0],), device=device) < float(args.msa_drop_prob)
@@ -1285,7 +1292,11 @@ def main() -> None:
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
             sync_ctx = model.no_sync() if (world > 1 and micro < args.grad_accum - 1) else nullcontext()
-            fwd_kw = {"return_aux": True, "tower2_drop_mask": tower2_drop} if is_dual else {}
+            fwd_kw = (
+                {"return_aux": True, "tower2_drop_mask": tower2_drop, "seq_fuse_drop_mask": seq_fuse_drop}
+                if is_dual
+                else {}
+            )
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     out = model(

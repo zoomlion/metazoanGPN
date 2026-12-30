@@ -20,6 +20,7 @@ from metazoangpn.models.clade_axial import (
 from metazoangpn.models.dual_phylo_axial import (
     DualTowerPhyloAxial,
     compute_deadzoned_orthology_fidelity,
+    compute_trimmed_lineage_fidelity,
 )
 
 
@@ -50,7 +51,7 @@ def _make_synthetic_msa(
     return tok, pw, stats
 
 
-def _small_dual(stats_dim: int = 4, fusion_mode: str = "bilinear") -> DualTowerPhyloAxial:
+def _small_dual(stats_dim: int = 4, fusion_mode: str = "entropy_film") -> DualTowerPhyloAxial:
     torch.manual_seed(0)
     m = DualTowerPhyloAxial(
         dim=64,
@@ -75,7 +76,7 @@ def _small_dual(stats_dim: int = 4, fusion_mode: str = "bilinear") -> DualTowerP
     return m
 
 
-@pytest.mark.parametrize("fusion_mode", ["bilinear", "additive"])
+@pytest.mark.parametrize("fusion_mode", ["entropy_film", "bilinear", "additive"])
 def test_dual_tower_exact_zero_target_leak_in_evo_tower(fusion_mode: str) -> None:
     """Mutating target_ids arbitrarily MUST produce exact 0.0 change in h_evo & logits_evo."""
     device = torch.device("cpu")
@@ -155,6 +156,87 @@ def test_v81_deadzoned_g_hom_zero_single_mutation_derivative_and_divergence_dete
     g_div = compute_deadzoned_orthology_fidelity(tgt_div, p4, m_obs, target_gap_free=True)
     assert g_div[..., 0].mean().item() < 0.2, f"Expected low g_win on 50% diverged window, got {g_div[...,0].mean().item()}"
     assert g_div[..., 1].mean().item() < 0.3, f"Expected low g_flk on 50% diverged window, got {g_div[...,1].mean().item()}"
+
+
+def test_v82_trimmed_lineage_fidelity_invariance_separation_and_gap_invariance() -> None:
+    """v8.2 g_trim: single-base mutation absorbed by top-10% trim, multi-site divergence pops cleanly, gap-invariant."""
+    b, l, t = 1, 128, 1
+    tgt_wt = torch.ones((b, l, t), dtype=torch.long)
+    p4 = torch.full((b, l, t, 4), 0.05 / 3.0, dtype=torch.float32)
+    p4[..., 0] = 0.95
+    m_obs = torch.ones((b, l, t, 1), dtype=torch.float32)
+    mask0 = torch.zeros((b, l, t), dtype=torch.bool)
+    mask0[:, 64, 0] = True
+
+    g_wt = compute_trimmed_lineage_fidelity(tgt_wt, p4, m_obs, target_mask_pos=mask0, target_gap_free=True)
+    assert g_wt.shape == (b, l, t, 3)
+
+    # Single-base mutation at pos 62 (within ±16 flank): top-10% (min 2) absorbs it with exact 0.0 diff on uniform conserved window!
+    tgt_mut1 = tgt_wt.clone()
+    tgt_mut1[0, 62, 0] = 3
+    g_mut1 = compute_trimmed_lineage_fidelity(tgt_mut1, p4, m_obs, target_mask_pos=mask0, target_gap_free=True)
+    assert (g_mut1[:, 64, 0, :] - g_wt[:, 64, 0, :]).abs().max().item() < 1e-5, (
+        f"1-bp mut leaked into g_trim: wt={g_wt[0,64,0].tolist()} mut={g_mut1[0,64,0].tolist()}"
+    )
+
+    # Multi-base lineage turnover (30% of sites diverged -> ~38 bases): win_surp & flk_surp jump > 10x!
+    tgt_div = tgt_wt.clone()
+    tgt_div[0, ::3, 0] = 3
+    g_div = compute_trimmed_lineage_fidelity(tgt_div, p4, m_obs, target_mask_pos=mask0, target_gap_free=True)
+    assert g_div[0, 64, 0, 0].item() > 10.0 * g_wt[0, 64, 0, 0].item(), (
+        f"Expected strong win_surp jump on 30% diverged locus: wt={g_wt[0,64,0,0].item():.3f} div={g_div[0,64,0,0].item():.3f}"
+    )
+    assert g_div[0, 64, 0, 1].item() > 10.0 * g_wt[0, 64, 0, 1].item()
+    assert g_div[0, 64, 0, 2].item() > 0.5, f"Expected positive win_excess, got {g_div[0,64,0,2].item():.3f}"
+
+    # Gap-invariance: inserting GAP columns preserves g_trim identically at aligned non-gap positions!
+    tgt_gap = torch.cat([tgt_div[:, :40, :], torch.full((b, 6, t), GAP, dtype=torch.long), tgt_div[:, 40:, :]], dim=1)
+    p4_gap = torch.cat([p4[:, :40, :, :], p4[:, :6, :, :], p4[:, 40:, :, :]], dim=1)
+    mo_gap = torch.cat([m_obs[:, :40, :, :], m_obs[:, :6, :, :], m_obs[:, 40:, :, :]], dim=1)
+    mk_gap = torch.cat([mask0[:, :40, :], torch.zeros((b, 6, t), dtype=torch.bool), mask0[:, 40:, :]], dim=1)
+    g_gap = compute_trimmed_lineage_fidelity(tgt_gap, p4_gap, mo_gap, target_mask_pos=mk_gap, target_gap_free=False)
+    assert torch.allclose(g_div[0, 64, 0, :], g_gap[0, 70, 0, :], atol=1e-5), (
+        f"Gap insertion broke g_trim invariance: {g_div[0,64,0].tolist()} vs {g_gap[0,70,0].tolist()}"
+    )
+
+
+def test_v82_entropy_gate_suppresses_seq_under_evo_saturation_and_seq_fuse_drop() -> None:
+    """Verify v8.2 entropy gate shuts down z_seq when Evo is saturated, and seq_fuse_drop cleanly isolates Evo+FiLM."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=55)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1], fusion_mode="entropy_film")
+    t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
+    tgt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1)).clone()
+    tgt[:, 16, :] = MASK_ID
+    tgt_st = stats[t_sp]
+
+    # When seq_fuse_drop_mask is True, modifying head_seq weights MUST produce exact 0.0 change in main_logits
+    sf_drop = torch.tensor([True, True], dtype=torch.bool)
+    with torch.no_grad():
+        o1 = model(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                   in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+                   target_stats=tgt_st, seq_fuse_drop_mask=sf_drop)
+        model.head_seq.bias.add_(5.0)
+        o2 = model(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                   in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+                   target_stats=tgt_st, seq_fuse_drop_mask=sf_drop)
+    assert torch.equal(o1, o2), "seq_fuse_drop_mask=True must completely isolate main_logits from head_seq"
+
+    # Under extreme Evo saturation (large bias on base A in head_evo), z_seq impact must be crushed by sqrt(H_norm) < 0.05!
+    with torch.no_grad():
+        model.head_evo.bias.zero_()
+        model.head_evo.bias[1] = 12.0  # margin ~12 nats -> H_norm ~ 1e-4 -> sqrt(H) ~ 0.01
+        model.head_seq.bias.zero_()
+        model.head_seq.bias[2] = -10.0  # huge seq penalty on base C
+        z_sat_1 = model(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st)
+        model.head_seq.bias[2] = 0.0
+        z_sat_2 = model(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st)
+    delta_c = (z_sat_1[..., 2] - z_sat_2[..., 2]).abs().max().item()
+    assert delta_c < 0.5, f"Expected sqrt(H_norm) saturation gate to suppress -10 nat seq spike to <0.5, got {delta_c:.3f}"
 
 
 def test_dual_tower_zero_outgroup_base_identity_in_seq_tower() -> None:
@@ -366,25 +448,30 @@ def test_dual_tower_source_cache_exact_equivalence_and_n1_mode(
         model.forward_with_source_cache(tgt_mut, torch.full_like(t_sp, 5), cache, target_stats=tgt_st)
 
 
-@pytest.mark.parametrize("fusion_mode", ["bilinear", "additive"])
+@pytest.mark.parametrize("fusion_mode", ["entropy_film", "bilinear", "additive"])
 def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusion_mode: str) -> None:
-    """Verify v8.1 (~34.9M) & legacy v8 (~33.5M) param budgets, DDP-safe all-param grads, and load_clade_axial roundtrip."""
-    # 1. Default param budget check
+    """Verify v8.2 (~35M) & legacy v8.1/v8 param budgets, DDP-safe all-param grads, and load_clade_axial roundtrip."""
+    # 1. Default param budget check (v8.2 entropy_film strictly ~35.0M)
     full_m = DualTowerPhyloAxial(stats_dim=4, fusion_mode=fusion_mode)
     n_tot = sum(p.numel() for p in full_m.parameters())
-    assert 33_000_000 <= n_tot <= 36_000_000, f"Unexpected {fusion_mode} param count: {n_tot:,}"
+    if fusion_mode == "entropy_film":
+        assert 34_500_000 <= n_tot <= 35_500_000, f"Unexpected v8.2 param count: {n_tot:,}"
+    else:
+        assert 33_000_000 <= n_tot <= 38_500_000, f"Unexpected {fusion_mode} param count: {n_tot:,}"
 
-    # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, & all-dropped msa_drop + singleton clade
+    # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, seq_fuse_drop & all-dropped msa_drop + singleton clade
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=43)
     model = _small_dual(stats_dim=stats.shape[1], fusion_mode=fusion_mode)
     model.train()
 
-    for thres, msa_drop_vals, t2_drop_vals in [
-        (0.20, [False, True], [True, False]),
-        (0.01, [True, True], [False, False]),
-        (0.20, [False, False], [True, True]),
-        (0.20, [False, False], [False, False]),
+    for thres, msa_drop_vals, t2_drop_vals, sf_drop_vals in [
+        (0.20, [False, True], [True, False], [False, False]),
+        (0.01, [True, True], [False, False], [False, False]),
+        (0.20, [False, False], [True, True], [False, False]),
+        (0.20, [False, False], [False, False], [True, True]),
+        (0.20, [False, False], [False, False], [True, False]),
+        (0.20, [False, False], [False, False], [False, False]),
     ]:
         cs = build_clade_structure(pw, clade_thres=thres, auto_ratio=0.0)
         ct = pack_clade_tensors(cs, device, pairwise=pw)
@@ -397,6 +484,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
         labels = raw_t[mask_sel]
         msa_drop = torch.tensor(msa_drop_vals, dtype=torch.bool)
         t2_drop = torch.tensor(t2_drop_vals, dtype=torch.bool)
+        sf_drop = torch.tensor(sf_drop_vals, dtype=torch.bool)
         evo_drop = torch.tensor([True, False], dtype=torch.bool)
 
         model.zero_grad(set_to_none=True)
@@ -405,7 +493,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
             ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
             in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
             target_stats=stats[t_sp], msa_drop_mask=msa_drop, tower2_drop_mask=t2_drop,
-            evo_ctx_drop_mask=evo_drop,
+            seq_fuse_drop_mask=sf_drop, evo_ctx_drop_mask=evo_drop,
             mask_sel=mask_sel, return_neutral=True, return_fels_lrt=True, return_aux=True,
             neutral_seq_ids=raw_t, is_identity_clade=bool(ct["is_identity_clade"]),
         )

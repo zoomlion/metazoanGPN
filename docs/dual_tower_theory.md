@@ -140,7 +140,51 @@ $$\text{logits}_{\text{MSA}}(j) = W_{\text{fused}}\, h_{\text{fused}}(j) + \oper
 
 | Architecture | 5-BM MEAN (`Neu7` / `CAL`) | `ClinVar` (CAL) | `COSMIC` (CAL) | `UKB_cod` (CAL) | `OMIM` (CAL) | `UKB_nc` (CAL) | Pure `N=1` (`a=1.0`) | *TH* `dConf_perm` | *TH* `CRE` Z-score |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`v7` (Early-Fusion, 34.3M)** | 0.4845 / **0.4964** | 0.8975 | 0.4168 | 0.2511 | 0.7177 | **0.1990** | 0.1745 | `−0.97 (100%↓)` | `+3.3σ` (27% syn) |
-| **`v8` (Additive Dual, 33.5M)** | 0.4653 / 0.4748 | 0.8972 | 0.3558 | 0.2537 | 0.6944 | 0.1728 | **0.1849** | **`−0.05 (50.6%↓)`** | **`+15.3σ` (72% syn)** |
+| **`v7` (Early-Fusion, 34.3M)** | **0.4845 / 0.4964** | 0.8975 | **0.4168** | 0.2511 | **0.7177** | **0.1990** | 0.1745 | `−0.97 (100%↓)` | `+3.3σ` (27% syn) |
+| **`v8` (Additive Dual, 33.5M)** | 0.4653 / 0.4748 | 0.8972 | 0.3558 | **0.2537** | 0.6944 | 0.1728 | 0.1849 | **`−0.05 (50.6%↓)`** | **`+15.3σ` (72% syn)** |
 | *`v8` diagnostic (`evo+0.25·seq`)* | *0.4782 / 0.4907* | *0.8945* | *0.4057 (c=0.1: 0.4204)* | *0.2518* | *0.7191* | *0.1825* | *0.1849* | *−0.05* | *+15.3σ* |
-| **`v8.1` (Bilinear + `g_hom`, ~34.9M)** | *training on 6000D* | — | — | — | — | — | — | — | — |
+| **`v8.1` (Bilinear + `g_hom`, 34.9M)** | 0.4729 / 0.4874 | **0.9067** (`w=0.5`: **0.9080**) | 0.3851 (`w=0.75`: 0.3912) | 0.2479 (`w=0.75`: 0.2519) | **0.7177** (`ZH`: **0.7216**) | 0.1793 | **0.1852** | `−0.55 (78.6%↓)` (`T1`: `+0.11, 51.2%↓`) | `+5.2σ` (48% syn; `CRE↔ATG +13.3σ`) |
+
+---
+
+## 5. Post-Experiment Forensic Findings from `v8.1` (Two Fundamental Laws)
+
+Head-to-head `20k` 4-track evaluation of `v8.1` (`VAL@20000 = 0.1668`, closing **77%** of the `v8 → v7` MLM gap) revealed **two deep, experimentally verified laws** of phylogenetic DNA language models:
+
+### 5.1 The Bayesian Identifiability Trade-off (Why `UKB_nc` Dropped `−1.97 pp` Under Dead-Zoned Separation)
+
+Inspecting the Top-200 `UKB_nc` false positives where `v8.1` overshot `v7` (40 new FPs, e.g., `chr5:95769762` `llr7=−4.54 → llr81=−9.68`; `chr10:50029819` `−4.70 → −7.47`; `chr8:37668581` `−2.20 → −5.86`; `chr10:69596259` `+4.26 → +5.80`) showed:
+- Across all 40 new `UKB_nc` FPs, human agreement with outgroup consensus in `±3..8 bp` is only **`0.826–0.869`** (`5–8` local substitutions in `±16 bp`, often at `−2 bp / +2 bp` of `≥80%`-conserved outgroup columns), versus **`0.958–0.982`** on True Positives.
+- **Fundamental Identifiability Theorem**: Let $Z_{\text{active}} \in \{0,1\}$ denote whether an evolutionarily conserved locus remains under purifying selection on the human lineage. On real human genomes (`UKB_nc`, `OMIM`, `COSMIC`), computing the Bayes posterior $P(Z_{\text{active}} = 1 \mid X_{-j}, S)$ **requires** detecting local human-vs-outgroup mismatches at `±1..8 bp` (`v7` early-fusion does this natively). However, in a synthetic `BASE_PERM` mutagenesis experiment (mutating a single human base $x_i$ while freezing all 99 outgroups), **any** Bayes-optimal detector of $P(Z_{\text{active}} = 1 \mid X_{-j}, S)$ must interpret the artificial mismatch at $i = j \pm 2$ as evidence of lineage turnover and lower confidence at site $j$ (`dConf_perm < 0`).
+- Consequently, **no single output head** can simultaneously be maximally sensitive to local 2–5 bp lineage turnover (needed for `UKB_nc = 0.199`) and strictly invariant to 1-bp human-vs-outgroup mismatches (`dConf_perm = 0`).
+
+### 5.2 Hidden-State Bilinear Leakage vs. 4-Base Logit Bottleneck
+
+On *TH* Promoter `BASE_PERM`:
+- `g_hom` dead-zone behaved strictly as designed (`|g_hom(mut) − g_hom(wt)| = 0.000000`), and long-range `CRE → TATA` had `dConf_perm = +0.000 (47.2%↓)` with record long-range syntax (`CRE↔ATG Z=+13.30σ`, `TATA↔ATG Z=+11.90σ`).
+- However, short-range `CRE → CRE` still exhibited partial mismatch-panic (`dConf_perm = −0.554, 78.6%↓`) and diluted the CREB homodimer mirror (`G₁↔C₆`: `0.69` vs `v8`'s `2.25`).
+- Direct ablation proved two exact causes: (1) `v8.1` **Tower 1 (`head_seq`) alone** actually learned an **even stronger** CREB homodimer palindrome (`G₁↔C₆ = 3.80`, `A₂↔T₅ = 3.44`, `mirror_ratio = 1.34×`, `BASE_PERM dConf = +0.112, 51.2%↓`), whereas (2) `hs_p ⊙ he_n` in 384-dim hidden space reconstructed local neighbor-identity matching $\mathbb{I}[x_{j\pm 1} = S_{j\pm 1}]$ and drove `fels_beta_proj(h_fused)` down (`−0.0708, 82.1%↓`) on `BASE_PERM`.
+
+### 5.3 Architectural Takeaway
+- **VEP Head (Early-Fusion / Deep 12L Evolutionary Capacity)** should NOT be artificially blindfolded against local human-vs-outgroup lineage turnover (`v7` achieves `0.4964` CAL / `0.7931` AUROC at `20k` steps; `v8.1`'s `ClinVar = 0.9080` and `OMIM = 0.7216` further show that rich sequence syntax + orthology calibration adds real VEP signal when evolutionary capacity is not starved to 6 layers).
+- **Syntax / Epistasis Head (`Tower 1 head_seq` conditioned on base-agnostic `rate_ctx_9`)** cleanly solves the identifiability conflict by construction: it achieves `N=1 = 0.1852`, `dConf_perm ≈ 0 (51%↓)`, and sharp CREB homodimer coupling (`G₁↔C₆ = 3.80`, `mirror 1.34×`) with zero leakage from outgroup base identities.
+
+---
+
+## 6. `PhyloAxial v8.2`: Evo-Main + Seq-Helper (`35.07M`) with Trimmed FiLM & Entropy Gate
+
+Forensic autopsies of `v8.1` on `UKB_nc` (`−1.97 pp`) and `COSMIC` (`−3.17 pp`) revealed three concrete, fixable defects rather than an insurmountable dual-tower ceiling:
+1. **`g_hom = obs/exp` divided out the human branch rate**: on all 4 inspected `UKB_nc` false positives (`id128 = 0.67–0.77`, `29–42` substitutions across 128 bp), `g_hom` saturated at `[1.00, 1.00]` because neutral windows lowered `exp` alongside `obs`. Replacing `obs/exp` with a **3-scalar Top-10% trimmed Felsenstein surprise** $g_{\text{trim}} = [\text{win\_surp}, \text{flk\_surp}, \text{win\_excess}]$ separates those FPs (`0.21–0.51`) from TPs (`0.027–0.084`) by `3×–19×` with zero overlap, `< 0.01` single-base mutation drift, and `+0.0017` train(15% mask)/test(1 mask) bias.
+2. **`COSMIC` gap lived strictly in `margin_e ∈ [6, 9)` (442 variants)**: (a) `6L × d384` Evo was half the width/depth of `v7` (`8L × d512`); (b) under cross-entropy, unconstrained `z_seq` pushed start-codon/splice passengers (`seq = −8.75`) to `−13.34` while CpG bias (`seq = +1.25`) dragged down `CTNNB1`/`FBXW7` hotspots.
+3. **Short-range `BASE_PERM` leakage (`78.6%↓`)** came strictly from 384-dim `hs_p ⊙ he_n` + `beta(h_fused)`.
+
+**Minimal 2-Line `v8.2` Architecture (`35.07M` = `29.23M` Evo [83.4%] + `5.76M` Seq [16.4%] + `4,609` Fusion [0.013%])**:
+- **Tower 2 (Main Evo)**: `2L × d192` CladeRow + `7L × d512 (8 heads, ffn=1024)` Axial/Cross-Attention Transformer (same `d512 / 8-head` bandwidth as `v7`).
+- **Tower 1 (Helper Seq)**: `Conv(k=7)` + `6L × d256 (4 heads, ffn=768)` 1D RoPE Transformer.
+- **Line 1 (1-line FiLM on Evo, zero `hs_n`)**:
+  $$h_e' = (1 + W_\gamma g_{\text{trim}}) \odot \text{LN}(h_e) + W_\delta g_{\text{trim}}, \qquad z_{\text{evo}} = \text{head\_evo}(h_e') + \text{softplus}(\beta(h_e')) \cdot m_{\text{obs}} \cdot z_{\text{fels}}$$
+- **Line 2 (1-line Entropy-Gated Fusion, zero magic constants, detached `u_evo`)**:
+  $$z_{\text{fused}} = z_{\text{evo}} + \sigma\big(\alpha(h_e')\big) \cdot \sqrt{H_{\text{norm}}(p_{\text{evo}})}^{\,\text{detach}} \cdot z_{\text{seq}}$$
+- **Training**: `evo_aux=0.35`, `seq_aux=0.20`, `msa_drop=0.10`, `tower2_drop=0.05`, `seq_fuse_drop=0.15`, `40k` steps on 4× PRO 6000D (`Amniota50` 4-track, `checkpoint-20000.pt` saved mid-run for exact 1:1 `20k` comparison vs `v7`).
+
+

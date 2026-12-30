@@ -1264,14 +1264,19 @@ class DualTowerPhyloAxial(nn.Module):
         )
 
         # Build msa_keep (Tower 2 aux & rate_ctx), evo_active (Tower 2 main fusion), and seq_fuse_keep masks.
+        # Windows with zero outgroup observations across all L positions (e.g., primate-only loci at inference)
+        # automatically route to standalone N=1 head_seq, matching msa_drop_mask=True during training.
         b, l, t, _ = h_seq.shape
+        row_has_obs = (m_obs > 0.5).any(dim=1, keepdim=True).expand(b, l, t, 1)
+        if evo_ctx_drop_mask is not None:
+            row_has_obs = row_has_obs | evo_ctx_drop_mask.to(device=h_seq.device, dtype=torch.bool).view(b, 1, 1, 1)
         msa_keep_full: torch.Tensor | None = None
         if msa_drop_mask is not None:
             msa_keep_full = (~msa_drop_mask.to(device=h_seq.device, dtype=torch.bool)).view(b, 1, 1, 1).expand(b, l, t, 1)
-        evo_active_full: torch.Tensor | None = msa_keep_full
+        evo_active_full: torch.Tensor = row_has_obs if msa_keep_full is None else (msa_keep_full & row_has_obs)
         if tower2_drop_mask is not None:
             t2_keep = (~tower2_drop_mask.to(device=h_seq.device, dtype=torch.bool)).view(b, 1, 1, 1).expand(b, l, t, 1)
-            evo_active_full = t2_keep if evo_active_full is None else (evo_active_full & t2_keep)
+            evo_active_full = evo_active_full & t2_keep
         seq_fuse_keep_full: torch.Tensor | None = None
         if seq_fuse_drop_mask is not None:
             seq_fuse_keep_full = (~seq_fuse_drop_mask.to(device=h_seq.device, dtype=torch.bool)).view(b, 1, 1, 1).expand(b, l, t, 1)

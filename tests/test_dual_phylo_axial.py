@@ -238,6 +238,21 @@ def test_v82_entropy_gate_suppresses_seq_under_evo_saturation_and_seq_fuse_drop(
     delta_c = (z_sat_1[..., 2] - z_sat_2[..., 2]).abs().max().item()
     assert delta_c < 0.5, f"Expected sqrt(H_norm) saturation gate to suppress -10 nat seq spike to <0.5, got {delta_c:.3f}"
 
+    # Zero-outgroup window (all outgroup species GAP across entire window) MUST auto-route to standalone N=1 head_seq!
+    tok_empty_out = tok.clone()
+    own_cl = ct["clade_id"] == ct["clade_id"][0]
+    tok_empty_out[:, :, ~own_cl] = GAP
+    t_sp0 = torch.zeros((2, 1), dtype=torch.long)
+    tgt0 = tok_empty_out[:, :, 0:1].clone(); tgt0[:, 16, 0] = MASK_ID
+    with torch.no_grad():
+        tot_e, seq_e, evo_e = model(
+            tgt0, tok_empty_out, t_sp0, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=stats[t_sp0], return_tower_logits=True,
+        )
+    assert torch.equal(tot_e, seq_e), "Zero-outgroup windows must automatically route to standalone head_seq (N=1)"
+    assert float(evo_e.abs().max().item()) == 0.0, "Zero-outgroup windows must zero out logits_evo"
+
 
 def test_dual_tower_zero_outgroup_base_identity_in_seq_tower() -> None:
     """Tower 1 sees ONLY base-agnostic rate_ctx_9: K80-symmetric column perms on source_ids leave logits_seq invariant."""

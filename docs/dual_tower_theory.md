@@ -143,7 +143,9 @@ $$\text{logits}_{\text{MSA}}(j) = W_{\text{fused}}\, h_{\text{fused}}(j) + \oper
 | **`v7` (Early-Fusion, 34.3M)** | **0.4845 / 0.4964** | 0.8975 | **0.4168** | 0.2511 | **0.7177** | **0.1990** | 0.1745 | `−0.97 (100%↓)` | `+3.3σ` (27% syn) |
 | **`v8` (Additive Dual, 33.5M)** | 0.4653 / 0.4748 | 0.8972 | 0.3558 | **0.2537** | 0.6944 | 0.1728 | 0.1849 | **`−0.05 (50.6%↓)`** | **`+15.3σ` (72% syn)** |
 | *`v8` diagnostic (`evo+0.25·seq`)* | *0.4782 / 0.4907* | *0.8945* | *0.4057 (c=0.1: 0.4204)* | *0.2518* | *0.7191* | *0.1825* | *0.1849* | *−0.05* | *+15.3σ* |
-| **`v8.1` (Bilinear + `g_hom`, 34.9M)** | 0.4729 / 0.4874 | **0.9067** (`w=0.5`: **0.9080**) | 0.3851 (`w=0.75`: 0.3912) | 0.2479 (`w=0.75`: 0.2519) | **0.7177** (`ZH`: **0.7216**) | 0.1793 | **0.1852** | `−0.55 (78.6%↓)` (`T1`: `+0.11, 51.2%↓`) | `+5.2σ` (48% syn; `CRE↔ATG +13.3σ`) |
+| **`v8.1` (Bilinear + `g_hom`, 34.9M)** | 0.4729 / 0.4874 | **0.9067** (`w=0.5`: **0.9080**) | 0.3851 (`w=0.75`: 0.3912) | 0.2479 (`w=0.75`: 0.2519) | **0.7177** (`ZH`: **0.7216**) | 0.1793 | 0.1852 | `−0.55 (78.6%↓)` (`T1`: `+0.11, 51.2%↓`) | `+5.2σ` (48% syn; `CRE↔ATG +13.3σ`) |
+| **`v8.2` (EvoMain + `g_trim` FiLM + $\sqrt{H}$, 35.1M, 20k)** | 0.4688 / 0.4853 | 0.8929 (`w=0.5`: 0.8960) | **0.4109** | 0.2480 | 0.6993 | 0.1756 | 0.1776 | `−0.001` | `+7.2σ` (47% syn) |
+| **`v8.2` (EvoMain + `g_trim` FiLM + $\sqrt{H}$, 35.1M, 40k)** | 0.4750 / 0.4900 | 0.8961 (`w=0.5`: 0.8994) | **0.4095** | **0.2534** | 0.7126 (`w=0.5`) | 0.1788 | **0.1859** | **`−0.001`** (`T1`: `−0.085, 57.7%↓`) | **`+12.8σ`** (`64%` syn; `T1 G₁↔C₆=4.46`, `CRE↔TATA +11.0σ`) |
 
 ---
 
@@ -186,5 +188,17 @@ Forensic autopsies of `v8.1` on `UKB_nc` (`−1.97 pp`) and `COSMIC` (`−3.17 p
 - **Line 2 (1-line Entropy-Gated Fusion, zero magic constants, detached `u_evo`)**:
   $$z_{\text{fused}} = z_{\text{evo}} + \sigma\big(\alpha(h_e')\big) \cdot \sqrt{H_{\text{norm}}(p_{\text{evo}})}^{\,\text{detach}} \cdot z_{\text{seq}}$$
 - **Training**: `evo_aux=0.35`, `seq_aux=0.20`, `msa_drop=0.10`, `tower2_drop=0.05`, `seq_fuse_drop=0.15`, `40k` steps on 4× PRO 6000D (`Amniota50` 4-track, `checkpoint-20000.pt` saved mid-run for exact 1:1 `20k` comparison vs `v7`).
+
+### 6.1 Empirical Verdict of `v8.2` (20k & 40k) and Zero-Outgroup Auto-Routing Fix
+
+1. **Zero-Outgroup Inference Bug Caught & Fixed**: At `40k`, on the `1,357` (`1.70%`) primate-only benchmark windows where zero non-primate outgroups align across all `128 bp`, `head_evo(he_mod)` (which was never supervised on `has_any_key=0` because training only zeroes keys under `msa_drop_mask=True`, which routes to `head_seq`) drifted to a constant `±5.17` nat A/T vs C/G bias, temporarily depressing `UKB_nc` (`0.1460`) and `OMIM` (`0.6774`). Permanently fixing `evo_active_full` to automatically AND with `row_has_obs = (m_obs > 0.5).any(dim=1)` routes zero-outgroup windows directly to standalone `N=1 head_seq`, immediately restoring `UKB_nc = 0.1788 (+3.28 pp)`, `OMIM = 0.7126 (+3.52 pp)`, and `MEAN = 0.4900 (+1.36 pp, AU = 0.7910)` with zero retraining.
+2. **What `v8.2` Solved**:
+   - **`COSMIC`**: jumped from `v8 (0.3558)` / `v8.1 (0.3851)` to **`0.4109 (20k)` / `0.4095 (40k)`** (`+2.58 pp` vs `v8.1`, `+5.51 pp` vs `v8`), confirming that `7L × d512` Evo + $\sqrt{H_{\text{norm}}}$ saturation gating fixes the coding passenger explosion.
+   - **Pure `N=1`**: hit a new all-time record **`0.1859` (`AU 0.5438`)** with only a `5.76M` (`6L × d256`) Seq Tower (`+1.14 pp` over `v7`).
+   - **Regulatory Syntax**: `Fused CRE_self Z = +12.81σ` (`63.7%` PureSyntax, `inter_SNR = 3.03×`, `dConf_perm = −0.001`), while standalone `Tower 1 (head_seq + rate_ctx)` reached `CRE_self +11.62σ`, **`CRE↔TATA +10.97σ (60.8%)`**, and **`CREB G₁↔C₆ = 4.46` (`4.8×` PERM)**.
+3. **Final Structural Conclusion Across `v8`, `v8.1`, and `v8.2`**:
+   - Across all three strictly decoupled late-fusion dual-tower architectures (`v8 = 0.4748`, `v8.1 = 0.4874`, `v8.2 40k = 0.4900`), **`UKB_nc` plateaued at `~0.179` (`−2.0 pp` below `v7`'s `0.1990`)** and **`MEAN` plateaued at `~0.490` (`−0.64 pp` below `v7 20k`'s `0.4964`)**.
+   - This experimentally confirms the **Bayesian Identifiability Trade-off**: 8 layers of early-fusion per-position target-vs-outgroup cross-attention (`v7`) capture fine-grained motif-level lineage turnover on `UKB_nc` that low-dimensional window scalars (`g_hom`, `g_trim`) cannot fully replace, while decoupled dual-tower architectures (`v8` family) remain strictly superior for `N=1`, `ClinVar` (`v8.1 0.9080`), and unconfounded cis-regulatory syntax / epistasis discovery (`CREB G₁↔C₆ = 4.46`, `dConf_perm ≈ 0`).
+
 
 

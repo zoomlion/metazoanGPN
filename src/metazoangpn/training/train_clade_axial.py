@@ -44,6 +44,7 @@ from metazoangpn.models.clade_axial import (
     build_clade_structures_auto_phys,
     pack_clade_tensors,
 )
+from metazoangpn.models.dual_phylo_axial import DualTowerPhyloAxial
 from metazoangpn.phylo.felsenstein import DEFAULT_FELS_RATES
 from metazoangpn.training.mask import sample_micro_spans
 from metazoangpn.training.train_mlm import ResumableDistributedSampler
@@ -411,18 +412,22 @@ def _unpack_model_out(
     *,
     return_neutral: bool,
     return_fels_lrt: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Unpack ``CladeAxialMSA.forward`` return value into ``(logits, n_logits, fels_lrt)``."""
+    return_aux: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Unpack model ``forward`` return value into ``(logits, n_logits, fels_lrt, seq_aux, evo_aux)``."""
+    if return_aux:
+        logits_m, n_logits, fels_lrt, seq_aux, evo_aux = out  # type: ignore[misc]
+        return logits_m, n_logits, fels_lrt, seq_aux, evo_aux
     if return_neutral and return_fels_lrt:
         logits_m, n_logits, fels_lrt = out  # type: ignore[misc]
-        return logits_m, n_logits, fels_lrt
+        return logits_m, n_logits, fels_lrt, None, None
     if return_neutral:
         logits_m, n_logits = out  # type: ignore[misc]
-        return logits_m, n_logits, None
+        return logits_m, n_logits, None, None, None
     if return_fels_lrt:
         logits_m, fels_lrt = out  # type: ignore[misc]
-        return logits_m, None, fels_lrt
-    return out, None, None  # type: ignore[return-value]
+        return logits_m, None, fels_lrt, None, None
+    return out, None, None, None, None  # type: ignore[return-value]
 
 
 @torch.no_grad()
@@ -439,6 +444,7 @@ def evaluate_tracks(
     was_training = model.training
     model.eval()
     target = getattr(model, "module", model)
+    is_dual = getattr(target, "arch", "clade_axial") == "dual_phylo_axial"
     eager_fh = getattr(target, "_eager_forward_hidden", None)
     compiled_fh = target.forward_hidden if eager_fh is not None else None
     if eager_fh is not None:
@@ -451,6 +457,7 @@ def evaluate_tracks(
     uw_loss_sum = uw_cnt_sum = 0.0
     mod_loss_sum = mod_cnt_sum = 0.0
     hi_loss_sum = hi_cnt_sum = 0.0
+    seq_aux_sum = evo_aux_sum = aux_w_sum = 0.0
     neut_loss_sum = 0.0
     neut_cnt_sum = 0.0
     try:
@@ -483,6 +490,7 @@ def evaluate_tracks(
                     )
                     m = mb["weight"] > 0
                     tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
+                    fwd_kw = {"return_aux": True} if is_dual else {}
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         out = model(
                             mb["target_ids"],
@@ -502,11 +510,13 @@ def evaluate_tracks(
                             return_fels_lrt=bool(args.col_weight),
                             neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                             is_identity_clade=bool(ct.get("is_identity_clade", False)),
+                            **fwd_kw,
                         )
-                    logits_m, n_logits, fels_lrt = _unpack_model_out(
+                    logits_m, n_logits, fels_lrt, seq_aux_m, evo_aux_m = _unpack_model_out(
                         out,
                         return_neutral=bool(args.neutral_head),
                         return_fels_lrt=bool(args.col_weight),
+                        return_aux=is_dual,
                     )
                     if n_logits is not None:
                         nm = mb["neutral_mask"]
@@ -528,6 +538,12 @@ def evaluate_tracks(
                         if hi_sel.any():
                             hi_loss_sum += float((lu[hi_sel] * w_base[hi_sel]).sum().item())
                             hi_cnt_sum += float(w_base[hi_sel].sum().item())
+                    if seq_aux_m is not None and evo_aux_m is not None:
+                        lu_sa = F.cross_entropy(seq_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                        lu_ea = F.cross_entropy(evo_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                        seq_aux_sum += float((lu_sa * w_base).sum().item())
+                        evo_aux_sum += float((lu_ea * w_base).sum().item())
+                        aux_w_sum += float(w_base.sum().item())
                     uw_loss_sum += float((lu * w_base).sum().item())
                     uw_cnt_sum += float(w_base.sum().item())
                     loss_sum += float((lu * wm).sum().item())
@@ -542,17 +558,23 @@ def evaluate_tracks(
             weight_tot += tr.weight
         if dist.is_initialized():
             sbuf = torch.tensor(
-                [uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum],
+                [uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum],
                 dtype=torch.float64, device=device,
             )
             dist.all_reduce(sbuf, op=dist.ReduceOp.SUM)
-            uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum = [float(x) for x in sbuf.tolist()]
+            (
+                uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum,
+                hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum,
+            ) = [float(x) for x in sbuf.tolist()]
         if uw_cnt_sum > 0.0:
             per_track["uw"] = uw_loss_sum / uw_cnt_sum
         if mod_cnt_sum > 0.0:
             per_track["modLRT"] = mod_loss_sum / mod_cnt_sum
         if hi_cnt_sum > 0.0:
             per_track["hiLRT"] = hi_loss_sum / hi_cnt_sum
+        if aux_w_sum > 0.0:
+            per_track["seq_aux"] = seq_aux_sum / aux_w_sum
+            per_track["evo_aux"] = evo_aux_sum / aux_w_sum
         if args.neutral_head:
             if dist.is_initialized():
                 nbuf = torch.tensor([neut_loss_sum, neut_cnt_sum], dtype=torch.float64, device=device)
@@ -714,18 +736,29 @@ def main() -> None:
                     help="repeatable name:window_dir[:weight], e.g. exon:data-root/windows/Amniota50_exon160:0.40")
     ap.add_argument("--phylo", type=Path, required=True, help="dir with pairwise.npy and optional species_stats.npy")
     ap.add_argument("--out", type=Path, required=True)
-    # Core architecture (all winning PhyloAxial mechanisms baked in as defaults; ~34.33M params)
+    # Core architecture (clade_axial ~34.33M default; dual_phylo_axial Config B ~33.3M)
+    ap.add_argument("--arch", choices=("clade_axial", "dual_phylo_axial"), default="clade_axial")
     ap.add_argument("--dim", type=int, default=512)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--cross-heads", type=int, default=None)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--ffn", type=int, default=1408)
-    ap.add_argument("--d-src", type=int, default=192)
+    ap.add_argument("--d-src", type=int, default=None,
+                    help="outgroup clade width (default: 192 for clade_axial, 256 for dual_phylo_axial)")
     ap.add_argument("--src-conv-blocks", type=int, default=1)
     ap.add_argument("--tgt-conv-blocks", type=int, default=1)
     ap.add_argument("--clade-row-layers", type=int, default=2,
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
+    # Dual-tower specific Config B hyperparameters (used when --arch dual_phylo_axial)
+    ap.add_argument("--seq-layers", type=int, default=5)
+    ap.add_argument("--evo-layers", type=int, default=5)
+    ap.add_argument("--d-evo", type=int, default=384)
+    ap.add_argument("--evo-heads", type=int, default=6)
+    ap.add_argument("--evo-cross-heads", type=int, default=None)
+    ap.add_argument("--evo-ffn", type=int, default=1024)
+    ap.add_argument("--seq-aux-weight", type=float, default=0.35)
+    ap.add_argument("--evo-aux-weight", type=float, default=0.25)
     ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--anti-leak-max-pid", type=float, default=0.95,
                     help="universal empirical exon-identity shield: merge any pair with emp_pid >= this into same clade (0 disables)")
@@ -758,7 +791,8 @@ def main() -> None:
     ap.add_argument("--keep-unmasked-prob", type=float, default=0.05)
     ap.add_argument("--source-drop-prob", type=float, default=0.15)
     ap.add_argument("--source-drop-max-frac", type=float, default=0.35)
-    ap.add_argument("--msa-drop-prob", type=float, default=0.10)
+    ap.add_argument("--msa-drop-prob", type=float, default=None,
+                    help="N=1 single-sequence dropout prob (default: 0.10 for clade_axial, 0.20 for dual_phylo_axial)")
     ap.add_argument("--revcomp-prob", type=float, default=0.0)
     # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free (0.25x -> 16.0x)
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
@@ -915,37 +949,72 @@ def main() -> None:
     cs = cs_list[0]
     ct = ct_list[0]
 
+    is_dual = args.arch == "dual_phylo_axial"
+    if args.d_src is None:
+        args.d_src = 256 if is_dual else 192
+    if args.msa_drop_prob is None:
+        args.msa_drop_prob = 0.20 if is_dual else 0.10
+
     eff_batch = args.batch * args.grad_accum * world
     total_steps = args.steps if args.steps > 0 else max(1, int(round((tot_train_win * args.epochs) / eff_batch)))
 
-    model: nn.Module = CladeAxialMSA(
-        dim=args.dim,
-        heads=args.heads,
-        layers=args.layers,
-        ffn=args.ffn,
-        cross_heads=args.cross_heads,
-        d_src=args.d_src,
-        src_conv_blocks=args.src_conv_blocks,
-        tgt_conv_blocks=args.tgt_conv_blocks,
-        clade_row_layers=args.clade_row_layers,
-        pool_heads=args.pool_heads,
-        stats_dim=stats_dim,
-        stats_dropout=args.stats_dropout,
-        multiscale_rope=True,
-        own_clade_mask_mode="all_pos",
-        clade_evo_ctx=args.clade_evo_ctx,
-        evo_ctx_version=3,
-        fels_n_rates=len(fels_rates),
-        fels_logit_residual=args.fels_logit_residual,
-        col_prior=0.10,
-        fire_mode="log",
-        use_target_gap_proj=False,
-        neutral_head=args.neutral_head,
-        neutral_window_comp=True,
-        row_gate=True,
-        value_residual=True,
-        diff_cross=True,
-    ).to(device)
+    if is_dual:
+        model: nn.Module = DualTowerPhyloAxial(
+            dim=args.dim,
+            heads=args.heads,
+            seq_layers=args.seq_layers,
+            ffn=args.ffn,
+            tgt_conv_blocks=args.tgt_conv_blocks,
+            d_src=args.d_src,
+            src_conv_blocks=args.src_conv_blocks,
+            clade_row_layers=args.clade_row_layers,
+            pool_heads=args.pool_heads,
+            d_evo=args.d_evo,
+            evo_heads=args.evo_heads,
+            evo_cross_heads=args.evo_cross_heads,
+            evo_layers=args.evo_layers,
+            evo_ffn=args.evo_ffn,
+            stats_dim=stats_dim,
+            stats_dropout=args.stats_dropout,
+            multiscale_rope=True,
+            fels_n_rates=len(fels_rates),
+            fels_logit_residual=args.fels_logit_residual,
+            fire_mode="log",
+            neutral_head=args.neutral_head,
+            neutral_window_comp=True,
+            row_gate=True,
+            value_residual=True,
+            diff_cross=True,
+        ).to(device)
+    else:
+        model = CladeAxialMSA(
+            dim=args.dim,
+            heads=args.heads,
+            layers=args.layers,
+            ffn=args.ffn,
+            cross_heads=args.cross_heads,
+            d_src=args.d_src,
+            src_conv_blocks=args.src_conv_blocks,
+            tgt_conv_blocks=args.tgt_conv_blocks,
+            clade_row_layers=args.clade_row_layers,
+            pool_heads=args.pool_heads,
+            stats_dim=stats_dim,
+            stats_dropout=args.stats_dropout,
+            multiscale_rope=True,
+            own_clade_mask_mode="all_pos",
+            clade_evo_ctx=args.clade_evo_ctx,
+            evo_ctx_version=3,
+            fels_n_rates=len(fels_rates),
+            fels_logit_residual=args.fels_logit_residual,
+            col_prior=0.10,
+            fire_mode="log",
+            use_target_gap_proj=False,
+            neutral_head=args.neutral_head,
+            neutral_window_comp=True,
+            row_gate=True,
+            value_residual=True,
+            diff_cross=True,
+        ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
     if args.init_from is not None:
@@ -1010,12 +1079,11 @@ def main() -> None:
 
     if rank == 0:
         args.out.mkdir(parents=True, exist_ok=True)
+        raw_mod = getattr(model, "module", model)
         cfg = {
-            "arch": "clade_axial",
+            "arch": args.arch,
             "dim": args.dim,
             "heads": args.heads,
-            "cross_heads": getattr(model, "module", model).cross_heads,
-            "layers": args.layers,
             "ffn": args.ffn,
             "d_src": args.d_src,
             "src_conv_blocks": args.src_conv_blocks,
@@ -1052,7 +1120,7 @@ def main() -> None:
             "keep_unmasked_prob": args.keep_unmasked_prob,
             "source_drop_prob": args.source_drop_prob,
             "msa_drop_prob": args.msa_drop_prob,
-            "clade_evo_ctx": args.clade_evo_ctx,
+            "clade_evo_ctx": True if is_dual else args.clade_evo_ctx,
             "evo_ctx_version": 3,
             "fels_rates": list(fels_rates),
             "fels_logit_residual": args.fels_logit_residual,
@@ -1076,10 +1144,31 @@ def main() -> None:
             "schedule": args.schedule,
             "warmup": args.warmup,
         }
+        if is_dual:
+            cfg.update({
+                "seq_layers": args.seq_layers,
+                "evo_layers": args.evo_layers,
+                "d_evo": args.d_evo,
+                "evo_heads": args.evo_heads,
+                "evo_cross_heads": raw_mod.evo_cross_heads,
+                "evo_ffn": args.evo_ffn,
+                "seq_aux_weight": float(args.seq_aux_weight),
+                "evo_aux_weight": float(args.evo_aux_weight),
+            })
+        else:
+            cfg.update({
+                "layers": args.layers,
+                "cross_heads": raw_mod.cross_heads,
+            })
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
+        arch_tag = (
+            f"DualPhyloAxial seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
+            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} msa_drop={args.msa_drop_prob}"
+            if is_dual else "PhyloAxial"
+        )
         print(
-            f"[PhyloAxial] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades, round(float(w),2)) for x, w in zip(cs_list, cs_probs)]} (H_tree={h_tree}) | "
+            f"[{arch_tag}] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades, round(float(w),2)) for x, w in zip(cs_list, cs_probs)]} (H_tree={h_tree}) | "
             f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'}"
             f"(p99={fels_lrt_scale:.2f}) "
             f"clade_row={args.clade_row_layers} neut={args.neutral_head} | "
@@ -1169,6 +1258,7 @@ def main() -> None:
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
             sync_ctx = model.no_sync() if (world > 1 and micro < args.grad_accum - 1) else nullcontext()
+            fwd_kw = {"return_aux": True} if is_dual else {}
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     out = model(
@@ -1191,11 +1281,13 @@ def main() -> None:
                         return_fels_lrt=bool(args.col_weight),
                         neutral_seq_ids=mb["raw_targets"] if args.neutral_head else None,
                         is_identity_clade=bool(ct_step.get("is_identity_clade", False)),
+                        **fwd_kw,
                     )
-                logits_m, n_logits, fels_lrt = _unpack_model_out(
+                logits_m, n_logits, fels_lrt, seq_aux_m, evo_aux_m = _unpack_model_out(
                     out,
                     return_neutral=bool(args.neutral_head),
                     return_fels_lrt=bool(args.col_weight),
+                    return_aux=is_dual,
                 )
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
@@ -1203,6 +1295,17 @@ def main() -> None:
                     wm = wm * compute_fels_lrt_weights(fels_lrt, lrt_scale=fels_lrt_scale)[m]
                 main_loss = (lu * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * logits_m.float().sum()
                 loss = main_loss
+                if is_dual and seq_aux_m is not None and evo_aux_m is not None:
+                    lu_sa = F.cross_entropy(seq_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                    seq_aux_loss = (lu_sa * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * seq_aux_m.float().sum()
+                    if msa_drop is not None:
+                        keep_evo_m = (~msa_drop)[:, None, None].expand_as(m)[m].float()
+                    else:
+                        keep_evo_m = torch.ones_like(wm)
+                    wm_evo = wm * keep_evo_m
+                    lu_ea = F.cross_entropy(evo_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                    evo_aux_loss = (lu_ea * wm_evo).sum() / wm_evo.sum().clamp(min=1e-8) + 0.0 * evo_aux_m.float().sum()
+                    loss = loss + float(args.seq_aux_weight) * seq_aux_loss + float(args.evo_aux_weight) * evo_aux_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:
                     nm_f = mb["neutral_mask"].float()
                     n_lu = F.cross_entropy(

@@ -2195,12 +2195,12 @@ class CladeAxialMSA(nn.Module):
 
 
 def is_clade_axial_checkpoint(model_path: Path) -> bool:
-    """Return True if sibling ``config.json`` declares ``arch == 'clade_axial'``."""
+    """Return True if sibling ``config.json`` declares ``arch`` in ``('clade_axial', 'dual_phylo_axial')``."""
     cfg_path = Path(model_path).parent / "config.json"
     if not cfg_path.is_file():
         return False
     try:
-        return json.loads(cfg_path.read_text()).get("arch") == "clade_axial"
+        return json.loads(cfg_path.read_text()).get("arch") in ("clade_axial", "dual_phylo_axial")
     except Exception:
         return False
 
@@ -2208,9 +2208,13 @@ def is_clade_axial_checkpoint(model_path: Path) -> bool:
 def load_clade_axial(
     ckpt_path: Path,
     device: torch.device,
-) -> tuple[CladeAxialMSA, dict]:
-    """Load a trained ``CladeAxialMSA`` checkpoint (v6 / v6.1 / PhyloAxial v7) and its config dict."""
+) -> tuple[nn.Module, dict]:
+    """Load a trained ``CladeAxialMSA`` or ``DualTowerPhyloAxial`` checkpoint and its config dict."""
     cfg = json.loads((Path(ckpt_path).parent / "config.json").read_text())
+    if cfg.get("arch") == "dual_phylo_axial":
+        from metazoangpn.models.dual_phylo_axial import load_dual_phylo_axial
+
+        return load_dual_phylo_axial(ckpt_path, cfg, device)
     # Backward compatibility: pre-v7.1 checkpoints trained on 6-rate LEGACY_FELS_RATES without fels_logit_residual
     fels_rates_cfg = cfg.get("fels_rates")
     fels_n_rates = len(fels_rates_cfg) if fels_rates_cfg is not None else len(LEGACY_FELS_RATES)

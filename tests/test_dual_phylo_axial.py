@@ -1,0 +1,405 @@
+"""Unit tests for Causally Factorized ``DualTowerPhyloAxial``."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from metazoangpn.models.axial import GAP, MASK_ID, VOCAB
+from metazoangpn.models.clade_axial import (
+    build_clade_structure,
+    is_clade_axial_checkpoint,
+    load_clade_axial,
+    pack_clade_tensors,
+)
+from metazoangpn.models.dual_phylo_axial import DualTowerPhyloAxial
+
+
+def _make_synthetic_msa(
+    b: int = 2,
+    l: int = 32,
+    n: int = 12,
+    seed: int = 42,
+    stats_dim: int = 4,
+) -> tuple[torch.Tensor, np.ndarray, torch.Tensor]:
+    rng = np.random.default_rng(seed)
+    # 3 distinct clades of 4 species each
+    pw = np.full((n, n), 0.60, dtype=np.float32)
+    for g in range(3):
+        sl = slice(g * 4, (g + 1) * 4)
+        pw[sl, sl] = 0.08
+    # Add mild deterministic perturbation preserving symmetry & non-negativity
+    noise = rng.uniform(0.0, 0.04, size=(n, n)).astype(np.float32)
+    pw = pw + 0.5 * (noise + noise.T)
+    np.fill_diagonal(pw, 0.0)
+
+    tok = torch.from_numpy(rng.integers(1, 5, size=(b, l, n), dtype=np.int64))
+    # Sprinkle ~10% gaps (ensure every species has bases)
+    gap_m = torch.from_numpy(rng.random((b, l, n)) < 0.10)
+    gap_m[:, 0, :] = False
+    tok[gap_m] = GAP
+    stats = torch.from_numpy(rng.normal(0.0, 1.0, size=(n, stats_dim)).astype(np.float32))
+    return tok, pw, stats
+
+
+def _small_dual(stats_dim: int = 4) -> DualTowerPhyloAxial:
+    torch.manual_seed(0)
+    m = DualTowerPhyloAxial(
+        dim=64,
+        heads=4,
+        seq_layers=2,
+        ffn=128,
+        tgt_conv_blocks=1,
+        d_src=32,
+        src_conv_blocks=1,
+        clade_row_layers=1,
+        pool_heads=2,
+        d_evo=48,
+        evo_heads=4,
+        evo_cross_heads=4,
+        evo_layers=2,
+        evo_ffn=96,
+        stats_dim=stats_dim,
+        neutral_head=True,
+    )
+    m.eval()
+    return m
+
+
+def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
+    """Mutating target_ids arbitrarily MUST produce exact 0.0 change in logits_evo."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=7)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1])
+
+    t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
+    tgt_wt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1)).clone()
+    tgt_mut = torch.randint(0, VOCAB, size=tgt_wt.shape, dtype=torch.long)
+    tgt_mut[:, 0, :] = MASK_ID
+    tgt_st = stats[t_sp]
+
+    with torch.no_grad():
+        tot_wt, seq_wt, evo_wt = model(
+            tgt_wt, tok, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+        tot_mut, seq_mut, evo_mut = model(
+            tgt_mut, tok, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+
+    assert torch.equal(evo_wt, evo_mut), f"Tower 2 leaked target_ids! max diff={(evo_wt - evo_mut).abs().max().item()}"
+    assert (seq_wt - seq_mut).abs().max().item() > 1e-2, "Tower 1 should respond strongly to target_ids mutations"
+    assert torch.allclose(tot_mut - tot_wt, seq_mut - seq_wt, atol=1e-6), "Additive fusion delta must equal Tower 1 delta"
+
+    # Also verify exact zero autograd path from logits_evo back to target_embed
+    model.zero_grad(set_to_none=True)
+    _, _, evo_g = model(
+        tgt_wt, tok, t_sp,
+        ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+        target_stats=tgt_st, return_tower_logits=True,
+    )
+    evo_g.sum().backward()
+    assert model.target_embed.weight.grad is None, "logits_evo must have zero autograd path to target_embed"
+
+
+def test_dual_tower_zero_outgroup_base_identity_in_seq_tower() -> None:
+    """Tower 1 sees ONLY base-agnostic rate_ctx_9: K80-symmetric column perms on source_ids leave logits_seq invariant."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=11)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1])
+
+    t_sp = torch.tensor([[0, 4], [1, 8]], dtype=torch.long)
+    tgt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1)).clone()
+    tgt_st = stats[t_sp]
+
+    # Build K80-preserving D_4 column permutations (each column picks a different symmetry of {A,C,G,T})
+    # Vocab: 0='-', 1='A', 2='C', 3='G', 4='T', 5='?'
+    # Purines={1,3}, Pyrimidines={2,4}
+    d4_luts = torch.tensor([
+        [0, 3, 2, 1, 4, 5],  # A<->G
+        [0, 1, 4, 3, 2, 5],  # C<->T
+        [0, 4, 3, 2, 1, 5],  # reverse complement (A<->T, C<->G)
+        [0, 2, 1, 4, 3, 5],  # A<->C, G<->T (purine<->pyrimidine swap)
+        [0, 3, 4, 1, 2, 5],  # A<->G and C<->T
+    ], dtype=torch.long)
+    src_perm = tok.clone()
+    for col in range(tok.shape[1]):
+        lut = d4_luts[col % len(d4_luts)]
+        src_perm[:, col, :] = lut[tok[:, col, :]]
+
+    # Also test an arbitrary S_4 permutation on strictly conserved columns
+    tok_cons = tok.clone()
+    tok_cons[:, :8, :] = 1  # All species 'A' on first 8 columns
+    src_s4 = tok_cons.clone()
+    s4_lut = torch.tensor([0, 2, 4, 1, 3, 5], dtype=torch.long)  # A->C->T->G->A (non-K80 on polymorphic cols, invariant on mono cols)
+    src_s4[:, :8, :] = s4_lut[tok_cons[:, :8, :]]
+
+    with torch.no_grad():
+        _, seq_wt, evo_wt = model(
+            tgt, tok, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+        _, seq_d4, evo_d4 = model(
+            tgt, src_perm, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+        _, seq_c1, _ = model(
+            tgt, tok_cons, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+        _, seq_c2, _ = model(
+            tgt, src_s4, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+
+    assert (seq_wt - seq_d4).abs().max().item() < 1e-5, f"Tower 1 leaked outgroup base identity! diff={(seq_wt - seq_d4).abs().max().item()}"
+    assert (evo_wt - evo_d4).abs().max().item() > 1e-2, "Tower 2 MUST respond strongly to outgroup base identity"
+    assert (seq_c1 - seq_c2).abs().max().item() < 1e-5, "Tower 1 must be invariant to ANY S_4 perm on conserved columns"
+
+
+def test_dual_tower_zero_own_clade_leak_in_both_towers() -> None:
+    """Corrupting all members of a target's own clade in source_ids MUST produce exact 0.0 change."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=19)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1])
+
+    q_sp = 0
+    t_sp = torch.full((2, 1), q_sp, dtype=torch.long)
+    tgt = tok[:, :, q_sp : q_sp + 1].clone()
+    tgt_st = stats[t_sp]
+
+    tok_corrupt = tok.clone()
+    own_members = torch.nonzero(ct["clade_id"] == ct["clade_id"][q_sp], as_tuple=False).flatten()
+    assert own_members.numel() == 4
+    tok_corrupt[:, :, own_members] = torch.randint(0, VOCAB, size=(2, 32, own_members.numel()))
+
+    with torch.no_grad():
+        tot1, seq1, evo1 = model(
+            tgt, tok, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+        tot2, seq2, evo2 = model(
+            tgt, tok_corrupt, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, return_tower_logits=True,
+        )
+
+    assert torch.allclose(seq1, seq2, atol=1e-6), f"Own-clade leaked into Tower 1: {(seq1 - seq2).abs().max()}"
+    assert torch.allclose(evo1, evo2, atol=1e-6), f"Own-clade leaked into Tower 2: {(evo1 - evo2).abs().max()}"
+    assert torch.allclose(tot1, tot2, atol=1e-6)
+
+
+def test_dual_tower_reference_free_species_permutation_equivariance() -> None:
+    """Permuting species order 0..N-1 in tokens, pairwise matrix, and stats preserves logits."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=23)
+    cs1 = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct1 = pack_clade_tensors(cs1, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1])
+
+    perm = np.array([7, 2, 11, 0, 5, 9, 3, 1, 10, 4, 8, 6], dtype=np.int64)
+    inv_perm = np.argsort(perm)
+    pw_p = pw[np.ix_(perm, perm)]
+    tok_p = tok[:, :, torch.from_numpy(perm)]
+    stats_p = stats[torch.from_numpy(perm)]
+    cs2 = build_clade_structure(pw_p, clade_thres=0.20, auto_ratio=0.0)
+    ct2 = pack_clade_tensors(cs2, device, pairwise=pw_p)
+
+    t_sp1 = torch.tensor([[0, 5], [3, 9]], dtype=torch.long)
+    t_sp2 = torch.from_numpy(inv_perm[t_sp1.numpy()])
+    tgt1 = tok.gather(2, t_sp1[:, None, :].expand(-1, tok.shape[1], -1))
+    tgt2 = tok_p.gather(2, t_sp2[:, None, :].expand(-1, tok_p.shape[1], -1))
+    assert torch.equal(tgt1, tgt2)
+
+    with torch.no_grad():
+        tot1, seq1, evo1 = model(
+            tgt1, tok, t_sp1,
+            ct1["clade_id"], ct1["clade_onehot"], ct1["in_clade_dist"], ct1["clade_dist"],
+            in_clade_min_dist=ct1["in_clade_min_dist"], phylo_pack=ct1["phylo_pack"],
+            target_stats=stats[t_sp1], return_tower_logits=True,
+        )
+        tot2, seq2, evo2 = model(
+            tgt2, tok_p, t_sp2,
+            ct2["clade_id"], ct2["clade_onehot"], ct2["in_clade_dist"], ct2["clade_dist"],
+            in_clade_min_dist=ct2["in_clade_min_dist"], phylo_pack=ct2["phylo_pack"],
+            target_stats=stats_p[t_sp2], return_tower_logits=True,
+        )
+
+    assert (seq1 - seq2).abs().max().item() < 1e-4, f"Tower 1 not perm-equivariant: {(seq1 - seq2).abs().max()}"
+    assert (evo1 - evo2).abs().max().item() < 1e-4, f"Tower 2 not perm-equivariant: {(evo1 - evo2).abs().max()}"
+    assert (tot1 - tot2).abs().max().item() < 1e-4
+
+
+@pytest.mark.parametrize("pass_stats_in_cache", [True, False])
+@pytest.mark.parametrize("target_gap_free", [False, True])
+def test_dual_tower_source_cache_exact_equivalence_and_n1_mode(
+    pass_stats_in_cache: bool,
+    target_gap_free: bool,
+) -> None:
+    """encode_source_context + forward_with_source_cache matches full forward (including msa_drop N=1)."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=1, l=32, n=12, seed=31)
+    if target_gap_free:
+        tok[:, :, 0] = tok[:, :, 0].clamp(min=1, max=4)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1])
+
+    b_mut = 6
+    q_sp = 0
+    tgt_mut = tok[:, :, q_sp : q_sp + 1].expand(b_mut, -1, -1).clone()
+    for i in range(b_mut):
+        tgt_mut[i, 4 + i, 0] = ((int(tgt_mut[i, 4 + i, 0]) % 4) + 1)
+    tgt_mut[:, 16, 0] = MASK_ID
+    t_sp = torch.full((b_mut, 1), q_sp, dtype=torch.long)
+    tgt_st = stats[t_sp]
+    msa_drop = torch.tensor([False, True, False, True, False, False], dtype=torch.bool)
+    q_pos = torch.full((b_mut,), 16, dtype=torch.long)
+
+    with torch.no_grad():
+        ref_out, ref_neut = model(
+            tgt_mut, tok.expand(b_mut, -1, -1), t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, msa_drop_mask=msa_drop,
+            query_pos=q_pos, query_target=0, return_neutral=True,
+            target_gap_free=target_gap_free,
+        )
+        cache = model.encode_source_context(
+            tok, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            query_species=q_sp,
+            target_stats=stats[q_sp : q_sp + 1].unsqueeze(0) if pass_stats_in_cache else None,
+        )
+        fast_out, fast_neut = model.forward_with_source_cache(
+            tgt_mut, t_sp, cache,
+            target_stats=tgt_st, msa_drop_mask=msa_drop,
+            query_pos=q_pos, query_target=0, return_neutral=True,
+            target_gap_free=target_gap_free,
+        )
+        # Verify N=1 mode zeroes Tower 2 identically
+        tot_n1, seq_n1, evo_n1 = model(
+            tgt_mut, tok.expand(b_mut, -1, -1), t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=tgt_st, msa_drop_mask=msa_drop,
+            return_tower_logits=True, target_gap_free=target_gap_free,
+        )
+
+    assert (ref_out - fast_out).abs().max().item() < 1e-4, f"Cache mismatch: {(ref_out - fast_out).abs().max()}"
+    assert (ref_neut - fast_neut).abs().max().item() < 1e-5
+    assert (evo_n1[msa_drop].abs().max().item() == 0.0), "msa_drop rows must have exact 0.0 Tower 2 logits"
+    assert torch.equal(tot_n1[msa_drop], seq_n1[msa_drop])
+
+    # Guardrail: mismatched query_species raises ValueError
+    with pytest.raises(ValueError, match="query_species"):
+        model.forward_with_source_cache(tgt_mut, torch.full_like(t_sp, 5), cache, target_stats=tgt_st)
+
+
+def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> None:
+    """Verify Config B param budget (~33.3M), DDP-safe all-param grads, and load_clade_axial roundtrip."""
+    # 1. Config B default param budget check
+    full_cfg_b = DualTowerPhyloAxial(stats_dim=4)
+    n_tot = sum(p.numel() for p in full_cfg_b.parameters())
+    assert 32_000_000 <= n_tot <= 34_500_000, f"Unexpected Config B param count: {n_tot:,}"
+
+    # 2. DDP find_unused_parameters=False gradient audit across mixed & all-dropped msa_drop + singleton clade
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=43)
+    model = _small_dual(stats_dim=stats.shape[1])
+    model.train()
+
+    for thres, msa_drop_vals in [(0.20, [False, True]), (0.01, [True, True])]:
+        cs = build_clade_structure(pw, clade_thres=thres, auto_ratio=0.0)
+        ct = pack_clade_tensors(cs, device, pairwise=pw)
+        t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
+        raw_t = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1))
+        tgt = raw_t.clone()
+        mask_sel = torch.zeros_like(tgt, dtype=torch.bool)
+        mask_sel[:, 3:6, :] = True
+        tgt[mask_sel] = MASK_ID
+        labels = raw_t[mask_sel]
+        msa_drop = torch.tensor(msa_drop_vals, dtype=torch.bool)
+        evo_drop = torch.tensor([True, False], dtype=torch.bool)
+
+        model.zero_grad(set_to_none=True)
+        main_l, n_l, fels_lrt, seq_aux, evo_aux = model(
+            tgt, tok, t_sp,
+            ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_stats=stats[t_sp], msa_drop_mask=msa_drop, evo_ctx_drop_mask=evo_drop,
+            mask_sel=mask_sel, return_neutral=True, return_fels_lrt=True, return_aux=True,
+            neutral_seq_ids=raw_t, is_identity_clade=bool(ct["is_identity_clade"]),
+        )
+        assert fels_lrt.shape == (2, 24, 2)
+        keep_evo = (~msa_drop)[:, None, None].expand_as(mask_sel)[mask_sel].float()
+        loss = (
+            F.cross_entropy(main_l, labels) + 0.0 * main_l.sum()
+            + 0.35 * (F.cross_entropy(seq_aux, labels) + 0.0 * seq_aux.sum())
+            + 0.25 * ((F.cross_entropy(evo_aux, labels, reduction="none") * keep_evo).sum() / keep_evo.sum().clamp(min=1.0) + 0.0 * evo_aux.sum())
+            + F.cross_entropy(n_l.reshape(-1, VOCAB), raw_t.reshape(-1))
+        )
+        loss.backward()
+        missing = [name for name, p in model.named_parameters() if p.requires_grad and p.grad is None]
+        nonfinite = [name for name, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+        assert not missing, f"DDP unused params at thres={thres}, msa_drop={msa_drop_vals}: {missing}"
+        assert not nonfinite, f"Non-finite grads at thres={thres}: {nonfinite}"
+
+    # 3. Checkpoint save + load_clade_axial roundtrip
+    model.eval()
+    ckpt_dir = tmp_path / "dual_ckpt"
+    ckpt_dir.mkdir()
+    cfg = {
+        "arch": "dual_phylo_axial",
+        "dim": 64, "heads": 4, "seq_layers": 2, "ffn": 128, "tgt_conv_blocks": 1,
+        "d_src": 32, "src_conv_blocks": 1, "clade_row_layers": 1, "pool_heads": 2,
+        "d_evo": 48, "evo_heads": 4, "evo_cross_heads": 4, "evo_layers": 2, "evo_ffn": 96,
+        "stats_dim": stats.shape[1], "neutral_head": True, "neutral_window_comp": True,
+        "fels_logit_residual": True, "fire_mode": "log",
+    }
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg))
+    ckpt_path = ckpt_dir / "model.pt"
+    torch.save(model.state_dict(), ckpt_path)
+    assert is_clade_axial_checkpoint(ckpt_path)
+
+    reloaded, r_cfg = load_clade_axial(ckpt_path, device)
+    assert isinstance(reloaded, DualTowerPhyloAxial)
+    assert r_cfg["arch"] == "dual_phylo_axial"
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
+    tgt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1))
+    with torch.no_grad():
+        o1 = model(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                   in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=stats[t_sp])
+        o2 = reloaded(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                      in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=stats[t_sp])
+    assert torch.equal(o1, o2)

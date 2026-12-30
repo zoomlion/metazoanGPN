@@ -17,7 +17,10 @@ from metazoangpn.models.clade_axial import (
     load_clade_axial,
     pack_clade_tensors,
 )
-from metazoangpn.models.dual_phylo_axial import DualTowerPhyloAxial
+from metazoangpn.models.dual_phylo_axial import (
+    DualTowerPhyloAxial,
+    compute_deadzoned_orthology_fidelity,
+)
 
 
 def _make_synthetic_msa(
@@ -47,7 +50,7 @@ def _make_synthetic_msa(
     return tok, pw, stats
 
 
-def _small_dual(stats_dim: int = 4) -> DualTowerPhyloAxial:
+def _small_dual(stats_dim: int = 4, fusion_mode: str = "bilinear") -> DualTowerPhyloAxial:
     torch.manual_seed(0)
     m = DualTowerPhyloAxial(
         dim=64,
@@ -66,22 +69,24 @@ def _small_dual(stats_dim: int = 4) -> DualTowerPhyloAxial:
         evo_ffn=96,
         stats_dim=stats_dim,
         neutral_head=True,
+        fusion_mode=fusion_mode,
     )
     m.eval()
     return m
 
 
-def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
-    """Mutating target_ids arbitrarily MUST produce exact 0.0 change in logits_evo & alpha_seq."""
+@pytest.mark.parametrize("fusion_mode", ["bilinear", "additive"])
+def test_dual_tower_exact_zero_target_leak_in_evo_tower(fusion_mode: str) -> None:
+    """Mutating target_ids arbitrarily MUST produce exact 0.0 change in h_evo & logits_evo."""
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=7)
     cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
     ct = pack_clade_tensors(cs, device, pairwise=pw)
-    model = _small_dual(stats_dim=stats.shape[1])
-    # Give seq_alpha_proj non-zero weights to verify alpha_seq(h_evo) is also strictly target-independent!
-    with torch.no_grad():
-        model.seq_alpha_proj.weight.normal_(0.0, 0.3)
-        model.seq_alpha_proj.bias.fill_(0.25)
+    model = _small_dual(stats_dim=stats.shape[1], fusion_mode=fusion_mode)
+    if fusion_mode == "additive":
+        with torch.no_grad():
+            model.seq_alpha_proj.weight.normal_(0.0, 0.3)
+            model.seq_alpha_proj.bias.fill_(0.25)
 
     t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
     tgt_wt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1)).clone()
@@ -105,15 +110,15 @@ def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
 
     assert torch.equal(evo_wt, evo_mut), f"Tower 2 leaked target_ids! max diff={(evo_wt - evo_mut).abs().max().item()}"
     assert (seq_wt - seq_mut).abs().max().item() > 1e-2, "Tower 1 should respond strongly to target_ids mutations"
-    # Verify (tot_mut - tot_wt) / (seq_mut - seq_wt) is constant across vocab dim (equals target-free alpha_seq(h_evo)!)
-    h_seq_w, h_evo_w, _, _, _ = model.forward_hidden(
-        tgt_wt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
-        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st,
-    )
-    alpha_ref = 2.0 * torch.sigmoid(model.seq_alpha_proj(model.evo_norm(h_evo_w)))
-    assert torch.allclose(tot_mut - tot_wt, alpha_ref * (seq_mut - seq_wt), atol=1e-5)
+    if fusion_mode == "additive":
+        h_seq_w, h_evo_w, _, _, _, _ = model.forward_hidden(
+            tgt_wt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st,
+        )
+        alpha_ref = 2.0 * torch.sigmoid(model.seq_alpha_proj(model.evo_norm(h_evo_w)))
+        assert torch.allclose(tot_mut - tot_wt, alpha_ref * (seq_mut - seq_wt), atol=1e-5)
 
-    # Also verify exact zero autograd path from logits_evo back to target_embed
+    # Verify exact zero autograd path from logits_evo back to target_embed
     model.zero_grad(set_to_none=True)
     _, _, evo_g = model(
         tgt_wt, tok, t_sp,
@@ -123,6 +128,33 @@ def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
     )
     evo_g.sum().backward()
     assert model.target_embed.weight.grad is None, "logits_evo must have zero autograd path to target_embed"
+
+
+def test_v81_deadzoned_g_hom_zero_single_mutation_derivative_and_divergence_detection() -> None:
+    """Dead-zoned g_hom MUST have exact 0.0 diff under any 1-bp mutation on intact elements,
+    while dropping cleanly on multi-base target-outgroup divergence/misalignment."""
+    b, l, t = 1, 128, 1
+    # Construct intact conserved window: all columns conserved p4=0.95 on base A (id=1), target matches WT
+    tgt_wt = torch.ones((b, l, t), dtype=torch.long)
+    p4 = torch.full((b, l, t, 4), 0.05 / 3.0, dtype=torch.float32)
+    p4[..., 0] = 0.95
+    m_obs = torch.ones((b, l, t, 1), dtype=torch.float32)
+
+    g_wt = compute_deadzoned_orthology_fidelity(tgt_wt, p4, m_obs, target_gap_free=True)
+    assert torch.all(g_wt == 1.0), f"Intact conserved element must saturate g_hom to 1.0, got min={g_wt.min().item()}"
+
+    # Single-base mutation at pos 30 (like CRE mut in TH promoter): g_hom at EVERY pos j != 30 stays exact 1.0!
+    tgt_mut1 = tgt_wt.clone()
+    tgt_mut1[0, 30, 0] = 3  # A -> G
+    g_mut1 = compute_deadzoned_orthology_fidelity(tgt_mut1, p4, m_obs, target_gap_free=True)
+    assert torch.equal(g_wt, g_mut1), f"1-bp mutation leaked through g_hom deadzone! max diff={(g_wt - g_mut1).abs().max()}"
+
+    # Multi-base lineage divergence / misalignment (50% of flanking bases mismatched): g_hom drops cleanly < 0.7!
+    tgt_div = tgt_wt.clone()
+    tgt_div[0, ::2, 0] = 3
+    g_div = compute_deadzoned_orthology_fidelity(tgt_div, p4, m_obs, target_gap_free=True)
+    assert g_div[..., 0].mean().item() < 0.2, f"Expected low g_win on 50% diverged window, got {g_div[...,0].mean().item()}"
+    assert g_div[..., 1].mean().item() < 0.3, f"Expected low g_flk on 50% diverged window, got {g_div[...,1].mean().item()}"
 
 
 def test_dual_tower_zero_outgroup_base_identity_in_seq_tower() -> None:
@@ -334,23 +366,25 @@ def test_dual_tower_source_cache_exact_equivalence_and_n1_mode(
         model.forward_with_source_cache(tgt_mut, torch.full_like(t_sp, 5), cache, target_stats=tgt_st)
 
 
-def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> None:
-    """Verify v8 8L/6L param budget (~34.1M), DDP-safe all-param grads (incl. tower2_drop), and load_clade_axial roundtrip."""
-    # 1. Default v8 8L/6L param budget check
-    full_v8 = DualTowerPhyloAxial(stats_dim=4)
-    n_tot = sum(p.numel() for p in full_v8.parameters())
-    assert 33_000_000 <= n_tot <= 35_500_000, f"Unexpected v8 param count: {n_tot:,}"
+@pytest.mark.parametrize("fusion_mode", ["bilinear", "additive"])
+def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusion_mode: str) -> None:
+    """Verify v8.1 (~34.9M) & legacy v8 (~33.5M) param budgets, DDP-safe all-param grads, and load_clade_axial roundtrip."""
+    # 1. Default param budget check
+    full_m = DualTowerPhyloAxial(stats_dim=4, fusion_mode=fusion_mode)
+    n_tot = sum(p.numel() for p in full_m.parameters())
+    assert 33_000_000 <= n_tot <= 36_000_000, f"Unexpected {fusion_mode} param count: {n_tot:,}"
 
     # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, & all-dropped msa_drop + singleton clade
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=43)
-    model = _small_dual(stats_dim=stats.shape[1])
+    model = _small_dual(stats_dim=stats.shape[1], fusion_mode=fusion_mode)
     model.train()
 
     for thres, msa_drop_vals, t2_drop_vals in [
         (0.20, [False, True], [True, False]),
         (0.01, [True, True], [False, False]),
         (0.20, [False, False], [True, True]),
+        (0.20, [False, False], [False, False]),
     ]:
         cs = build_clade_structure(pw, clade_thres=thres, auto_ratio=0.0)
         ct = pack_clade_tensors(cs, device, pairwise=pw)
@@ -391,10 +425,11 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> N
 
     # 3. Checkpoint save + load_clade_axial roundtrip
     model.eval()
-    ckpt_dir = tmp_path / "dual_ckpt"
+    ckpt_dir = tmp_path / f"dual_ckpt_{fusion_mode}"
     ckpt_dir.mkdir()
     cfg = {
         "arch": "dual_phylo_axial",
+        "fusion_mode": fusion_mode,
         "dim": 64, "heads": 4, "seq_layers": 2, "ffn": 128, "tgt_conv_blocks": 1,
         "d_src": 32, "src_conv_blocks": 1, "clade_row_layers": 1, "pool_heads": 2,
         "d_evo": 48, "evo_heads": 4, "evo_cross_heads": 4, "evo_layers": 2, "evo_ffn": 96,

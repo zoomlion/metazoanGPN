@@ -54,6 +54,7 @@ from metazoangpn.models.clade_axial import (
     apply_ungapped_conv_blocks,
     build_row_key_mask,
     compute_ungapped_perm,
+    hollow_ungapped_flank_sum,
 )
 from metazoangpn.phylo.felsenstein import (
     felsenstein_for_targets,
@@ -289,6 +290,7 @@ def build_outgroup_felsenstein_features(
 
     logL_mix = torch.logsumexp(logL_t, dim=3) - math.log(float(k_rates))  # (B_src, L, T, 4)
     log_p4 = F.log_softmax(logL_mix, dim=-1)
+    p4_fels = torch.exp(log_p4)                                           # (B_src, L, T, 4)
     log_p4_feat = log_p4.clamp(min=-15.0, max=0.0) / 10.0
     log_p4_res = log_p4.clamp(min=-25.0, max=0.0)
     z_fels = log_p4_res - log_p4_res.mean(dim=-1, keepdim=True)           # (B_src, L, T, 4)
@@ -305,6 +307,7 @@ def build_outgroup_felsenstein_features(
 
     if log_p4_feat.shape[0] == 1 and b > 1:
         log_p4_feat = log_p4_feat.expand(b, -1, -1, -1)
+        p4_fels = p4_fels.expand(b, -1, -1, -1)
         rate_post = rate_post.expand(b, -1, -1, -1)
         log_l_tree = log_l_tree.expand(b, -1, -1, -1)
         obs_t = obs_t.expand(b, -1, -1)
@@ -331,6 +334,7 @@ def build_outgroup_felsenstein_features(
     if drop_evo is not None:
         keep_e = (~drop_evo)[:, None, None, None]
         log_p4_feat = torch.where(keep_e, log_p4_feat, torch.full_like(log_p4_feat, -math.log(4.0) / 10.0))
+        p4_fels = torch.where(keep_e, p4_fels, torch.full_like(p4_fels, 0.25))
         rate_post = torch.where(keep_e, rate_post, torch.full_like(rate_post, 1.0 / float(k_rates)))
         log_l_tree = torch.where(keep_e, log_l_tree, torch.zeros_like(log_l_tree))
         z_fels = torch.where(keep_e, z_fels, torch.zeros_like(z_fels))
@@ -338,7 +342,105 @@ def build_outgroup_felsenstein_features(
 
     evo_ctx_13 = torch.cat([log_p4_feat, rate_post, log_l_tree], dim=-1).permute(0, 2, 1, 3).contiguous()
     rate_ctx_9 = torch.cat([rate_post_seq, log_l_tree_seq], dim=-1).permute(0, 2, 1, 3).contiguous()
-    return evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt
+    return evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt, p4_fels
+
+
+@torch.no_grad()
+def compute_deadzoned_orthology_fidelity(
+    target_ids: torch.Tensor,          # (B, L, T)
+    p4_fels: torch.Tensor,             # (B_src or B, L, T, 4) float32 outgroup Felsenstein posterior
+    m_obs: torch.Tensor,               # (B_src or B, L, T, 1) float32 outgroup observation mask
+    *,
+    target_mask_pos: torch.Tensor | None = None,
+    perm_bt: torch.Tensor | None = None,
+    ug_valid_bt: torch.Tensor | None = None,
+    flank_radius: int = 16,
+    target_gap_free: bool = False,
+) -> torch.Tensor:
+    """Compute evolution-normalized, dead-zoned orthology fidelity ``g_hom: (B, L, T, 2)``.
+
+    Uses leave-one-out ``obs / exp`` Felsenstein agreement ratios across the window
+    (``r_win``) and hollow ungapped ``±flank_radius`` (``r_flk``):
+      - ``E[r_win] = E[r_flk] = 1.0`` identically across all tree depths & conservation levels.
+      - Top-clamped dead-zones (``r_win >= 0.92 -> 1.0``, ``r_flk >= 0.90 -> 1.0``) guarantee
+        exact ``0.0`` single-mutation derivative on intact conserved elements (zero Jacobian leak),
+        while cleanly attenuating multi-base lineage loss / misalignment (``r < 0.90``).
+    """
+    b, l, t = target_ids.shape
+    bt = b * t
+    if p4_fels.shape[0] == 1 and b > 1:
+        p4_fels = p4_fels.expand(b, -1, -1, -1)
+    if m_obs.shape[0] == 1 and b > 1:
+        m_obs = m_obs.expand(b, -1, -1, -1)
+
+    m_pos = (target_ids == MASK_ID) if target_mask_pos is None else target_mask_pos.bool()
+    obs_b = m_obs.squeeze(-1) > 0.5
+    valid_b = ((target_ids >= 1) & (target_ids <= 4)) & (~m_pos) & obs_b
+    valid_f = valid_b.to(torch.float32)
+
+    t_oh = F.one_hot(target_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * valid_f.unsqueeze(-1)
+    p4_f = p4_fels.float()
+    obs_sa = (p4_f * t_oh).sum(dim=-1)                        # (B, L, T)
+    exp_sa = (p4_f.pow(2).sum(dim=-1)) * valid_f              # (B, L, T)
+
+    # 1. Leave-one-out window-wide ratio
+    w_obs = obs_sa.sum(dim=1, keepdim=True) - obs_sa
+    w_exp = exp_sa.sum(dim=1, keepdim=True) - exp_sa
+    w_cnt = valid_f.sum(dim=1, keepdim=True) - valid_f
+    w_ratio = torch.where(w_cnt >= 4.0, w_obs / w_exp.clamp(min=1e-4), torch.ones_like(w_obs))
+
+    # 2. Hollow ungapped ±flank_radius ratio
+    if not target_gap_free and (perm_bt is None or ug_valid_bt is None):
+        valid_tgt = target_ids.permute(0, 2, 1).reshape(bt, l) != GAP
+        perm_bt, ug_valid_bt = compute_ungapped_perm(valid_tgt)
+    stacked = torch.stack([obs_sa, exp_sa, valid_f], dim=-1).permute(0, 2, 1, 3).reshape(bt, l, 3)
+    f_sums = hollow_ungapped_flank_sum(stacked, perm_bt, ug_valid_bt, flank_radius=flank_radius).view(b, t, l, 3).permute(0, 2, 1, 3)
+    f_obs, f_exp, f_cnt = f_sums[..., 0], f_sums[..., 1], f_sums[..., 2]
+    f_ratio = torch.where(f_cnt >= 4.0, f_obs / f_exp.clamp(min=1e-4), w_ratio)
+
+    # 3. Dead-zoned ramps (saturate identically to 1.0 at r_win>=0.92, r_flk>=0.90)
+    g_win = ((w_ratio - 0.50) / 0.42).clamp(0.0, 1.0)
+    g_flk = ((f_ratio - 0.40) / 0.50).clamp(0.0, 1.0)
+    # Zero out when outgroup observation is dropped on the whole row (msa_drop / evo_ctx_drop)
+    row_has_obs = (obs_b.any(dim=1, keepdim=True)).to(torch.float32)  # (B, 1, T)
+    return torch.stack([g_win * row_has_obs, g_flk * row_has_obs], dim=-1)  # (B, L, T, 2)
+
+
+class PointwiseBilinearFusion(nn.Module):
+    """Strictly column-local SwiGLU bilinear fusion over ``[h_seq(j), h_evo(j), h_seq(j)*h_evo(j), g_hom(j)]``.
+
+    Learns the exact Bayesian conditional-dependence correction ``Delta_dep(y; S, E)``
+    (eliminating additive double-counting of overlapping stop/splice/neutral constraints)
+    with ZERO post-fusion horizontal attention (zero off-diagonal mismatch propagation).
+    """
+
+    def __init__(self, d_seq: int, d_evo: int, hidden: int | None = None) -> None:
+        super().__init__()
+        self.d_seq = int(d_seq)
+        self.d_evo = int(d_evo)
+        self.seq_to_fuse = nn.Identity() if self.d_seq == self.d_evo else nn.Linear(self.d_seq, self.d_evo)
+        in_dim = 3 * self.d_evo + 2
+        if hidden is None:
+            hidden = max(512, int(round((self.d_evo * 4.0 / 3.0) / 64.0) * 64))
+        self.hidden = int(hidden)
+        self.w_gate_up = nn.Linear(in_dim, 2 * self.hidden)
+        self.w_down = nn.Linear(self.hidden, self.d_evo)
+        nn.init.normal_(self.w_down.weight, std=0.02)
+        nn.init.zeros_(self.w_down.bias)
+        self.out_norm = nn.LayerNorm(self.d_evo)
+        self.head = nn.Linear(self.d_evo, VOCAB)
+
+    def forward(
+        self,
+        hs_n: torch.Tensor,   # (..., d_seq)
+        he_n: torch.Tensor,   # (..., d_evo)
+        g_hom: torch.Tensor,  # (..., 2)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hs_p = self.seq_to_fuse(hs_n)
+        u = torch.cat([hs_p, he_n, hs_p * he_n, g_hom.to(he_n.dtype)], dim=-1)
+        gate, up = self.w_gate_up(u).chunk(2, dim=-1)
+        h_fused = self.out_norm(he_n + self.w_down(F.silu(gate) * up))
+        return self.head(h_fused), h_fused
 
 
 class DualTowerPhyloAxial(nn.Module):
@@ -382,9 +484,12 @@ class DualTowerPhyloAxial(nn.Module):
         row_gate: bool = True,
         value_residual: bool = True,
         diff_cross: bool = True,
+        fusion_mode: str = "bilinear",
     ) -> None:
         super().__init__()
         self.arch = "dual_phylo_axial"
+        assert fusion_mode in ("bilinear", "additive"), f"Unknown fusion_mode={fusion_mode!r}"
+        self.fusion_mode = str(fusion_mode)
         self.dim = int(dim)
         self.heads = int(heads)
         self.seq_layers = int(seq_layers)
@@ -488,12 +593,18 @@ class DualTowerPhyloAxial(nn.Module):
             ]
         )
         self.evo_norm = nn.LayerNorm(self.d_evo)
-        self.head_evo = nn.Linear(self.d_evo, VOCAB)
         self.head_evo_aux = nn.Linear(self.d_evo, VOCAB)
-        # Pure-outgroup fusion gate alpha_seq(h_evo) in (0, 2), init 1.0 (d(alpha_seq)/d(target_ids) == 0)
-        self.seq_alpha_proj = nn.Linear(self.d_evo, 1)
-        nn.init.zeros_(self.seq_alpha_proj.weight)
-        nn.init.zeros_(self.seq_alpha_proj.bias)
+        if self.fusion_mode == "bilinear":
+            self.fusion_head = PointwiseBilinearFusion(self.dim, self.d_evo)
+            self.head_evo = None
+            self.seq_alpha_proj = None
+        else:
+            self.fusion_head = None
+            self.head_evo = nn.Linear(self.d_evo, VOCAB)
+            # Legacy v8 pure-outgroup fusion gate alpha_seq(h_evo) in (0, 2), init 1.0
+            self.seq_alpha_proj = nn.Linear(self.d_evo, 1)
+            nn.init.zeros_(self.seq_alpha_proj.weight)
+            nn.init.zeros_(self.seq_alpha_proj.bias)
 
         if self.fels_logit_residual:
             self.fels_beta_proj = nn.Linear(self.d_evo, 1)
@@ -644,6 +755,8 @@ class DualTowerPhyloAxial(nn.Module):
         *,
         target_stats: torch.Tensor | None = None,
         target_gap_free: bool = False,
+        perm_bt: torch.Tensor | None = None,
+        ug_valid_bt: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Pure target DNA + base-agnostic rate-map syntax tower (ZERO outgroup A/C/G/T bases!)."""
         b, l, t = target_ids.shape
@@ -664,7 +777,8 @@ class DualTowerPhyloAxial(nn.Module):
         else:
             flat_t = tok_btl.reshape(bt, l)
             valid_t = flat_t != GAP
-            perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
+            if perm_bt is None or ug_valid_bt is None:
+                perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
             pos_t = torch.cumsum(valid_t.long(), dim=1)
             cos, sin = self.seq_blocks[0].row_attn.rope.precompute(pos_t)
             row_key_mask = build_row_key_mask(valid_t, legacy_eye_mask=False)
@@ -705,8 +819,9 @@ class DualTowerPhyloAxial(nn.Module):
         aux: bool = False,
         msa_keep_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        logits = self.head_evo_aux(h_evo_norm) if aux else self.head_evo(h_evo_norm)
-        beta_proj = self.fels_beta_aux_proj if aux else self.fels_beta_proj
+        head = self.head_evo_aux if (aux or self.head_evo is None) else self.head_evo
+        logits = head(h_evo_norm)
+        beta_proj = self.fels_beta_aux_proj if (aux or self.head_evo is None) else self.fels_beta_proj
         if beta_proj is not None and z_fels is not None and m_obs is not None:
             beta = F.softplus(beta_proj(h_evo_norm).float())
             delta = (beta * m_obs.float() * z_fels.float()).to(logits.dtype)
@@ -745,7 +860,7 @@ class DualTowerPhyloAxial(nn.Module):
             mask_sp = (clade_id == clade_id[q_sp])
             cached_fels = felsenstein_single_leaf(source_ids, phylo_pack, q_sp, mask_species=mask_sp)
             t_sp = torch.full((source_ids.shape[0], 1), q_sp, dtype=torch.long, device=device)
-            evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt = build_outgroup_felsenstein_features(
+            evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt, p4_fels = build_outgroup_felsenstein_features(
                 None, t_sp, phylo_pack, clade_id=clade_id, cached_fels=cached_fels,
             )
             h_evo = self._run_evo_tower(
@@ -759,6 +874,7 @@ class DualTowerPhyloAxial(nn.Module):
                 "z_fels": z_fels,
                 "m_obs": m_obs,
                 "fels_lrt": fels_lrt,
+                "p4_fels": p4_fels,
                 "has_target_stats": target_stats is not None,
                 "source_ids": source_ids,
                 "clade_id": clade_id,
@@ -811,32 +927,38 @@ class DualTowerPhyloAxial(nn.Module):
         precomputed_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         is_identity_clade: bool = False,
         target_gap_free: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run decoupled Tower 1 (``h_seq``) and Tower 2 (``h_evo``).
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run decoupled Tower 1 (``h_seq``), Tower 2 (``h_evo``), and dead-zoned ``g_hom``.
 
         Compiled as a single graph by ``torch.compile`` during training.
         """
-        del target_mask_pos  # Tower 1 reads target_ids directly; Tower 2 never sees target_ids
-        b = target_ids.shape[0]
+        b, l, t = target_ids.shape
         device = target_ids.device
+
+        # Compute ungapped target permutation once if target contains GAPs
+        perm_bt: torch.Tensor | None = None
+        ug_valid_bt: torch.Tensor | None = None
+        if not target_gap_free:
+            valid_t = target_ids.permute(0, 2, 1).reshape(b * t, l) != GAP
+            perm_bt, ug_valid_bt = compute_ungapped_perm(valid_t)
 
         # Fast path: single-query cached Tower 2 (Jacobian / mutagenesis)
         if source_cache is not None and source_cache.get("h_evo") is not None:
-            # If stats_proj_evo is active and cache was built without target_stats (e.g. legacy caller),
-            # fall through to compute h_evo once with target_stats for exact equivalence.
             can_use_hevo = (self.stats_proj_evo is None) or (target_stats is None) or bool(source_cache.get("has_target_stats", False))
             if can_use_hevo:
-                h_evo = source_cache["h_evo"]          # type: ignore[assignment]
+                h_evo = source_cache["h_evo"]            # type: ignore[assignment]
                 rate_ctx_9 = source_cache["rate_ctx_9"]  # type: ignore[assignment]
-                z_fels = source_cache["z_fels"]        # type: ignore[assignment]
-                m_obs = source_cache["m_obs"]          # type: ignore[assignment]
-                fels_lrt = source_cache["fels_lrt"]    # type: ignore[assignment]
+                z_fels = source_cache["z_fels"]          # type: ignore[assignment]
+                m_obs = source_cache["m_obs"]            # type: ignore[assignment]
+                fels_lrt = source_cache["fels_lrt"]      # type: ignore[assignment]
+                p4_fels = source_cache["p4_fels"]        # type: ignore[assignment]
                 if h_evo.shape[0] == 1 and b > 1:
                     h_evo = h_evo.expand(b, -1, -1, -1)
                     rate_ctx_9 = rate_ctx_9.expand(b, -1, -1, -1)
                     z_fels = z_fels.expand(b, -1, -1, -1)
                     m_obs = m_obs.expand(b, -1, -1, -1)
                     fels_lrt = fels_lrt.expand(b, -1, -1)
+                    p4_fels = p4_fels.expand(b, -1, -1, -1)
                 if msa_drop_mask is not None:
                     keep_m = (~msa_drop_mask.to(device=device, dtype=torch.bool))
                     k_rates = self.fels_n_rates
@@ -846,9 +968,14 @@ class DualTowerPhyloAxial(nn.Module):
                     rate_ctx_9 = torch.cat([r_post, r_len], dim=-1)
                     m_obs = m_obs * keep_r.to(m_obs.dtype)
                 h_seq = self._run_seq_tower(
-                    target_ids, rate_ctx_9, target_stats=target_stats, target_gap_free=target_gap_free,
+                    target_ids, rate_ctx_9, target_stats=target_stats,
+                    target_gap_free=target_gap_free, perm_bt=perm_bt, ug_valid_bt=ug_valid_bt,
                 )
-                return h_seq, h_evo, z_fels, m_obs, fels_lrt
+                g_hom = compute_deadzoned_orthology_fidelity(
+                    target_ids, p4_fels, m_obs, target_mask_pos=target_mask_pos,
+                    perm_bt=perm_bt, ug_valid_bt=ug_valid_bt, target_gap_free=target_gap_free,
+                )
+                return h_seq, h_evo, z_fels, m_obs, fels_lrt, g_hom
 
         assert phylo_pack is not None
         cached_fels = precomputed_fels
@@ -872,14 +999,15 @@ class DualTowerPhyloAxial(nn.Module):
         if src_in.shape[0] == 1 and b > 1:
             src_in = src_in.expand(b, -1, -1)
 
-        evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt = build_outgroup_felsenstein_features(
+        evo_ctx_13, rate_ctx_9, z_fels, m_obs, fels_lrt, p4_fels = build_outgroup_felsenstein_features(
             src_in, target_species, phylo_pack,
             clade_id=clade_id, msa_drop_mask=msa_drop_mask, evo_ctx_drop_mask=evo_ctx_drop_mask,
             cached_fels=cached_fels, b_target=b,
         )
         # Tower 1: pure target DNA + base-agnostic rate map
         h_seq = self._run_seq_tower(
-            target_ids, rate_ctx_9, target_stats=target_stats, target_gap_free=target_gap_free,
+            target_ids, rate_ctx_9, target_stats=target_stats,
+            target_gap_free=target_gap_free, perm_bt=perm_bt, ug_valid_bt=ug_valid_bt,
         )
         # Tower 2: pure outgroup co-evolution (ZERO target_ids)
         h_evo = self._run_evo_tower(
@@ -887,7 +1015,11 @@ class DualTowerPhyloAxial(nn.Module):
             in_clade_min_dist=in_clade_min_dist, target_stats=target_stats,
             msa_drop_mask=msa_drop_mask, dist_scale=dist_scale, is_identity_clade=is_identity_clade,
         )
-        return h_seq, h_evo, z_fels, m_obs, fels_lrt
+        g_hom = compute_deadzoned_orthology_fidelity(
+            target_ids, p4_fels, m_obs, target_mask_pos=target_mask_pos,
+            perm_bt=perm_bt, ug_valid_bt=ug_valid_bt, target_gap_free=target_gap_free,
+        )
+        return h_seq, h_evo, z_fels, m_obs, fels_lrt, g_hom
 
     def forward_with_source_cache(
         self,
@@ -983,7 +1115,7 @@ class DualTowerPhyloAxial(nn.Module):
         is_identity_clade: bool = False,
         target_gap_free: bool = False,
     ) -> torch.Tensor | tuple:
-        h_seq, h_evo, z_fels, m_obs, fels_lrt = self.forward_hidden(
+        h_seq, h_evo, z_fels, m_obs, fels_lrt, g_hom = self.forward_hidden(
             target_ids, source_ids, target_species,
             clade_id, clade_onehot, in_clade_dist, clade_dist,
             in_clade_min_dist=in_clade_min_dist, phylo_pack=phylo_pack,
@@ -995,8 +1127,6 @@ class DualTowerPhyloAxial(nn.Module):
         )
 
         # Build msa_keep (Tower 2 aux & rate_ctx) and evo_active (Tower 2 main fusion) masks.
-        # Under msa_drop (N=1) OR tower2_drop (Tower 1 + rate_ctx only):
-        #   alpha_seq = 1.0 and logits_evo = 0.0 -> main_logits == logits_seq!
         b, l, t, _ = h_seq.shape
         msa_keep_full: torch.Tensor | None = None
         if msa_drop_mask is not None:
@@ -1011,6 +1141,7 @@ class DualTowerPhyloAxial(nn.Module):
             he_n = self.evo_norm(h_evo[mask_sel])
             zf_s = z_fels[mask_sel]
             mo_s = m_obs[mask_sel]
+            gh_s = g_hom[mask_sel]
             mk_s = msa_keep_full[mask_sel] if msa_keep_full is not None else None
             ea_s = evo_active_full[mask_sel] if evo_active_full is not None else None
         elif query_pos is not None:
@@ -1019,6 +1150,7 @@ class DualTowerPhyloAxial(nn.Module):
             he_n = self.evo_norm(h_evo[batch_idx, query_pos, query_target])
             zf_s = z_fels[batch_idx, query_pos, query_target]
             mo_s = m_obs[batch_idx, query_pos, query_target]
+            gh_s = g_hom[batch_idx, query_pos, query_target]
             mk_s = msa_keep_full[batch_idx, query_pos, query_target] if msa_keep_full is not None else None
             ea_s = evo_active_full[batch_idx, query_pos, query_target] if evo_active_full is not None else None
         else:
@@ -1026,22 +1158,38 @@ class DualTowerPhyloAxial(nn.Module):
             he_n = self.evo_norm(h_evo)
             zf_s = z_fels
             mo_s = m_obs
+            gh_s = g_hom
             mk_s = msa_keep_full
             ea_s = evo_active_full
 
         logits_seq = self.head_seq(hs_n)
-        alpha_raw = (2.0 * torch.sigmoid(self.seq_alpha_proj(he_n).float())).to(logits_seq.dtype)
-        if ea_s is not None:
-            # Keep 0.0 * alpha_raw connected so DDP find_unused_parameters=False stays safe even if ea_s is all-False
-            alpha_seq = torch.where(ea_s, alpha_raw, torch.ones_like(alpha_raw)) + 0.0 * alpha_raw
+        if self.fusion_head is not None:
+            # v8.1: Pointwise bilinear SwiGLU fusion (learns exact Bayes Delta_dep with zero post-fusion RowAttn)
+            logits_fused, h_fused = self.fusion_head(hs_n, he_n, gh_s)
+            if self.fels_beta_proj is not None and zf_s is not None and mo_s is not None:
+                beta = F.softplus(self.fels_beta_proj(h_fused).float())
+                delta = (beta * mo_s.float() * zf_s.float()).to(logits_fused.dtype)
+                logits_fused = logits_fused.clone()
+                logits_fused[..., 1:5] = logits_fused[..., 1:5] + delta
+            if ea_s is not None:
+                # Route N=1 / tower2_drop directly to standalone head_seq; keep 0.0* both for DDP safety
+                main_logits = torch.where(ea_s, logits_fused, logits_seq) + 0.0 * logits_fused + 0.0 * logits_seq
+            else:
+                main_logits = logits_fused + (0.0 * logits_seq if self.training else 0.0)
+            if return_tower_logits:
+                logits_evo = self._compute_evo_logits(he_n, zf_s, mo_s, aux=True, msa_keep_mask=ea_s)
+                return main_logits, logits_seq, logits_evo
         else:
-            alpha_seq = alpha_raw
-        logits_evo = self._compute_evo_logits(he_n, zf_s, mo_s, aux=False, msa_keep_mask=ea_s)
-        # Strictly decoupled fusion: d(alpha_seq)/d(target) == 0 and d(logits_evo)/d(target) == 0
-        main_logits = alpha_seq * logits_seq + logits_evo
-
-        if return_tower_logits:
-            return main_logits, logits_seq, logits_evo
+            assert self.seq_alpha_proj is not None
+            alpha_raw = (2.0 * torch.sigmoid(self.seq_alpha_proj(he_n).float())).to(logits_seq.dtype)
+            if ea_s is not None:
+                alpha_seq = torch.where(ea_s, alpha_raw, torch.ones_like(alpha_raw)) + 0.0 * alpha_raw
+            else:
+                alpha_seq = alpha_raw
+            logits_evo = self._compute_evo_logits(he_n, zf_s, mo_s, aux=False, msa_keep_mask=ea_s)
+            main_logits = alpha_seq * logits_seq + logits_evo
+            if return_tower_logits:
+                return main_logits, logits_seq, logits_evo
 
         if return_aux:
             seq_aux = self.head_seq_aux(hs_n)
@@ -1100,6 +1248,7 @@ def load_dual_phylo_axial(ckpt_path: Path, cfg: dict, device: torch.device) -> t
         row_gate=bool(cfg.get("row_gate", True)),
         value_residual=bool(cfg.get("value_residual", True)),
         diff_cross=bool(cfg.get("diff_cross", True)),
+        fusion_mode=str(cfg.get("fusion_mode", "additive")),
     )
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = raw["model"] if isinstance(raw, dict) and "model" in raw else raw

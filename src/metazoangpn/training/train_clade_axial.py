@@ -753,7 +753,9 @@ def main() -> None:
     ap.add_argument("--clade-row-layers", type=int, default=2,
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
-    # Dual-tower v8 hyperparameters (used when --arch dual_phylo_axial)
+    # Dual-tower v8.1 hyperparameters (used when --arch dual_phylo_axial)
+    ap.add_argument("--fusion-mode", choices=("bilinear", "additive"), default="bilinear",
+                    help="v8.1 pointwise bilinear SwiGLU + dead-zoned g_hom (default) vs legacy v8 additive")
     ap.add_argument("--seq-layers", type=int, default=8)
     ap.add_argument("--evo-layers", type=int, default=6)
     ap.add_argument("--d-evo", type=int, default=384)
@@ -762,8 +764,8 @@ def main() -> None:
     ap.add_argument("--evo-ffn", type=int, default=1024)
     ap.add_argument("--seq-aux-weight", type=float, default=0.35)
     ap.add_argument("--evo-aux-weight", type=float, default=0.25)
-    ap.add_argument("--tower2-drop-prob", type=float, default=0.15,
-                    help="v8: prob of dropping logits_evo while keeping rate_ctx_9 so head_seq trains on hiLRT sites")
+    ap.add_argument("--tower2-drop-prob", type=float, default=0.05,
+                    help="v8.1: prob of routing main_logits to head_seq with rate_ctx_9 intact (default 0.05)")
     ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--anti-leak-max-pid", type=float, default=0.95,
                     help="universal empirical exon-identity shield: merge any pair with emp_pid >= this into same clade (0 disables)")
@@ -964,7 +966,7 @@ def main() -> None:
     if args.d_src is None:
         args.d_src = 256 if is_dual else 192
     if args.msa_drop_prob is None:
-        args.msa_drop_prob = 0.15 if is_dual else 0.10
+        args.msa_drop_prob = 0.10
 
     eff_batch = args.batch * args.grad_accum * world
     total_steps = args.steps if args.steps > 0 else max(1, int(round((tot_train_win * args.epochs) / eff_batch)))
@@ -996,6 +998,7 @@ def main() -> None:
             row_gate=True,
             value_residual=True,
             diff_cross=True,
+            fusion_mode=args.fusion_mode,
         ).to(device)
     else:
         model = CladeAxialMSA(
@@ -1025,6 +1028,7 @@ def main() -> None:
             row_gate=True,
             value_residual=True,
             diff_cross=True,
+            fusion_mode=args.fusion_mode,
         ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -1157,6 +1161,7 @@ def main() -> None:
         }
         if is_dual:
             cfg.update({
+                "fusion_mode": args.fusion_mode,
                 "seq_layers": args.seq_layers,
                 "evo_layers": args.evo_layers,
                 "d_evo": args.d_evo,
@@ -1175,7 +1180,7 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         arch_tag = (
-            f"PhyloAxial-v8 seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
+            f"PhyloAxial-v8.1({args.fusion_mode}) seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
             f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}"
             if is_dual else "PhyloAxial"
         )

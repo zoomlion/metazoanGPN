@@ -72,12 +72,16 @@ def _small_dual(stats_dim: int = 4) -> DualTowerPhyloAxial:
 
 
 def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
-    """Mutating target_ids arbitrarily MUST produce exact 0.0 change in logits_evo."""
+    """Mutating target_ids arbitrarily MUST produce exact 0.0 change in logits_evo & alpha_seq."""
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=7)
     cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
     ct = pack_clade_tensors(cs, device, pairwise=pw)
     model = _small_dual(stats_dim=stats.shape[1])
+    # Give seq_alpha_proj non-zero weights to verify alpha_seq(h_evo) is also strictly target-independent!
+    with torch.no_grad():
+        model.seq_alpha_proj.weight.normal_(0.0, 0.3)
+        model.seq_alpha_proj.bias.fill_(0.25)
 
     t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
     tgt_wt = tok.gather(2, t_sp[:, None, :].expand(-1, tok.shape[1], -1)).clone()
@@ -101,7 +105,13 @@ def test_dual_tower_exact_zero_target_leak_in_evo_tower() -> None:
 
     assert torch.equal(evo_wt, evo_mut), f"Tower 2 leaked target_ids! max diff={(evo_wt - evo_mut).abs().max().item()}"
     assert (seq_wt - seq_mut).abs().max().item() > 1e-2, "Tower 1 should respond strongly to target_ids mutations"
-    assert torch.allclose(tot_mut - tot_wt, seq_mut - seq_wt, atol=1e-6), "Additive fusion delta must equal Tower 1 delta"
+    # Verify (tot_mut - tot_wt) / (seq_mut - seq_wt) is constant across vocab dim (equals target-free alpha_seq(h_evo)!)
+    h_seq_w, h_evo_w, _, _, _ = model.forward_hidden(
+        tgt_wt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st,
+    )
+    alpha_ref = 2.0 * torch.sigmoid(model.seq_alpha_proj(model.evo_norm(h_evo_w)))
+    assert torch.allclose(tot_mut - tot_wt, alpha_ref * (seq_mut - seq_wt), atol=1e-5)
 
     # Also verify exact zero autograd path from logits_evo back to target_embed
     model.zero_grad(set_to_none=True)
@@ -325,19 +335,23 @@ def test_dual_tower_source_cache_exact_equivalence_and_n1_mode(
 
 
 def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> None:
-    """Verify Config B param budget (~33.3M), DDP-safe all-param grads, and load_clade_axial roundtrip."""
-    # 1. Config B default param budget check
-    full_cfg_b = DualTowerPhyloAxial(stats_dim=4)
-    n_tot = sum(p.numel() for p in full_cfg_b.parameters())
-    assert 32_000_000 <= n_tot <= 34_500_000, f"Unexpected Config B param count: {n_tot:,}"
+    """Verify v8 8L/6L param budget (~34.1M), DDP-safe all-param grads (incl. tower2_drop), and load_clade_axial roundtrip."""
+    # 1. Default v8 8L/6L param budget check
+    full_v8 = DualTowerPhyloAxial(stats_dim=4)
+    n_tot = sum(p.numel() for p in full_v8.parameters())
+    assert 33_000_000 <= n_tot <= 35_500_000, f"Unexpected v8 param count: {n_tot:,}"
 
-    # 2. DDP find_unused_parameters=False gradient audit across mixed & all-dropped msa_drop + singleton clade
+    # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, & all-dropped msa_drop + singleton clade
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=43)
     model = _small_dual(stats_dim=stats.shape[1])
     model.train()
 
-    for thres, msa_drop_vals in [(0.20, [False, True]), (0.01, [True, True])]:
+    for thres, msa_drop_vals, t2_drop_vals in [
+        (0.20, [False, True], [True, False]),
+        (0.01, [True, True], [False, False]),
+        (0.20, [False, False], [True, True]),
+    ]:
         cs = build_clade_structure(pw, clade_thres=thres, auto_ratio=0.0)
         ct = pack_clade_tensors(cs, device, pairwise=pw)
         t_sp = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
@@ -348,6 +362,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> N
         tgt[mask_sel] = MASK_ID
         labels = raw_t[mask_sel]
         msa_drop = torch.tensor(msa_drop_vals, dtype=torch.bool)
+        t2_drop = torch.tensor(t2_drop_vals, dtype=torch.bool)
         evo_drop = torch.tensor([True, False], dtype=torch.bool)
 
         model.zero_grad(set_to_none=True)
@@ -355,7 +370,8 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> N
             tgt, tok, t_sp,
             ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
             in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
-            target_stats=stats[t_sp], msa_drop_mask=msa_drop, evo_ctx_drop_mask=evo_drop,
+            target_stats=stats[t_sp], msa_drop_mask=msa_drop, tower2_drop_mask=t2_drop,
+            evo_ctx_drop_mask=evo_drop,
             mask_sel=mask_sel, return_neutral=True, return_fels_lrt=True, return_aux=True,
             neutral_seq_ids=raw_t, is_identity_clade=bool(ct["is_identity_clade"]),
         )
@@ -370,7 +386,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path) -> N
         loss.backward()
         missing = [name for name, p in model.named_parameters() if p.requires_grad and p.grad is None]
         nonfinite = [name for name, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
-        assert not missing, f"DDP unused params at thres={thres}, msa_drop={msa_drop_vals}: {missing}"
+        assert not missing, f"DDP unused params at thres={thres}, msa_drop={msa_drop_vals}, t2_drop={t2_drop_vals}: {missing}"
         assert not nonfinite, f"Non-finite grads at thres={thres}: {nonfinite}"
 
     # 3. Checkpoint save + load_clade_axial roundtrip

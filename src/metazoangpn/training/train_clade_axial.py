@@ -736,13 +736,16 @@ def main() -> None:
                     help="repeatable name:window_dir[:weight], e.g. exon:data-root/windows/Amniota50_exon160:0.40")
     ap.add_argument("--phylo", type=Path, required=True, help="dir with pairwise.npy and optional species_stats.npy")
     ap.add_argument("--out", type=Path, required=True)
-    # Core architecture (clade_axial ~34.33M default; dual_phylo_axial Config B ~33.3M)
+    # Core architecture (v7 clade_axial ~34.3M; v8 dual_phylo_axial ~34.1M balanced 8L/6L)
     ap.add_argument("--arch", choices=("clade_axial", "dual_phylo_axial"), default="clade_axial")
-    ap.add_argument("--dim", type=int, default=512)
-    ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--dim", type=int, default=None,
+                    help="target/seq tower width (default: 512 for clade_axial, 384 for dual_phylo_axial)")
+    ap.add_argument("--heads", type=int, default=None,
+                    help="target/seq tower heads (default: 8 for clade_axial, 6 for dual_phylo_axial)")
     ap.add_argument("--cross-heads", type=int, default=None)
     ap.add_argument("--layers", type=int, default=8)
-    ap.add_argument("--ffn", type=int, default=1408)
+    ap.add_argument("--ffn", type=int, default=None,
+                    help="target/seq tower FFN width (default: 1408 for clade_axial, 1024 for dual_phylo_axial)")
     ap.add_argument("--d-src", type=int, default=None,
                     help="outgroup clade width (default: 192 for clade_axial, 256 for dual_phylo_axial)")
     ap.add_argument("--src-conv-blocks", type=int, default=1)
@@ -750,15 +753,17 @@ def main() -> None:
     ap.add_argument("--clade-row-layers", type=int, default=2,
                     help="O(C) ungapped per-clade full-sequence RowAttention blocks for intra-clade co-evolution")
     ap.add_argument("--pool-heads", type=int, default=4)
-    # Dual-tower specific Config B hyperparameters (used when --arch dual_phylo_axial)
-    ap.add_argument("--seq-layers", type=int, default=5)
-    ap.add_argument("--evo-layers", type=int, default=5)
+    # Dual-tower v8 hyperparameters (used when --arch dual_phylo_axial)
+    ap.add_argument("--seq-layers", type=int, default=8)
+    ap.add_argument("--evo-layers", type=int, default=6)
     ap.add_argument("--d-evo", type=int, default=384)
     ap.add_argument("--evo-heads", type=int, default=6)
     ap.add_argument("--evo-cross-heads", type=int, default=None)
     ap.add_argument("--evo-ffn", type=int, default=1024)
     ap.add_argument("--seq-aux-weight", type=float, default=0.35)
     ap.add_argument("--evo-aux-weight", type=float, default=0.25)
+    ap.add_argument("--tower2-drop-prob", type=float, default=0.15,
+                    help="v8: prob of dropping logits_evo while keeping rate_ctx_9 so head_seq trains on hiLRT sites")
     ap.add_argument("--clade-thres", type=float, default=0.05)
     ap.add_argument("--anti-leak-max-pid", type=float, default=0.95,
                     help="universal empirical exon-identity shield: merge any pair with emp_pid >= this into same clade (0 disables)")
@@ -792,7 +797,7 @@ def main() -> None:
     ap.add_argument("--source-drop-prob", type=float, default=0.15)
     ap.add_argument("--source-drop-max-frac", type=float, default=0.35)
     ap.add_argument("--msa-drop-prob", type=float, default=None,
-                    help="N=1 single-sequence dropout prob (default: 0.10 for clade_axial, 0.20 for dual_phylo_axial)")
+                    help="N=1 single-sequence dropout prob (default: 0.10 for clade_axial, 0.15 for dual_phylo_axial)")
     ap.add_argument("--revcomp-prob", type=float, default=0.0)
     # Loss weighting: exact outgroup-only Felsenstein-LRT phyloP_free (0.25x -> 16.0x)
     ap.add_argument("--col-weight", action=argparse.BooleanOptionalAction, default=True)
@@ -950,10 +955,16 @@ def main() -> None:
     ct = ct_list[0]
 
     is_dual = args.arch == "dual_phylo_axial"
+    if args.dim is None:
+        args.dim = 384 if is_dual else 512
+    if args.heads is None:
+        args.heads = 6 if is_dual else 8
+    if args.ffn is None:
+        args.ffn = 1024 if is_dual else 1408
     if args.d_src is None:
         args.d_src = 256 if is_dual else 192
     if args.msa_drop_prob is None:
-        args.msa_drop_prob = 0.20 if is_dual else 0.10
+        args.msa_drop_prob = 0.15 if is_dual else 0.10
 
     eff_batch = args.batch * args.grad_accum * world
     total_steps = args.steps if args.steps > 0 else max(1, int(round((tot_train_win * args.epochs) / eff_batch)))
@@ -1154,6 +1165,7 @@ def main() -> None:
                 "evo_ffn": args.evo_ffn,
                 "seq_aux_weight": float(args.seq_aux_weight),
                 "evo_aux_weight": float(args.evo_aux_weight),
+                "tower2_drop_prob": float(args.tower2_drop_prob),
             })
         else:
             cfg.update({
@@ -1163,8 +1175,8 @@ def main() -> None:
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
         arch_tag = (
-            f"DualPhyloAxial seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
-            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} msa_drop={args.msa_drop_prob}"
+            f"PhyloAxial-v8 seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}+{args.evo_layers}L×{args.d_evo} "
+            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}"
             if is_dual else "PhyloAxial"
         )
         print(
@@ -1248,17 +1260,27 @@ def main() -> None:
                 neutral_flank_radius=args.neutral_flank_radius,
             )
             msa_drop = None
-            if args.msa_drop_prob > 0.0:
+            tower2_drop = None
+            if is_dual and (args.msa_drop_prob > 0.0 or args.tower2_drop_prob > 0.0):
+                # Mutually exclusive modality dropout: [0, p_msa) -> N=1; [p_msa, p_msa+p_t2) -> Tower1+rate_ctx
+                u_drop = torch.rand((tokens.shape[0],), device=device)
+                if args.msa_drop_prob > 0.0:
+                    msa_drop = u_drop < float(args.msa_drop_prob)
+                if args.tower2_drop_prob > 0.0:
+                    tower2_drop = (u_drop >= float(args.msa_drop_prob)) & (
+                        u_drop < float(args.msa_drop_prob) + float(args.tower2_drop_prob)
+                    )
+            elif args.msa_drop_prob > 0.0:
                 # Always pass fixed-shape (B,) bool tensor so torch.compile keeps one static graph
                 msa_drop = torch.rand((tokens.shape[0],), device=device) < float(args.msa_drop_prob)
             evo_ctx_drop = None
-            if args.clade_evo_ctx and args.evo_ctx_drop_prob > 0.0:
+            if (is_dual or args.clade_evo_ctx) and args.evo_ctx_drop_prob > 0.0:
                 evo_ctx_drop = torch.rand((tokens.shape[0],), device=device) < float(args.evo_ctx_drop_prob)
             m = mb["weight"] > 0
             tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
 
             sync_ctx = model.no_sync() if (world > 1 and micro < args.grad_accum - 1) else nullcontext()
-            fwd_kw = {"return_aux": True} if is_dual else {}
+            fwd_kw = {"return_aux": True, "tower2_drop_mask": tower2_drop} if is_dual else {}
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     out = model(

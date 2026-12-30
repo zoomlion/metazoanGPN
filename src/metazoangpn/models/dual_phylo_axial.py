@@ -342,22 +342,23 @@ def build_outgroup_felsenstein_features(
 
 
 class DualTowerPhyloAxial(nn.Module):
-    """Config B Causally Factorized Dual-Tower PhyloAxial (~33.3M params, 1.02x FLOPs).
+    """PhyloAxial v8 Causally Factorized Dual-Tower (~34.1M params, ~1.00x FLOPs).
 
-    Defaults match Config B:
-      - Tower 1 (Seq Syntax): ``seq_layers=5, dim=512, heads=8, ffn=1408`` (~18.0M)
-      - Tower 2 (Outgroup Evo): ``clade_row_layers=2, d_src=256`` + ``evo_layers=5, d_evo=384, evo_heads=6, evo_ffn=1024`` (~15.1M)
-      - NeutralLocalHead: built-in hollow 7-mer neutral head (~0.2M)
+    Defaults (balanced deep dual-tower, all head_dim=64 FlashAttention-2 aligned):
+      - Tower 1 (Seq Syntax): ``seq_layers=8, dim=384, heads=6, ffn=1024`` (~16.4M)
+      - Tower 2 (Outgroup Evo): ``clade_row_layers=2, d_src=256`` + ``evo_layers=6, d_evo=384, evo_heads=6, evo_ffn=1024`` (~17.6M)
+      - Evo-Gated Additive Fusion: ``alpha_seq(h_evo) * logits_seq + logits_evo`` (``d(alpha_seq)/d(target) == 0``)
+      - NeutralLocalHead: built-in hollow 7-mer neutral head (~0.07M)
     """
 
     def __init__(
         self,
         *,
         # Tower 1 (Target DNA + Rate-Map Syntax)
-        dim: int = 512,
-        heads: int = 8,
-        seq_layers: int = 5,
-        ffn: int = 1408,
+        dim: int = 384,
+        heads: int = 6,
+        seq_layers: int = 8,
+        ffn: int = 1024,
         tgt_conv_blocks: int = 1,
         # Tower 2 (Pure Outgroup Co-Evolution)
         d_src: int = 256,
@@ -367,7 +368,7 @@ class DualTowerPhyloAxial(nn.Module):
         d_evo: int = 384,
         evo_heads: int = 6,
         evo_cross_heads: int | None = None,
-        evo_layers: int = 5,
+        evo_layers: int = 6,
         evo_ffn: int = 1024,
         # Shared config
         stats_dim: int = 0,
@@ -489,6 +490,10 @@ class DualTowerPhyloAxial(nn.Module):
         self.evo_norm = nn.LayerNorm(self.d_evo)
         self.head_evo = nn.Linear(self.d_evo, VOCAB)
         self.head_evo_aux = nn.Linear(self.d_evo, VOCAB)
+        # Pure-outgroup fusion gate alpha_seq(h_evo) in (0, 2), init 1.0 (d(alpha_seq)/d(target_ids) == 0)
+        self.seq_alpha_proj = nn.Linear(self.d_evo, 1)
+        nn.init.zeros_(self.seq_alpha_proj.weight)
+        nn.init.zeros_(self.seq_alpha_proj.bias)
 
         if self.fels_logit_residual:
             self.fels_beta_proj = nn.Linear(self.d_evo, 1)
@@ -799,6 +804,7 @@ class DualTowerPhyloAxial(nn.Module):
         target_mask_pos: torch.Tensor | None = None,
         target_stats: torch.Tensor | None = None,
         msa_drop_mask: torch.Tensor | None = None,
+        tower2_drop_mask: torch.Tensor | None = None,
         evo_ctx_drop_mask: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
         source_cache: dict[str, object] | None = None,
@@ -960,6 +966,7 @@ class DualTowerPhyloAxial(nn.Module):
         target_mask_pos: torch.Tensor | None = None,
         target_stats: torch.Tensor | None = None,
         msa_drop_mask: torch.Tensor | None = None,
+        tower2_drop_mask: torch.Tensor | None = None,
         evo_ctx_drop_mask: torch.Tensor | None = None,
         dist_scale: float = DEFAULT_DIST_SCALE,
         mask_sel: torch.Tensor | None = None,
@@ -987,11 +994,17 @@ class DualTowerPhyloAxial(nn.Module):
             is_identity_clade=is_identity_clade, target_gap_free=target_gap_free,
         )
 
-        # Build msa_keep mask aligned with selection so Tower 2 contributes exact 0.0 under msa_drop (N=1)
+        # Build msa_keep (Tower 2 aux & rate_ctx) and evo_active (Tower 2 main fusion) masks.
+        # Under msa_drop (N=1) OR tower2_drop (Tower 1 + rate_ctx only):
+        #   alpha_seq = 1.0 and logits_evo = 0.0 -> main_logits == logits_seq!
         b, l, t, _ = h_seq.shape
         msa_keep_full: torch.Tensor | None = None
         if msa_drop_mask is not None:
             msa_keep_full = (~msa_drop_mask.to(device=h_seq.device, dtype=torch.bool)).view(b, 1, 1, 1).expand(b, l, t, 1)
+        evo_active_full: torch.Tensor | None = msa_keep_full
+        if tower2_drop_mask is not None:
+            t2_keep = (~tower2_drop_mask.to(device=h_seq.device, dtype=torch.bool)).view(b, 1, 1, 1).expand(b, l, t, 1)
+            evo_active_full = t2_keep if evo_active_full is None else (evo_active_full & t2_keep)
 
         if mask_sel is not None:
             hs_n = self.seq_norm(h_seq[mask_sel])
@@ -999,6 +1012,7 @@ class DualTowerPhyloAxial(nn.Module):
             zf_s = z_fels[mask_sel]
             mo_s = m_obs[mask_sel]
             mk_s = msa_keep_full[mask_sel] if msa_keep_full is not None else None
+            ea_s = evo_active_full[mask_sel] if evo_active_full is not None else None
         elif query_pos is not None:
             batch_idx = torch.arange(b, device=h_seq.device)
             hs_n = self.seq_norm(h_seq[batch_idx, query_pos, query_target])
@@ -1006,17 +1020,25 @@ class DualTowerPhyloAxial(nn.Module):
             zf_s = z_fels[batch_idx, query_pos, query_target]
             mo_s = m_obs[batch_idx, query_pos, query_target]
             mk_s = msa_keep_full[batch_idx, query_pos, query_target] if msa_keep_full is not None else None
+            ea_s = evo_active_full[batch_idx, query_pos, query_target] if evo_active_full is not None else None
         else:
             hs_n = self.seq_norm(h_seq)
             he_n = self.evo_norm(h_evo)
             zf_s = z_fels
             mo_s = m_obs
             mk_s = msa_keep_full
+            ea_s = evo_active_full
 
         logits_seq = self.head_seq(hs_n)
-        logits_evo = self._compute_evo_logits(he_n, zf_s, mo_s, aux=False, msa_keep_mask=mk_s)
-        # Strictly additive fusion: d(logits_total)/d(target_ids[i]) == d(logits_seq)/d(target_ids[i])
-        main_logits = logits_seq + logits_evo
+        alpha_raw = (2.0 * torch.sigmoid(self.seq_alpha_proj(he_n).float())).to(logits_seq.dtype)
+        if ea_s is not None:
+            # Keep 0.0 * alpha_raw connected so DDP find_unused_parameters=False stays safe even if ea_s is all-False
+            alpha_seq = torch.where(ea_s, alpha_raw, torch.ones_like(alpha_raw)) + 0.0 * alpha_raw
+        else:
+            alpha_seq = alpha_raw
+        logits_evo = self._compute_evo_logits(he_n, zf_s, mo_s, aux=False, msa_keep_mask=ea_s)
+        # Strictly decoupled fusion: d(alpha_seq)/d(target) == 0 and d(logits_evo)/d(target) == 0
+        main_logits = alpha_seq * logits_seq + logits_evo
 
         if return_tower_logits:
             return main_logits, logits_seq, logits_evo
@@ -1053,10 +1075,10 @@ def load_dual_phylo_axial(ckpt_path: Path, cfg: dict, device: torch.device) -> t
     fels_rates_cfg = cfg.get("fels_rates")
     fels_n_rates = len(fels_rates_cfg) if fels_rates_cfg is not None else len(DEFAULT_FELS_RATES)
     model = DualTowerPhyloAxial(
-        dim=int(cfg.get("dim", 512)),
-        heads=int(cfg.get("heads", 8)),
-        seq_layers=int(cfg.get("seq_layers", 5)),
-        ffn=int(cfg.get("ffn", 1408)),
+        dim=int(cfg.get("dim", 384)),
+        heads=int(cfg.get("heads", 6)),
+        seq_layers=int(cfg.get("seq_layers", 8)),
+        ffn=int(cfg.get("ffn", 1024)),
         tgt_conv_blocks=int(cfg.get("tgt_conv_blocks", 1)),
         d_src=int(cfg.get("d_src", 256)),
         src_conv_blocks=int(cfg.get("src_conv_blocks", 1)),
@@ -1065,7 +1087,7 @@ def load_dual_phylo_axial(ckpt_path: Path, cfg: dict, device: torch.device) -> t
         d_evo=int(cfg.get("d_evo", 384)),
         evo_heads=int(cfg.get("evo_heads", 6)),
         evo_cross_heads=cfg.get("evo_cross_heads"),
-        evo_layers=int(cfg.get("evo_layers", 5)),
+        evo_layers=int(cfg.get("evo_layers", 6)),
         evo_ffn=int(cfg.get("evo_ffn", 1024)),
         stats_dim=int(cfg.get("stats_dim", 0)),
         stats_dropout=0.0,

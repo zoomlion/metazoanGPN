@@ -1074,7 +1074,7 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     # Forward logits of msa_drop row 0 MUST stay 100% blind to outgroup source_ids
     assert float((lg_d1[0] - lg_d2[0]).abs().max()) == 0.0
 
-    # Weight curve sanity: canonical default linear16 (0.25x neutral -> 1.0x flank -> 16.0x p99)
+    # Weight curve sanity: canonical 0.25x neutral -> 1.0x flank -> 16.0x p99
     syn = torch.zeros((2, 32, 1), dtype=torch.float32)
     syn[:, 16, 0] = 30.0  # equals lrt_scale=30.0 (top-1% p99)
     syn[:, 4, 0] = 0.5    # shallow noise below gate -> stays 1.0x core
@@ -1085,214 +1085,42 @@ def test_fels_lrt_zero_leak_and_weight_curve():
     assert float(w_leg[0, 4, 0]) < 0.5
     assert torch.allclose(w_leg[1], torch.ones_like(w_leg[1]))
 
-    # Ablation log1p5 mode remains exact (0.50x -> 1.0x -> 5.0x)
-    w = compute_fels_lrt_weights(syn, lrt_scale=30.0, mode="log1p5", drop_mask=torch.tensor([False, True]))
-    assert np.isclose(float(w[0, 0, 0]), 0.50, atol=1e-5)    # distant neutral
-    assert np.isclose(float(w[0, 14, 0]), 1.0, atol=1e-5)    # ±2 bp flank next to core
-    assert np.isclose(float(w[0, 16, 0]), 5.0, atol=1e-5)    # p99 -> 5.0x core
-    assert float(w[0, 4, 0]) < 0.7                           # shallow LRT=0.5 noise suppressed!
-    assert torch.allclose(w[1], torch.ones_like(w[1]))       # explicit drop_mask still supported
-
-    # Shallow tree (p99=2.0): conserved core STILL reaches 5.0x in log1p5 (never collapses!)
+    # Shallow tree (p99=2.0): conserved core STILL reaches 16.0x (never collapses!)
     syn_sh = torch.zeros((1, 16, 1), dtype=torch.float32)
     syn_sh[0, 8, 0] = 2.0
-    w_sh = compute_fels_lrt_weights(syn_sh, lrt_scale=2.0, mode="log1p5")
-    assert np.isclose(float(w_sh[0, 8, 0]), 5.0, atol=1e-5)
-    assert np.isclose(float(w_sh[0, 0, 0]), 0.50, atol=1e-5)
+    w_sh = compute_fels_lrt_weights(syn_sh, lrt_scale=2.0)
+    assert np.isclose(float(w_sh[0, 8, 0]), 16.0, atol=1e-5)
+    assert np.isclose(float(w_sh[0, 0, 0]), 0.25, atol=1e-5)
 
 
-def test_build_clade_structures_by_ratios_scale_invariant():
-    """Ratio-based UPGMA partitioning yields multi-species clades on BOTH shallow and deep trees."""
-    from metazoangpn.models.clade_axial import build_clade_structures_by_ratios
+def test_build_clade_structures_auto_phys_equal_weight_and_bounded():
+    """Unified auto_phys produces strictly equal-weight 90%->50% clade cuts bounded by [0.05, 0.40]."""
+    from metazoangpn.models.clade_axial import build_clade_structures_auto_phys
 
     rng = np.random.default_rng(19)
     pts = np.sort(rng.uniform(0.0, 1.0, size=(50, 1)), axis=0)
     base_pw = np.abs(pts - pts.T).astype(np.float32)
 
-    for scale in (0.10, 1.0, 10.0):  # shallow primate, Amniota-like, ultra-deep nematode
-        pw = base_pw * scale
-        cs_list = build_clade_structures_by_ratios(pw, ratios=(0.90, 0.80, 0.68, 0.50), min_thres=0.0, min_clades=4)
-        cnts = [c.n_clades for c in cs_list]
-        assert len(cnts) == 4, f"scale={scale}: got {cnts}"
-        assert cnts[0] == 45
-        assert cnts[-1] <= 30
-        assert cnts == sorted(cnts, reverse=True)
-        # Physical distance matrix untouched: max clade_dist still scales linearly with tree depth
-        assert cs_list[-1].clade_dist.max() > 0.4 * scale
+    # Mid-depth tree (Amniota/Fabaceae-like): full 45 -> 25 with strictly equal 0.25 weights
+    pw_mid = base_pw * 1.5
+    cs_mid, w_mid = build_clade_structures_auto_phys(pw_mid, min_thres=0.05, max_thres=0.40, n_levels=4, return_weights=True)
+    cnts = [c.n_clades for c in cs_mid]
+    assert len(cnts) == 4 and cnts[0] <= 45 and cnts[-1] <= 30
+    assert all(np.isclose(w, 0.25) for w in w_mid)
+    assert all(0.05 <= c.eff_thres <= 0.40 + 1e-6 for c in cs_mid)
 
-    # Verify min_thres=0.05 floor prevents twin-species copy leak on shallow trees
-    pw_twin = base_pw * 0.5
+    # Ultra-deep tree: never exceeds max_thres=0.40 and stays equal-weight
+    pw_deep = base_pw * 5.0
+    cs_deep, w_deep = build_clade_structures_auto_phys(pw_deep, min_thres=0.05, max_thres=0.40, n_levels=4, return_weights=True)
+    assert all(c.eff_thres <= 0.40 + 1e-6 for c in cs_deep)
+    assert all(np.isclose(w, 1.0 / len(w_deep)) for w in w_deep)
+
+    # Twin species (d=0.01 < 0.05) MUST be merged in every level
+    pw_twin = base_pw * 0.8
     pw_twin[0, 1] = pw_twin[1, 0] = 0.01
-    cs_floor = build_clade_structures_by_ratios(pw_twin, ratios=(1.0, 0.90, 0.80), min_thres=0.05, min_clades=4)
-    for c_i in cs_floor:
-        assert c_i.eff_thres >= 0.05
+    cs_tw, _ = build_clade_structures_auto_phys(pw_twin, min_thres=0.05, max_thres=0.40, n_levels=4, return_weights=True)
+    for c_i in cs_tw:
         assert c_i.clade_id[0] == c_i.clade_id[1]
-
-
-def test_v8_evo_v5_removes_log_p4_and_full_col_blackout_zero_leak():
-    """v8 invariants: evo_ctx_version=5 has K+3=11 dims (no log_p4_feat); blacked-out cols
-    have EXACT 0.0 forward leak into [s:e] and flanking s-1 / e while preserving fels_lrt/p_slow."""
-    from metazoangpn.models.clade_axial import (
-        CladeAxialMSA,
-        build_clade_structure,
-        build_felsenstein_evo_ctx,
-        pack_clade_tensors,
-    )
-    from metazoangpn.training.train_clade_axial import make_clade_mlm_batch
-
-    torch.manual_seed(7)
-    n, l, b = 6, 40, 2
-    pw = np.array([
-        [0.0, 0.02, 0.30, 0.31, 0.55, 0.56],
-        [0.02, 0.0, 0.30, 0.31, 0.55, 0.56],
-        [0.30, 0.30, 0.0, 0.03, 0.50, 0.51],
-        [0.31, 0.31, 0.03, 0.0, 0.50, 0.51],
-        [0.55, 0.55, 0.50, 0.50, 0.0, 0.04],
-        [0.56, 0.56, 0.51, 0.51, 0.04, 0.0],
-    ], dtype=np.float32)
-    cs = build_clade_structure(pw, clade_thres=0.05, auto_ratio=0.0)
-    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
-    model = CladeAxialMSA(
-        dim=32, heads=4, layers=2, ffn=64, d_src=16, src_conv_blocks=1, tgt_conv_blocks=1,
-        clade_row_layers=1, pool_heads=2, stats_dim=0, clade_evo_ctx=True,
-        evo_ctx_version=5, fels_n_rates=8, fels_logit_residual=True, neutral_head=True, pslow_aux=True,
-    ).eval()
-    assert model.evo_ctx_proj[0].in_features == 11  # 8 rates + L_tree + self_agree + flank_agree (NO log_p4!)
-
-    tokens1 = torch.randint(1, 5, (b, l, n), dtype=torch.long)
-    tokens2 = tokens1.clone()
-    # Mutate EVERY species inside blackout window [14:26]
-    tokens2[:, 14:26, :] = ((tokens1[:, 14:26, :] % 4) + 1)
-    fcm = torch.zeros((b, l), dtype=torch.bool)
-    fcm[:, 14:26] = True
-    src_gap = tokens1.masked_fill(fcm[:, :, None], 0)
-    tgt_sp = torch.tensor([[0, 2], [0, 4]], dtype=torch.long)
-    tgt_ids = tokens1.gather(2, tgt_sp[:, None, :].expand(b, l, 2))
-    m_pos = torch.zeros_like(tgt_ids, dtype=torch.bool)
-    m_pos[:, 14:26, :] = True
-    tgt_ids = tgt_ids.masked_fill(m_pos, 5)
-
-    ctx1, z1, mo1, lrt1, ps1, ob1 = build_felsenstein_evo_ctx(
-        tgt_ids, tokens1, tgt_sp, ct["phylo_pack"],
-        target_mask_pos=m_pos, clade_id=ct["clade_id"], return_residual=True,
-        version=5, full_col_mask=fcm, return_pslow=True,
-    )
-    ctx2, z2, mo2, lrt2, ps2, ob2 = build_felsenstein_evo_ctx(
-        tgt_ids, tokens2, tgt_sp, ct["phylo_pack"],
-        target_mask_pos=m_pos, clade_id=ct["clade_id"], return_residual=True,
-        version=5, full_col_mask=fcm, return_pslow=True,
-    )
-    assert ctx1.shape[-1] == 11
-    # Zero leak everywhere in evo_ctx, z_fels, m_obs (including blackout [14:26] and neighbors 13 & 26!)
-    assert float((ctx1 - ctx2).abs().max()) == 0.0
-    assert float((z1 - z2).abs().max()) == 0.0
-    assert float((mo1 - mo2).abs().max()) == 0.0
-    assert float(mo1[:, 14:26, :, :].abs().max()) == 0.0
-    assert float(z1[:, 14:26, :, :].abs().max()) == 0.0
-    # Unmasked ground-truth fels_lrt / p_slow_true remain populated inside [14:26] for loss/aux only
-    assert ob1[:, 14:26, :].any()
-    assert float(ps1[:, 14:26, :].max()) > 0.0
-
-    # End-to-end model invariance under all-species mutations inside [14:26]
-    lg1 = model(
-        tgt_ids, src_gap, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
-        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
-        target_mask_pos=m_pos, full_col_mask=fcm, fels_source_ids=tokens1,
-    )
-    lg2 = model(
-        tgt_ids, src_gap, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
-        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
-        target_mask_pos=m_pos, full_col_mask=fcm, fels_source_ids=tokens2,
-    )
-    assert float((lg1 - lg2).abs().max()) == 0.0
-
-    # Verify make_clade_mlm_batch sets source_ids==GAP and masks all targets across blackout spans
-    mb = make_clade_mlm_batch(
-        tokens1, ct["clade_id"], ct["clade_onehot"], num_targets=2,
-        mlm_prob=0.0, span_prob=0.0, keep_unmasked_prob=0.0,
-        full_col_blackout_prob=1.0, blackout_min=8, blackout_max=12,
-    )
-    assert mb["full_col_mask"].any(dim=1).all()
-    for row in range(b):
-        cols = mb["full_col_mask"][row]
-        cnt = int(cols.sum().item())
-        assert 8 <= cnt <= 12
-        assert (mb["source_ids"][row, cols, :] == 0).all()
-        assert mb["target_mask_pos"][row, cols, :].all()
-        assert (mb["fels_source_ids"][row, cols, :] > 0).all()
-
-
-def test_v8_neutral_prior_decouple_and_fels_res_drop_and_pslow_aux():
-    """Verify 0 center leak & 0 gradient into neutral_head under _add_neutral_prior,
-    exact beta=0 match under fels_res_drop_mask, and pslow_aux output shape."""
-    from metazoangpn.models.clade_axial import CladeAxialMSA, build_clade_structure, pack_clade_tensors
-    from metazoangpn.training.train_clade_axial import _add_neutral_prior
-
-    torch.manual_seed(11)
-    n, l, b = 4, 24, 2
-    pw = np.array([
-        [0.0, 0.02, 0.35, 0.36],
-        [0.02, 0.0, 0.35, 0.36],
-        [0.35, 0.35, 0.0, 0.03],
-        [0.36, 0.36, 0.03, 0.0],
-    ], dtype=np.float32)
-    cs = build_clade_structure(pw, clade_thres=0.05, auto_ratio=0.0)
-    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
-    model = CladeAxialMSA(
-        dim=32, heads=4, layers=2, ffn=64, d_src=16, src_conv_blocks=1, tgt_conv_blocks=1,
-        clade_row_layers=1, pool_heads=2, stats_dim=0, clade_evo_ctx=True,
-        evo_ctx_version=5, fels_n_rates=8, fels_logit_residual=True, neutral_head=True, pslow_aux=True,
-    ).eval()
-
-    # 1. Exact zero center sensitivity (d neutral_logits[i] / d raw_targets[i] == 0)
-    raw = torch.randint(1, 5, (b, l, 2), dtype=torch.long)
-    nl_ref = model.forward_neutral(raw)
-    for alt_b in (1, 2, 3, 4):
-        raw_mod = raw.clone()
-        raw_mod[:, 12, 0] = alt_b
-        nl_mod = model.forward_neutral(raw_mod)
-        assert float((nl_ref[:, 12, 0, :] - nl_mod[:, 12, 0, :]).abs().max()) == 0.0
-
-    # 2. _add_neutral_prior: stop_grad, zero GAP/MASK shift, exact Bayesian LLR addition
-    sel_logits = torch.randn((8, 6), requires_grad=True)
-    n_out = model.forward_neutral(raw)[:, :4, 0, :].reshape(8, 6)
-    combined = _add_neutral_prior(sel_logits, n_out, scale=1.0)
-    combined.sum().backward()
-    assert all(p.grad is None for p in model.neutral_head.parameters())
-    assert float((combined[:, 0] - sel_logits[:, 0]).abs().max()) == 0.0
-    assert float((combined[:, 5] - sel_logits[:, 5]).abs().max()) == 0.0
-    n_lp = torch.log_softmax(n_out[:, 1:5].detach(), dim=-1)
-    assert torch.allclose(
-        combined[:, 2] - combined[:, 1],
-        (sel_logits[:, 2] - sel_logits[:, 1]) + (n_lp[:, 1] - n_lp[:, 0]),
-        atol=1e-5,
-    )
-
-    # 3. fels_res_drop_mask matches exact h_ONLY (beta=0) and pslow_aux returns (N_m, 2)
-    tokens = torch.randint(1, 5, (b, l, n), dtype=torch.long)
-    tgt_sp = torch.tensor([[0, 2], [0, 2]], dtype=torch.long)
-    tgt_ids = tokens.gather(2, tgt_sp[:, None, :].expand(b, l, 2)).clone()
-    m_sel = torch.zeros_like(tgt_ids, dtype=torch.bool)
-    m_sel[:, 10:14, 0] = True
-    tgt_ids[m_sel] = 5
-    drop_all = torch.ones((b,), dtype=torch.bool)
-
-    lg_drop, lrt_d, aux_d = model(
-        tgt_ids, tokens, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
-        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
-        target_mask_pos=m_sel, mask_sel=m_sel, fels_res_drop_mask=drop_all,
-        return_neutral=False, return_fels_lrt=True, return_pslow_aux=True,
-    )
-    h, _, _, _ = model.forward_hidden(
-        tgt_ids, tokens, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
-        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
-        target_mask_pos=m_sel, return_fels_res=True,
-    )
-    lg_h_only = model.head(model.norm(h[m_sel]))
-    assert torch.allclose(lg_drop, lg_h_only, atol=1e-5)
-    assert lrt_d.shape == (b, l, 2)
-    assert aux_d["pslow_pred"].shape == (int(m_sel.sum().item()), 2)
-    assert float(aux_d["pslow_true"].min()) >= 0.0 and float(aux_d["pslow_true"].max()) <= 1.0
 
 
 def test_verify_species_column_order_catches_anchor_shift(tmp_path: pathlib.Path):

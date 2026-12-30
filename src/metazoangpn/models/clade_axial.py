@@ -222,121 +222,76 @@ def upgma_merge_heights(pairwise: np.ndarray) -> np.ndarray:
     return heights
 
 
-def build_clade_structures_by_ratios(
-    pairwise: np.ndarray,
-    ratios: tuple[float, ...] = (0.90, 0.80, 0.68, 0.50),
-    *,
-    min_thres: float = 0.0,
-    min_clades: int = 4,
-    max_clade_size: int = 0,
-) -> list[CladeStructure]:
-    """Build scale-invariant UPGMA clade partitions matching target ``C / N`` compression ratios.
-
-    Adapts automatically to ANY tree depth (shallow primates/birds, Amniota50, or ultra-deep
-    invertebrates) while leaving physical branch lengths for FIRE/Felsenstein 100% untouched.
-    When ``min_thres > 0`` (default ``0.05`` in training), clamps every partition threshold to
-    ``max(h_ratio, min_thres)`` so twin sister species (``d < 0.05``, ILS/copy-leak zone) are
-    always grouped and masked together. Deduplicates identical partitions and skips ``< min_clades``.
-    """
-    pw = np.asarray(pairwise, dtype=np.float64)
-    n = int(pw.shape[0])
-    heights = upgma_merge_heights(pw)
-    mt = max(0.0, float(min_thres))
-    out: list[CladeStructure] = []
-    seen: set[tuple[int, ...]] = set()
-    for r in ratios:
-        rf = max(0.0, min(1.0, float(r)))
-        target_k = max(int(min_clades), min(n, int(round(rf * n))))
-        if target_k >= n or heights.size == 0:
-            h_ratio = 0.0
-        else:
-            idx = max(0, min(n - target_k - 1, heights.size - 1))
-            h_ratio = float(heights[idx])
-        h = max(h_ratio, mt)
-        cs = build_clade_structure(pw, clade_thres=h, auto_ratio=0.0, max_clade_size=max_clade_size)
-        if cs.n_clades < min_clades and out:
-            continue
-        key = tuple(int(x) for x in cs.clade_id.tolist())
-        if key in seen and out:
-            continue
-        seen.add(key)
-        out.append(cs)
-    if not out:
-        out.append(build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0))
-    return out
-
-
 def build_clade_structures_auto_phys(
     pairwise: np.ndarray,
     *,
     min_thres: float = 0.05,
-    max_thres: float = 0.28,
-    min_clade_frac: float = 0.30,
-    n_levels: int = 5,
-    first_merge_cap: float = 0.12,
+    max_thres: float = 0.40,
+    n_levels: int = 4,
+    min_clades: int = 4,
+    shield_adj: np.ndarray | None = None,
     max_clade_size: int = 0,
     return_weights: bool = False,
 ) -> list[CladeStructure] | tuple[list[CladeStructure], list[float]]:
-    """Build physically-anchored, log-uniform UPGMA clade partitions across ANY tree shape.
+    """Build uniform equal-weight UPGMA clade partitions bounded by physical distance.
 
-    Avoids both failure modes of pure ratio slicing:
-      1) Deep/sparse trees (Amniota50, Gnatho50, Hymen50, Erebidae26, Araneae25) never get
-         forced up to ``0.30–1.15`` just to satisfy ``0.5 * N`` clusters;
-      2) Shallow trees (Rosaceae31) stay >= ``min_clade_frac * N`` clusters instead of collapsing;
-      3) Lower bound ``min_thres >= 0.05`` keeps twin sister species merged together (no copy-leak)
-         while nudging ``h_low`` to the first merge (when ``<= first_merge_cap``) to avoid
-         ``C == N`` singleton dead-gradient steps in ``VectorizedCladePool``.
+    Combines scale-invariant ratio compression (``90% -> 50%`` of species) with physical
+    safety bounds ``[min_thres, max_thres]`` (default ``[0.05, 0.40]``):
+      - Lower bound ``max(min_thres, h_90pct)`` (plus optional empirical ``shield_adj``)
+        prevents both twin-species copy-leaks and singleton ``C ~= N`` wasted steps.
+      - Upper bound ``min(max_thres, h_50pct)`` keeps ultra-deep trees (Gnathostomata,
+        Hymenoptera) from over-merging past ``0.40`` while giving mid-depth trees
+        (Amniota, Mammalia, Fabaceae, Poaceae, Brassicaceae) full ``90% -> 50%`` depth.
+      - Distinct levels are sampled with **strictly uniform equal weights** (``1 / K``),
+        eliminating shallow-level multiplicity pile-up.
     """
     pw = np.asarray(pairwise, dtype=np.float64)
     n = int(pw.shape[0])
     heights = upgma_merge_heights(pw)
     mt = max(0.0, float(min_thres))
     xt = max(mt, float(max_thres))
-    min_c = max(4, min(n, int(round(float(min_clade_frac) * n))))
+    use_shield = shield_adj is not None and bool(np.asarray(shield_adj, dtype=bool).any())
+
+    def _make(h: float) -> CladeStructure:
+        cs = build_clade_structure(pw, clade_thres=float(h), auto_ratio=0.0, max_clade_size=max_clade_size)
+        if use_shield:
+            cs_s = apply_sister_shield(cs, pw, shield_adj)  # type: ignore[arg-type]
+            if cs_s.n_clades >= 2:
+                return cs_s
+        return cs
 
     if heights.size == 0 or n <= 1:
-        return [build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0, max_clade_size=max_clade_size)]
+        out = [_make(mt)]
+        return (out, [1.0]) if return_weights else out
 
-    if n > min_c:
-        idx_mc = max(0, min(n - min_c - 1, heights.size - 1))
-        h_min_c = float(heights[idx_mc]) - 1e-6
-    else:
-        h_min_c = xt
-    h_cap = min(xt, max(mt, h_min_c))
-
-    h_first = float(heights[0]) + 1e-5
-    h_low = max(mt, h_first) if h_first <= min(float(first_merge_cap), h_cap) else mt
-    h_high = max(h_low, h_cap)
+    cs_min = _make(mt)
+    cs_max = _make(xt)
+    c_hi = max(min(min_clades, cs_min.n_clades), min(cs_min.n_clades, int(round(0.90 * n))))
+    c_lo_floor = int(round(0.50 * min(n, cs_min.n_clades if cs_min.n_clades < int(round(0.70 * n)) else n)))
+    c_lo = max(min(min_clades, cs_max.n_clades), max(cs_max.n_clades, c_lo_floor))
+    if c_lo > c_hi:
+        c_lo = c_hi
 
     k_pts = max(1, int(n_levels))
-    if h_high <= h_low * (1.0 + 1e-6):
-        grid = np.array([h_low], dtype=np.float64)
-    else:
-        grid = np.geomspace(h_low, h_high, num=k_pts)
-
+    target_ks = [int(round(x)) for x in np.linspace(c_hi, c_lo, num=k_pts)]
     out: list[CladeStructure] = []
-    counts: list[int] = []
-    key_to_idx: dict[tuple[int, ...], int] = {}
-    for h in grid:
-        cs = build_clade_structure(pw, clade_thres=float(h), auto_ratio=0.0, max_clade_size=max_clade_size)
+    seen: set[tuple[int, ...]] = set()
+    for tk in target_ks:
+        if tk >= n:
+            h = mt
+        else:
+            idx = max(0, min(n - tk - 1, heights.size - 1))
+            h = max(mt, min(xt, float(heights[idx])))
+        cs = _make(h)
         key = tuple(int(x) for x in cs.clade_id.tolist())
-        if key in key_to_idx:
-            # Preserve log-uniform sampling mass when two grid points hit the same clade_id
-            counts[key_to_idx[key]] += 1
-            continue
-        key_to_idx[key] = len(out)
-        out.append(cs)
-        counts.append(1)
-    if any(x.n_clades < n for x in out):
-        kept = [(x, c) for x, c in zip(out, counts) if x.n_clades < n]
-        out = [x for x, _ in kept]
-        counts = [c for _, c in kept]
+        if key not in seen:
+            seen.add(key)
+            out.append(cs)
     if not out:
-        out = [build_clade_structure(pw, clade_thres=mt, auto_ratio=0.0, max_clade_size=max_clade_size)]
-        counts = [1]
+        out = [cs_min]
     if return_weights:
-        tot = float(sum(counts))
-        return out, [c / tot for c in counts]
+        w = 1.0 / float(len(out))
+        return out, [w] * len(out)
     return out
 
 
@@ -424,21 +379,17 @@ def apply_sister_shield_to_list(
     pairwise: np.ndarray,
     shield_adj: np.ndarray,
 ) -> tuple[list[CladeStructure], np.ndarray]:
-    """Apply ``apply_sister_shield`` to every tier and deduplicate while summing weights."""
+    """Apply ``apply_sister_shield`` to every tier, deduplicate, and return uniform weights."""
+    del probs  # uniform equal weights prevent shallow-level multiplicity pile-up
     out: list[CladeStructure] = []
-    weights: list[float] = []
-    seen: dict[tuple[int, ...], int] = {}
-    for cs_i, p_i in zip(cs_list, probs.tolist()):
+    seen: set[tuple[int, ...]] = set()
+    for cs_i in cs_list:
         cs_s = apply_sister_shield(cs_i, pairwise, shield_adj)
         key = tuple(int(x) for x in cs_s.clade_id.tolist())
-        if key in seen:
-            weights[seen[key]] += float(p_i)
-        else:
-            seen[key] = len(out)
+        if key not in seen:
+            seen.add(key)
             out.append(cs_s)
-            weights.append(float(p_i))
-    w_arr = np.asarray(weights, dtype=np.float64)
-    w_arr /= max(float(w_arr.sum()), 1e-12)
+    w_arr = np.full(len(out), 1.0 / max(len(out), 1), dtype=np.float64)
     return out, w_arr
 
 
@@ -1080,23 +1031,11 @@ def build_felsenstein_evo_ctx(
     target_gap_free: bool = False,
     return_residual: bool = False,
     version: int = 3,
-    full_col_mask: torch.Tensor | None = None,
-    return_pslow: bool = False,
 ) -> torch.Tensor | tuple:
-    """Exact Felsenstein multi-rate evolutionary profile.
-
-    Channels (``K = 8`` default, ``6`` for legacy checkpoints):
-      - ``v3`` (``K+7 = 15``): ``[log_p4_feat(4), rate_post(K), log_l_tree(1), self_agree(1), flank_agree(1)]``.
-      - ``v4`` (``K+10 = 18``): ``v3 + [env_pslow_15, env_pslow_31, env_hicons_31]`` (archived v7.2).
-      - ``v5`` (``K+3 = 11``, v8): ``[rate_post(K), log_l_tree(1), self_agree(1), flank_agree(1)]``
-        — permanently removes ``log_p4_feat(4)`` to eliminate the layer-1 copy-column shortcut.
-
-    When ``full_col_mask`` ``(B, L) bool`` is provided, ground-truth ``fels_lrt`` and ``p_slow_true``
-    are extracted strictly inside ``no_grad`` BEFORE blackout masking (for loss weighting and
-    auxiliary ``DNA -> p_slow`` supervision only), and ALL model-visible quantities (``evo_ctx``,
-    ``z_fels``, ``m_obs``, ``obs_t`` — hence neighbors' ``flank_agree``) are strictly zeroed/uniform
-    at blacked-out columns (mathematically zero forward leak).
+    """Exact Felsenstein multi-rate evolutionary profile (``K + 7 = 15`` dims for ``K = 8``):
+    ``[log_p4_feat(4), rate_post(K), log_l_tree(1), self_agree(1), flank_agree(1)]``.
     """
+    del version  # canonical 15-dim (K+7) Felsenstein profile
     b, l, t = target_ids.shape
     bt = b * t
     device = target_ids.device
@@ -1141,8 +1080,6 @@ def build_felsenstein_evo_ctx(
     rate_post = F.softmax(site_logL_k, dim=-1)                            # (B_src, L, T, K)
     log_l_tree = torch.log1p(len_t.clamp(min=0.0)).unsqueeze(-1)          # (B_src, L, T, 1)
     fels_lrt: torch.Tensor | None = None
-    p_slow_true: torch.Tensor | None = None
-    obs_true: torch.Tensor | None = None
     if return_residual:
         r_neut_idx = int(phylo_pack.get("r_neut_idx", max(k_rates - 2, 0)))
         r_neut_idx = max(0, min(r_neut_idx, k_rates - 1))
@@ -1150,10 +1087,6 @@ def build_felsenstein_evo_ctx(
         fels_lrt = (
             2.0 * (site_logL_k[..., : r_neut_idx + 1].amax(dim=-1) - site_logL_k[..., r_neut_idx])
         ).clamp(min=0.0) * obs_t.to(site_logL_k.dtype)  # (B_src, L, T), exact 0.0 when no outgroup obs
-        if return_pslow:
-            n_slow = max(1, min(k_rates - 1, k_rates - 3))  # <= 0.12 on default 8-rate grid
-            obs_true = obs_t.clone()
-            p_slow_true = (rate_post[..., :n_slow].sum(dim=-1).float() * obs_true.float())
 
     if log_p4_feat.shape[0] == 1 and b > 1:
         log_p4_feat = log_p4_feat.expand(b, -1, -1, -1)
@@ -1165,21 +1098,6 @@ def build_felsenstein_evo_ctx(
             z_fels = z_fels.expand(b, -1, -1, -1)
         if fels_lrt is not None:
             fels_lrt = fels_lrt.expand(b, -1, -1)
-        if p_slow_true is not None:
-            p_slow_true = p_slow_true.expand(b, -1, -1)
-        if obs_true is not None:
-            obs_true = obs_true.expand(b, -1, -1)
-
-    if full_col_mask is not None:
-        keep_col = (~full_col_mask.to(device=device, dtype=torch.bool))[:, :, None]  # (B, L, 1)
-        keep_col4 = keep_col.unsqueeze(-1)
-        log_p4_feat = torch.where(keep_col4, log_p4_feat, torch.full_like(log_p4_feat, -math.log(4.0) / 10.0))
-        p4_fels = torch.where(keep_col4, p4_fels, torch.full_like(p4_fels, 0.25))
-        rate_post = torch.where(keep_col4, rate_post, torch.full_like(rate_post, 1.0 / float(k_rates)))
-        log_l_tree = torch.where(keep_col4, log_l_tree, torch.zeros_like(log_l_tree))
-        if z_fels is not None:
-            z_fels = torch.where(keep_col4, z_fels, torch.zeros_like(z_fels))
-        obs_t = obs_t & keep_col
 
     if drop_b is not None and (cached_fels is not None or return_residual):
         keep = (~drop_b)[:, None, None]
@@ -1190,14 +1108,11 @@ def build_felsenstein_evo_ctx(
         log_l_tree = torch.where(keep4, log_l_tree, torch.zeros_like(log_l_tree))
         if z_fels is not None:
             z_fels = torch.where(keep4, z_fels, torch.zeros_like(z_fels))
-        # On cached_fels (VEP inference), fels_lrt is zeroed under drop_b;
-        # on live training (cached_fels is None and return_residual=True), keep real
-        # outgroup-only fels_lrt for loss weighting (zero leak into forward activations).
         if fels_lrt is not None and cached_fels is not None:
             fels_lrt = torch.where(keep, fels_lrt, torch.zeros_like(fels_lrt))
         obs_t = obs_t & keep
 
-    # 4. Local ungapped target consistency (self_agree + hollow +-10 bp flank_agree)
+    # Local ungapped target consistency (self_agree + hollow +-10 bp flank_agree)
     has_obs_f = obs_t.to(torch.float32).unsqueeze(-1)  # (B, L, T, 1)
     t_unmasked = (((target_ids >= 1) & (target_ids <= 4)) & (~target_mask_pos.bool())).to(torch.float32)
     t_oh = F.one_hot(target_ids.clamp(0, 5), num_classes=6)[..., 1:5].to(torch.float32) * t_unmasked.unsqueeze(-1)
@@ -1209,43 +1124,13 @@ def build_felsenstein_evo_ctx(
     fa_cnt = hollow_ungapped_flank_sum(sa_valid, perm_bt, ug_valid_bt, flank_radius=flank_radius)
     flank_agree = (fa_sum / fa_cnt.clamp(min=1.0)).view(b, t, l, 1).permute(0, 2, 1, 3)
 
-    if version >= 5:
-        # v8: permanently omit log_p4_feat(4) so no layer-1 same-column answer shortcut exists
-        feats = [rate_post, log_l_tree, self_agree, flank_agree]
-    else:
-        feats = [log_p4_feat, rate_post, log_l_tree, self_agree, flank_agree]
-    if version == 4:
-        # Bounded scale-invariant slow-rate posterior p_slow = P(r <= 0.12 | outgroups) in [0, 1]
-        # (rates grid: [0.001, 0.003, 0.01, 0.04, 0.12, 0.35, 1.0, 3.0] -> first <= 0.12 bins).
-        # Strictly zeroed under msa_drop / evo_ctx_drop via has_obs_f (zero forward leak).
-        obs_2d = has_obs_f.squeeze(-1)
-        n_slow = max(1, min(k_rates - 1, k_rates - 3))  # 5 of 8 rates (<= 0.12)
-        p_slow = (rate_post[..., :n_slow].sum(dim=-1).float() * obs_2d)
-        p_hi = ((p_slow >= 0.5).to(torch.float32) * obs_2d)
-        lv_bt = obs_2d.permute(0, 2, 1).reshape(bt, l, 1)
-        ps_bt = (p_slow.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
-        ph_bt = (p_hi.permute(0, 2, 1).reshape(bt, l, 1)) * lv_bt
-        s15 = hollow_ungapped_flank_sum(ps_bt, perm_bt, ug_valid_bt, flank_radius=7)
-        c15 = hollow_ungapped_flank_sum(lv_bt, perm_bt, ug_valid_bt, flank_radius=7)
-        env15 = (s15 / c15.clamp(min=1.0)).view(b, t, l, 1).permute(0, 2, 1, 3)
-        s31 = hollow_ungapped_flank_sum(ps_bt, perm_bt, ug_valid_bt, flank_radius=15)
-        h31 = hollow_ungapped_flank_sum(ph_bt, perm_bt, ug_valid_bt, flank_radius=15)
-        c31 = hollow_ungapped_flank_sum(lv_bt, perm_bt, ug_valid_bt, flank_radius=15)
-        c31_safe = c31.clamp(min=1.0)
-        env31 = (s31 / c31_safe).view(b, t, l, 1).permute(0, 2, 1, 3)
-        hicons31 = (h31 / c31_safe).view(b, t, l, 1).permute(0, 2, 1, 3)
-        feats.extend([env15, env31, hicons31])
-
-    ctx_blt = torch.cat(feats, dim=-1)  # (B, L, T, K+3 [v5] | K+7 [v3] | K+10 [v4])
+    ctx_blt = torch.cat([log_p4_feat, rate_post, log_l_tree, self_agree, flank_agree], dim=-1)  # (B, L, T, K+7)
     ctx_btl = ctx_blt.permute(0, 2, 1, 3).contiguous()
     if return_residual:
         assert z_fels is not None and fels_lrt is not None
         m_obs = has_obs_f
         if drop_b is not None:
             m_obs = m_obs * (~drop_b).to(torch.float32)[:, None, None, None]
-        if return_pslow:
-            assert p_slow_true is not None and obs_true is not None
-            return ctx_btl, z_fels, m_obs, fels_lrt, p_slow_true, obs_true
         return ctx_btl, z_fels, m_obs, fels_lrt
     return ctx_btl
 
@@ -1692,7 +1577,6 @@ class CladeAxialMSA(nn.Module):
         row_gate: bool = True,
         value_residual: bool = True,
         diff_cross: bool = True,
-        pslow_aux: bool = False,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -1722,7 +1606,6 @@ class CladeAxialMSA(nn.Module):
         self.row_gate = bool(row_gate)
         self.value_residual = bool(value_residual)
         self.diff_cross = bool(diff_cross)
-        self.use_pslow_aux = bool(pslow_aux)
 
         self.target_embed = nn.Embedding(VOCAB, dim)
         self.target_local_convs = nn.ModuleList(
@@ -1744,15 +1627,7 @@ class CladeAxialMSA(nn.Module):
                 nn.init.normal_(self.evo_ctx_proj.weight, std=1e-3)
                 nn.init.zeros_(self.evo_ctx_proj.bias)
             else:
-                evo_in = (
-                    (self.fels_n_rates + 3)
-                    if self.evo_ctx_version >= 5
-                    else (
-                        (self.fels_n_rates + 10)
-                        if self.evo_ctx_version == 4
-                        else ((self.fels_n_rates + 7) if self.evo_ctx_version >= 3 else 17)
-                    )
-                )
+                evo_in = (self.fels_n_rates + 7) if self.evo_ctx_version >= 3 else 17
                 self.evo_ctx_proj = nn.Sequential(
                     nn.Linear(evo_in, 64),
                     nn.SiLU(),
@@ -1818,12 +1693,6 @@ class CladeAxialMSA(nn.Module):
             nn.init.constant_(self.fels_beta_proj.bias, -0.2)
         else:
             self.fels_beta_proj = None
-        if self.use_pslow_aux:
-            # Lightweight training-only auxiliary head predicting (raw p_slow, demeaned Δp_slow)
-            # from h_norm on N=1 & full-column blackout positions; dropped at inference.
-            self.pslow_head = nn.Linear(dim, 2)
-        else:
-            self.pslow_head = None
 
     def _encode_clades_and_kv(
         self,
@@ -1944,9 +1813,6 @@ class CladeAxialMSA(nn.Module):
         is_identity_clade: bool = False,
         target_gap_free: bool = False,
         return_fels_res: bool = False,
-        full_col_mask: torch.Tensor | None = None,
-        fels_source_ids: torch.Tensor | None = None,
-        return_pslow_target: bool = False,
     ) -> torch.Tensor | tuple:
         """Return target hidden states ``(B, L, T, D)``."""
         b, l, t = target_ids.shape
@@ -2041,18 +1907,14 @@ class CladeAxialMSA(nn.Module):
         z_fels_out: torch.Tensor | None = None
         m_obs_out: torch.Tensor | None = None
         fels_lrt_out: torch.Tensor | None = None
-        p_slow_out: torch.Tensor | None = None
-        obs_true_out: torch.Tensor | None = None
         if self.evo_ctx_proj is not None:
             if self.evo_ctx_version >= 3:
                 if phylo_pack is None and cached_fels is None:
                     raise ValueError("evo_ctx_version>=3 requires phylo_pack (pass tree_nwk_path or pairwise to pack_clade_tensors)")
-                need_res = bool(return_fels_res or self.fels_logit_residual or return_pslow_target)
-                need_pslow = bool(need_res and return_pslow_target)
-                src_for_fels = fels_source_ids if fels_source_ids is not None else source_ids
+                need_res = bool(return_fels_res or self.fels_logit_residual)
                 evo_out = build_felsenstein_evo_ctx(
                     target_ids,
-                    src_for_fels,
+                    source_ids,
                     target_species,
                     phylo_pack,  # type: ignore[arg-type]
                     target_mask_pos=m_pos,
@@ -2065,12 +1927,8 @@ class CladeAxialMSA(nn.Module):
                     target_gap_free=target_gap_free,
                     return_residual=need_res,
                     version=self.evo_ctx_version,
-                    full_col_mask=full_col_mask,
-                    return_pslow=need_pslow,
                 )
-                if need_pslow:
-                    evo_ctx, z_fels_out, m_obs_out, fels_lrt_out, p_slow_out, obs_true_out = evo_out  # type: ignore[misc]
-                elif need_res:
+                if need_res:
                     evo_ctx, z_fels_out, m_obs_out, fels_lrt_out = evo_out  # type: ignore[misc]
                 else:
                     evo_ctx = evo_out  # type: ignore[assignment]
@@ -2172,8 +2030,6 @@ class CladeAxialMSA(nn.Module):
             )
         h_out = x.permute(0, 2, 1, 3).contiguous()  # (B, L, T, D)
         if return_fels_res:
-            if return_pslow_target:
-                return h_out, z_fels_out, m_obs_out, fels_lrt_out, p_slow_out, obs_true_out
             return h_out, z_fels_out, m_obs_out, fels_lrt_out
         return h_out
 
@@ -2268,13 +2124,8 @@ class CladeAxialMSA(nn.Module):
         precomputed_fels: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         is_identity_clade: bool = False,
         target_gap_free: bool = False,
-        full_col_mask: torch.Tensor | None = None,
-        fels_source_ids: torch.Tensor | None = None,
-        fels_res_drop_mask: torch.Tensor | None = None,
-        return_pslow_aux: bool = False,
     ) -> torch.Tensor | tuple:
-        need_pslow_out = bool(return_pslow_aux and self.pslow_head is not None)
-        need_fels_out = bool(self.fels_logit_residual or return_fels_lrt or need_pslow_out)
+        need_fels_out = bool(self.fels_logit_residual or return_fels_lrt)
         fh_out = self.forward_hidden(
             target_ids,
             source_ids,
@@ -2295,23 +2146,12 @@ class CladeAxialMSA(nn.Module):
             is_identity_clade=is_identity_clade,
             target_gap_free=target_gap_free,
             return_fels_res=need_fels_out,
-            full_col_mask=full_col_mask,
-            fels_source_ids=fels_source_ids,
-            return_pslow_target=need_pslow_out,
         )
-        p_slow_true: torch.Tensor | None = None
-        obs_true: torch.Tensor | None = None
-        if need_pslow_out:
-            h, z_fels, m_obs, fels_lrt, p_slow_true, obs_true = fh_out  # type: ignore[misc]
-        elif need_fels_out:
+        if need_fels_out:
             h, z_fels, m_obs, fels_lrt = fh_out  # type: ignore[misc]
         else:
             h = fh_out  # type: ignore[assignment]
             z_fels, m_obs, fels_lrt = None, None, None
-
-        if fels_res_drop_mask is not None and m_obs is not None:
-            keep_r = (~fels_res_drop_mask.to(device=m_obs.device, dtype=torch.bool)).to(m_obs.dtype)[:, None, None, None]
-            m_obs = m_obs * keep_r
 
         if mask_sel is not None:
             h_norm = self.norm(h[mask_sel])
@@ -2337,18 +2177,7 @@ class CladeAxialMSA(nn.Module):
             main_logits = main_logits.clone()
             main_logits[..., 1:5] = main_logits[..., 1:5] + delta
 
-        aux_dict: dict[str, torch.Tensor | None] | None = None
-        if need_pslow_out and self.pslow_head is not None:
-            pslow_pred = self.pslow_head(h_norm)
-            aux_dict = {
-                "pslow_pred": pslow_pred,
-                "pslow_true": p_slow_true,
-                "pslow_obs": obs_true,
-            }
-
         if not return_neutral:
-            if need_pslow_out:
-                return (main_logits, fels_lrt, aux_dict) if return_fels_lrt else (main_logits, aux_dict)
             return (main_logits, fels_lrt) if return_fels_lrt else main_logits
         if self.neutral_head is None:
             n_logits = None
@@ -2362,8 +2191,6 @@ class CladeAxialMSA(nn.Module):
                 query_target=query_target,
                 target_gap_free=target_gap_free,
             )
-        if need_pslow_out:
-            return (main_logits, n_logits, fels_lrt, aux_dict) if return_fels_lrt else (main_logits, n_logits, aux_dict)
         return (main_logits, n_logits, fels_lrt) if return_fels_lrt else (main_logits, n_logits)
 
 
@@ -2414,7 +2241,6 @@ def load_clade_axial(
         row_gate=bool(cfg.get("row_gate", True)),
         value_residual=bool(cfg.get("value_residual", True)),
         diff_cross=bool(cfg.get("diff_cross", True)),
-        pslow_aux=bool(cfg.get("pslow_aux", False)),
     )
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = raw["model"] if isinstance(raw, dict) and "model" in raw else raw

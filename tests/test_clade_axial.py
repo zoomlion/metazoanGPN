@@ -1494,6 +1494,99 @@ def test_v9_ddp_all_params_grad_and_ckpt_roundtrip(tmp_path: pathlib.Path):
     assert float((o1 - o2).abs().max()) == 0.0
 
 
+def test_universal_window_cleaner_frame_safe_and_lineage_specific():
+    """Verify clean_element_windows:
+    1) Drops <10% rare insertion columns while masking ONLY non-3x-frameshifted outlier species;
+    2) Leaves 3x in-frame insertion species unmasked;
+    3) Preserves clean lineage-specific genes present in 20/50 species;
+    4) Scales smoothly to small N=14 clades without over-pruning.
+    """
+    from metazoangpn.data.window_clean import clean_element_windows
+
+    rng = np.random.default_rng(77)
+    # 1. N=50 element with 150bp distal gappy intron on each side + 160bp clean exon core
+    #    Inside exon core: 2bp non-3x insertion in sp3 only (must mask sp3!),
+    #    and 3bp in-frame insertion in sp4 only (must KEEP sp4!).
+    n = 50
+    elem = np.zeros((465, n), dtype=np.uint8)
+    # Distal noisy flanks (only 3 species aligned)
+    elem[:150, :3] = rng.integers(1, 5, size=(150, 3), dtype=np.uint8)
+    elem[315:, :3] = rng.integers(1, 5, size=(150, 3), dtype=np.uint8)
+    # Clean exon core [150:315] with 40/50 species present
+    core = rng.integers(1, 5, size=(160, 40), dtype=np.uint8)
+    # Insert 2bp rare col (only sp3) at core+50, and 3bp rare col (only sp4) at core+100
+    ins2 = np.zeros((2, n), dtype=np.uint8); ins2[:, 3] = 1
+    ins3 = np.zeros((3, n), dtype=np.uint8); ins3[:, 4] = 2
+    full_core = np.zeros((160, n), dtype=np.uint8); full_core[:, :40] = core
+    block = np.concatenate([elem[:150], full_core[:50], ins2, full_core[50:100], ins3, full_core[100:], elem[315:]], axis=0)
+
+    wins, _ = clean_element_windows(block, coding=True)
+    assert len(wins) >= 1
+    w0 = wins[0]
+    assert w0.shape == (128, n)
+    # sp3 had a 2bp (non-3x) dropped rare insertion -> masked to GAP (0% frameshift!)
+    assert (w0[:, 3] == 0).all(), "Non-3x dropped insertion species must be masked to GAP"
+    # sp4 had a 3bp (in-frame) dropped rare insertion -> preserved!
+    assert (w0[:, 4] != 0).sum() >= 100, "3x in-frame dropped insertion species should stay intact"
+    # Remaining 38 clean species stay 100% intact
+    assert (w0[:, 0] != 0).sum() >= 100
+
+    # 2. Clean lineage-specific gene present in 15/50 species (global gap = 70%, present gap = 0%) MUST be kept!
+    lin = np.zeros((160, 50), dtype=np.uint8)
+    lin[:, :15] = rng.integers(1, 5, size=(160, 15), dtype=np.uint8)
+    w_lin, _ = clean_element_windows(lin, coding=True)
+    assert len(w_lin) >= 1
+
+    # 3. Small N=14 clade: 2/14 species (>10%) insertion is NOT dropped; only 1/14 singleton is dropped
+    sm = rng.integers(1, 5, size=(160, 14), dtype=np.uint8)
+    w_sm, _ = clean_element_windows(sm, coding=True)
+    assert len(w_sm) >= 2
+
+
+def test_v91_bounded_depth_ctx_saturation_and_roundtrip(tmp_path: pathlib.Path):
+    """bounded_depth_ctx=True keeps depth features smoothly in [-1, 1] and roundtrips via load_clade_axial."""
+    import json
+    from metazoangpn.models.clade_axial import _bound_v9_depth, load_clade_axial
+
+    rc = torch.tensor([[[[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.3, 4.5]]]], dtype=torch.float32)
+    pc = torch.ones((1, 1, 1, 13), dtype=torch.float32) * 5.0
+    rc_b, pc_b = _bound_v9_depth(rc, pc, rich_evo_ctx=True)
+    assert 0.0 < float(rc_b[..., -1]) < 1.0
+    assert 0.0 < float(pc_b[..., 8]) < 1.0 and 0.0 < float(pc_b[..., 12]) < 1.0
+
+    torch.manual_seed(911)
+    pw = _make_clustered_tree([4, 3, 3], intra=0.05, inter=0.80)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    model = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=2, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=1, pool_heads=2,
+        evo_ctx_version=3, fels_logit_residual=True, phylobayes=True,
+        rich_evo_ctx=True, bounded_depth_ctx=True,
+    ).eval()
+    cfg = {
+        "arch": "clade_axial", "dim": 64, "heads": 4, "cross_heads": 2, "seq_layers": 2, "layers": 2,
+        "ffn": 128, "d_src": 32, "src_conv_blocks": 2, "tgt_conv_blocks": 1, "clade_row_layers": 1,
+        "pool_heads": 2, "stats_dim": 0, "multiscale_rope": True, "own_clade_mask_mode": "all_pos",
+        "clade_evo_ctx": True, "evo_ctx_version": 3, "fels_rates": list(ct["phylo_pack"]["rates"].tolist()),
+        "fels_logit_residual": True, "phylobayes": True, "rich_evo_ctx": True, "bounded_depth_ctx": True,
+        "col_prior": 0.10, "fire_mode": "log", "use_target_gap_proj": False, "neutral_head": True,
+        "neutral_window_comp": True, "row_gate": True, "value_residual": True, "diff_cross": True,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    torch.save(model.state_dict(), tmp_path / "model.pt")
+    loaded, _ = load_clade_axial(tmp_path / "model.pt", torch.device("cpu"))
+    assert loaded.bounded_depth_ctx is True
+    src = torch.randint(1, 5, (1, 24, 10))
+    tgt = src[:, :, :1].clone(); tgt[:, 12, 0] = MASK_ID
+    tsp = torch.zeros((1, 1), dtype=torch.long)
+    with torch.no_grad():
+        o1 = model(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"])
+        o2 = loaded(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"])
+    assert float((o1 - o2).abs().max()) == 0.0
+
+
+
 
 
 

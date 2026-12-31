@@ -772,6 +772,8 @@ def main() -> None:
                     help="v9 clade_axial: enable learned contextual PhyloBayes rate prior pi_k(h) over K Felsenstein rates")
     ap.add_argument("--rich-evo-ctx", action=argparse.BooleanOptionalAction, default=False,
                     help="v9 clade_axial: enable 13-dim phylo_base_ctx + 2-dim clade outgroup quality + per-head gap bias")
+    ap.add_argument("--bounded-depth-ctx", action=argparse.BooleanOptionalAction, default=False,
+                    help="v9.1 clade_axial: smoothly saturate log_l_tree/log_max_d_obs/log_cov_deep to prevent OOD beta collapse on deeper trees")
     ap.add_argument("--evo-layers", type=int, default=7)
     ap.add_argument("--d-evo", type=int, default=512)
     ap.add_argument("--evo-heads", type=int, default=8)
@@ -1062,6 +1064,7 @@ def main() -> None:
             seq_layers=args.seq_layers,
             phylobayes=args.phylobayes,
             rich_evo_ctx=args.rich_evo_ctx,
+            bounded_depth_ctx=args.bounded_depth_ctx,
         ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -1214,6 +1217,7 @@ def main() -> None:
                 "seq_layers": int(args.seq_layers),
                 "phylobayes": bool(args.phylobayes),
                 "rich_evo_ctx": bool(args.rich_evo_ctx),
+                "bounded_depth_ctx": bool(args.bounded_depth_ctx),
                 "seq_aux_weight": float(args.seq_aux_weight) if has_seq_aux else 0.0,
             })
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")

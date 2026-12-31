@@ -1550,6 +1550,25 @@ def build_v9_felsenstein_features(
     return rate_ctx_9, phylo_base_ctx, z_fels, logL_rel, m_obs, fels_lrt
 
 
+def _bound_v9_depth(
+    rate_ctx_9: torch.Tensor,
+    phylo_base_ctx: torch.Tensor | None,
+    *,
+    rich_evo_ctx: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Smoothly saturate unbounded tree-depth scalars so deep-tree zero-shot inference
+    (e.g. Amniota50 L_tree~7 -> multiz100way L_tree~22) never triggers OOD beta suppression."""
+    rc = rate_ctx_9.clone()
+    rc[..., -1] = torch.tanh(rc[..., -1] / 2.5)
+    if phylo_base_ctx is None or not rich_evo_ctx:
+        return rc, phylo_base_ctx
+    pc = phylo_base_ctx.clone()
+    # Channel 8 = log_max_d_obs, Channel 12 = log_cov_deep (all other 11 channels are bounded in [-1.5, 1])
+    pc[..., 8] = torch.tanh(pc[..., 8] / 1.2)
+    pc[..., 12] = torch.tanh(pc[..., 12] / 2.5)
+    return rc, pc
+
+
 class Stage1SeqBlock(nn.Module):
     """Pure horizontal cis-DNA syntax block (Stage 1 of PhyloAxial v9, ZERO CladeCrossAttention)."""
 
@@ -1857,6 +1876,7 @@ class CladeAxialMSA(nn.Module):
         seq_layers: int = 0,
         phylobayes: bool = False,
         rich_evo_ctx: bool = False,
+        bounded_depth_ctx: bool = False,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -1881,6 +1901,7 @@ class CladeAxialMSA(nn.Module):
         self.fels_logit_residual = bool(fels_logit_residual)
         self.phylobayes = bool(phylobayes)
         self.rich_evo_ctx = bool(rich_evo_ctx)
+        self.bounded_depth_ctx = bool(bounded_depth_ctx)
         self.col_prior = float(col_prior)
         self.fire_mode = str(fire_mode)
         self.use_target_gap_proj = bool(use_target_gap_proj)
@@ -2284,6 +2305,10 @@ class CladeAxialMSA(nn.Module):
                 rich_evo_ctx=self.rich_evo_ctx,
                 syntax_only=syntax_only,
             )
+            if self.bounded_depth_ctx:
+                rate_ctx_9, phylo_base_ctx = _bound_v9_depth(
+                    rate_ctx_9, phylo_base_ctx, rich_evo_ctx=self.rich_evo_ctx,
+                )
 
         if self.seq_layers > 0:
             assert self.rate_ctx_proj is not None and rate_ctx_9 is not None
@@ -2740,6 +2765,7 @@ def load_clade_axial(
         seq_layers=int(cfg.get("seq_layers", 0)),
         phylobayes=bool(cfg.get("phylobayes", False)),
         rich_evo_ctx=bool(cfg.get("rich_evo_ctx", False)),
+        bounded_depth_ctx=bool(cfg.get("bounded_depth_ctx", False)),
     )
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = raw["model"] if isinstance(raw, dict) and "model" in raw else raw

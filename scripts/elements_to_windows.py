@@ -40,6 +40,7 @@ from metazoangpn.data.common import (
     orient_sequence,
 )
 from metazoangpn.data.specs import CladeSpec, resolve_spec
+from metazoangpn.data.window_clean import clean_element_windows
 
 # gpn.data.Tokenizer vocab: '-'=0, 'A'=1, 'C'=2, 'G'=3, 'T'=4, '?'=5
 LUT = np.zeros(256, dtype=np.uint8)
@@ -123,6 +124,14 @@ def main() -> None:
                         help="if >0 and < window, center-pad short elements (e.g. 64<=L<128 conserved CNEs) with GAP to window")
     parser.add_argument("--max-gap-frac", type=float, default=1.0,
                         help="drop windows whose gap fraction across all N species exceeds this (e.g. 0.70)")
+    parser.add_argument("--universal-clean", action="store_true",
+                        help="apply universal clade-agnostic frame-safe relative cleaning (trim_frac/rare_ins_frac/max_present_gap)")
+    parser.add_argument("--trim-frac", type=float, default=0.40)
+    parser.add_argument("--trim-pad", type=int, default=24)
+    parser.add_argument("--rare-ins-frac", type=float, default=0.10)
+    parser.add_argument("--min-pres-frac", type=float, default=0.20)
+    parser.add_argument("--max-present-gap", type=float, default=0.35)
+    parser.add_argument("--coding", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--force", action="store_true")
@@ -226,7 +235,26 @@ def main() -> None:
         if eff_span < min_req:
             continue
 
-        if eff_span < window:
+        if args.universal_clean:
+            cleaned_w, cleaned_o = clean_element_windows(
+                block,
+                window=window,
+                step=step,
+                trim_frac=args.trim_frac,
+                trim_pad=args.trim_pad,
+                rare_ins_frac=args.rare_ins_frac,
+                min_pres_frac=args.min_pres_frac,
+                max_present_gap=args.max_present_gap,
+                coding=args.coding,
+            )
+            if not cleaned_w:
+                n_win_dropped_gap += 1
+                continue
+            wins = np.stack(cleaned_w, axis=0)
+            offsets = np.array(cleaned_o, dtype=np.int64)
+            win_gaps = (wins == 0).mean(axis=(1, 2))
+            eff_span = block.shape[0]
+        elif eff_span < window:
             # Measure gap fraction on unpadded element columns so short high-identity CNEs pass fairly.
             unpadded_gap = float((block == 0).mean())
             if args.max_gap_frac < 1.0 and unpadded_gap > args.max_gap_frac:

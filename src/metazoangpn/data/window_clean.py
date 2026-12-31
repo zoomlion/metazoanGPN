@@ -66,6 +66,14 @@ def clean_element_windows(
                 drop_idx = np.flatnonzero(~keep_col)
                 splits = np.where(np.diff(drop_idx) > 1)[0] + 1
                 for run in np.split(drop_idx, splits):
+                    # Only treat a dropped rare-insertion run as a coding frameshift
+                    # if it lies *inside* a conserved coding core (both neighboring
+                    # columns covered by >= 60% of present species). Low-coverage
+                    # intron/flank indels are non-coding and must not mask species.
+                    lc = int(cov[run[0] - 1]) if run[0] > 0 else 0
+                    rc = int(cov[run[-1] + 1]) if run[-1] + 1 < len(cov) else 0
+                    if min(lc, rc) < 0.60 * n_pres:
+                        continue
                     cnt_sp = (b[run] != 0).sum(axis=0)
                     fs_sp = (cnt_sp % 3) != 0
                     if fs_sp.any():

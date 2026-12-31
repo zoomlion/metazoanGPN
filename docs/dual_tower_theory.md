@@ -324,6 +324,65 @@ preserving near-zero `BASE_PERM` Jacobian sensitivity while cleanly separating d
 | **Neutral + Fusion** | Hollow 7-mer `NeutralLocalHead` + 5-scalar FiLM + `H^(1/3)` gate | `0.09M` | `0.2%` | Zero site-varying CpG bias + `q90/q50` flank orthology |
 | **Total** | `fusion_mode="phylobayes_v83"` | **`35.30M`** | `100%` | Verified `77/77` CPU unit tests (`0.0` target leak, `0.0` own-clade leak, `<0.001` motif drift) |
 
+---
+
+## 8. `PhyloAxial v9`: Staged Single-Trunk Unification (`3L Pure Seq → 6L Phylo-Axial`, `35.32M`)
+
+### 8.1 Empirical Post-Mortem of `v8.3 (20k)` and Two Fundamental Lessons
+
+Training `PhyloAxial v8.3` for `20k` steps on `Amniota50` 4-track (`2h46m` on 4× RTX PRO 6000D) validated three out of four upgrades while exposing one critical training bug and one structural ceiling of late-fusion dual-towers:
+
+| Model (`Amniota50` 4-track, `20k` steps) | `5-BM` (`m100 ZM CAL w=0.60`) | `ClinVar` | `COSMIC` | `UKB_cod` | `OMIM` | `UKB_nc` | `N=1` | *TH* `CRE_self` (`K=15`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v7` (Early-Fusion, `8L×d512`, `34.33M`) | **0.4964** | 0.8975 | **0.4168** | **0.2511** | **0.7177** | **0.1990** | 0.1745 | Confounded (`BASE_PERM` ≈ real) |
+| `v8.2` (Dual-Tower, `35.07M`, `20k`) | 0.4832 | 0.8950 | 0.4109 | 0.2449 | 0.6897 | 0.1756 | 0.1776 | `+12.81σ` (`40k`) |
+| `v8.3` (`PhyloBayes` Dual-Tower, `35.30M`) | 0.4833 | 0.8921 | 0.3929 | 0.2472 | 0.7000 | **0.1842** | **0.1812** | **`+13.24σ` (`15/15`, `62.8%` PureSyntax)** |
+| `GPN-Star-V100` (`25M`, `100 vert`) | 0.4999 | 0.8970 | 0.4421 | 0.2506 | 0.7189 | 0.1907 | — | Confounded (`BASE_PERM` ≈ real) |
+
+1. **What worked decisively in `v8.3`**:
+   - **De-neutralized syntax + `H^(1/3)`**: Boosted `OMIM` by `+1.03 pp` (`0.6897 → 0.7000`), pushed `N=1` to a new record `0.1812`, and lifted *TH* Promoter `CRE_self` to **`Z = +13.24σ` (`0.566` vs `0.211`, beating `v8.2 40k` in half the steps)**.
+   - **Full-rank Outgroup Encoder (`d_src=256`, `2 convs ±9 bp`, `3L CladeRow`) + `evo_ctx_20` + outgroup-quality FIRE**: Lifted dual-tower `UKB_nc` to a new record **`0.1842` (`+0.86 pp` over `v8.2 20k`)**.
+   - **`PhyloBayes` contextual rate prior $\pi_k(h)$**: Learned an **`8×` separation** in ultra-slow rate weight (`r = 0.001`) between `COSMIC` drivers and passengers (`90.2%` neutral weight on passengers).
+2. **Lesson A — Why `z_fels_drop = 0.25` collapsed `COSMIC` (`0.4109 → 0.3929`)**:
+   - Dropping `z_PB` on `25%` of batches while keeping `head_evo` active on `100%` of batches forced cross-entropy to shrink the residual multiplier `beta = softplus(fels_beta_proj)` by **`10×`** (`0.649 / 0.550` in `v8.2` → **`0.078 / 0.039`** in `v8.3`), muting `PhyloBayes` by `95%` and breaking CTMC depth extrapolation on deep-fish `COSMIC` drivers (`L_tree = 7 → 22`).
+   - **Fix**: **`z_fels_drop = 0.0` strictly**, retaining only `v7`'s proven `evo_ctx_drop = 0.12` and `msa_drop = 0.10`.
+3. **Lesson B — Structural Ceiling of Strictly Target-Blind Late Fusion**:
+   - Across four consecutive late-fusion dual-towers (`v8`, `v8.1`, `v8.2`, `v8.3`), target-blind Tower 2 could not observe target–outgroup per-site co-alignment (`TP53 R249S` `17:7674216 C>A` scored `+3.36..+3.78` vs `v7 +8.45` / `GPN-Star +8.23`), capping `UKB_nc` at `0.1842` (`−1.48 pp` below `v7`'s `0.1990`) and `MEAN` at `~0.484–0.490`.
+
+---
+
+### 8.2 Staged Single-Trunk Architecture (`3L Pure Seq → 6L Phylo-Axial`)
+
+Instead of maintaining two parallel towers glued by ad-hoc late fusion (`g_trim`, `evo_film`, `H^p`), **`PhyloAxial v9`** unifies pure cis-DNA syntax learning and full early-fusion phylogenetic cross-attention inside **one clean 9-layer `d=512` `CladeAxialMSA` trunk** (`35.32M` params):
+
+$$x^{(0)} = E_{\text{tgt}}(X^{(\text{tgt})}) + \operatorname{Conv}_7(X^{(\text{tgt})}) + W_{\text{stat}}\,s_t + \phi_{\text{rate}}\bigl(\text{rate\_ctx}_9\bigr)$$
+$$\xrightarrow[\text{ZERO CladeCrossAttn, ZERO outgroup ACGT}]{\;\text{Stage 1: } 3 \times \text{Stage1SeqBlock } (d=512,\, h=8,\, \text{ffn}=1152)\;} h_{\text{seq}} \in \mathbb{R}^{B \times L \times T \times 512}$$
+$$x^{(3)} = h_{\text{seq}} + \phi_{\text{phylo}}\bigl(\text{phylo\_base\_ctx}_{13}\bigr)$$
+$$\xrightarrow[\text{fresh } v_0 \text{ reset, } 3+3 \text{ CladeKVBank, } d_{\text{src}}=256]{\;\text{Stage 2: } 6 \times \text{CladeAxialBlock } (d=512,\, h=8,\, h_c=4,\, \text{ffn}=1152)\;} h_{\text{out}} \in \mathbb{R}^{B \times L \times T \times 512}.$$
+
+**Exact Readouts & Unified Training Loss:**
+1. **Stage-1 Pure-Syntax Readout (`syntax_only=True` & `0.25 · seq_aux`)**:
+   $$z_{\text{seq}}(j) = W_{\text{seq}}\operatorname{LN}_{\text{seq}}\bigl(h_{\text{seq}}(j)\bigr) + \tilde{z}_{\text{neu}}^{\text{detach}}(j).$$
+   Because Stage 1 never receives outgroup base identities (`log_p4`, `self_agree`, `flank_agree`, `CladeCrossAttention`, or `tc_local`),
+   $$\frac{\partial h_{\text{seq}}}{\partial X^{(-\text{clade}(t))}_{\text{ACGT}}} \;\equiv\; \mathbf{0} \quad \text{(under } D_4 \text{ K80 \& } S_4 \text{ conserved-column permutations)},$$
+   guaranteeing **0% Mismatch-Panic** on *TH* Promoter CREB/TATA Jacobians when queried with `syntax_only=True` (`~3×` faster inference, skipping the entire outgroup encoder and Stage 2!).
+2. **Stage-2 Full Early-Fusion + Full-Strength `PhyloBayes` Main Readout (`1.0 · main_loss`)**:
+   $$z_{\text{main}}(j) = W_{\text{main}}\operatorname{LN}\bigl(h_{\text{out}}(j)\bigr) + m_{\text{obs}}(j)\,\operatorname{softplus}\bigl(\beta(h_{\text{out}}'(j))\bigr)\,z_{\text{PB}}\bigl(h_{\text{out}}'(j),\, \log L^{\text{rel}}_j\bigr),$$
+   with **`z_fels_drop = 0.0`**, full `tc_local` (`4` dims = `[win_id, win_ov, clade_win_cov, clade_outgroup_agree]`), `tc_flank`, and per-head `gap_bias` in all 6 Stage-2 `CladeCrossAttention` layers.
+3. **Zero Discrete Mode Switches (`N=1` Naturally Unified)**:
+   When outgroups are absent (`msa_drop=True` or `N=1`), `CladeCrossAttention = 0`, `phylo_base_ctx = neutral`, and `PhyloBayes = 0`, so single-sequence inference flows continuously through all **9 full `d=512` layers** (`3L + 6L`) with zero `mode_embed` or separate branch logic.
+
+### 8.3 `PhyloAxial v9` Parameter Budget (`35.32M`)
+
+| Component | Configuration (`v9`, `CladeAxialMSA`) | Params | Share |
+|---|---|---:|---:|
+| **Target Embed + Conv7 + Stats + `rate_ctx_9`** | `d=512`, `1 conv (±3 bp)`, `stats=18`, `rate_ctx_9` | `0.84M` | `2.4%` |
+| **Stage 1: Pure Cis-DNA Syntax (`L0..L2`)** | `3L × d512`, `8` heads, `ffn=1152`, `seq_norm + head_seq` | `9.26M` | `26.2%` |
+| **Full-Rank Outgroup Clade Encoder** | `d_src=256`, `2 convs (±9 bp)`, `3L CladeRow`, `2 KVBanks (3+3)` | `3.35M` | `9.5%` |
+| **Stage 2: Early-Fusion Phylo-Axial (`L3..L8`)** | `6L × d512`, `8` row / `4` DIFF cross heads, `ffn=1152`, `phylo_base_ctx_13`, `PhyloBayes` | `21.79M` | `61.7%` |
+| **Hollow 7-mer `NeutralLocalHead`** | `emb=24`, `hidden=256`, `window_comp + stats` | `0.08M` | `0.2%` |
+| **Total** | `seq_layers=3, layers=6, phylobayes=True, rich_evo_ctx=True` | **`35.32M`** | `100%` |
+
 
 
 

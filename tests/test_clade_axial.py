@@ -1215,6 +1215,286 @@ def test_apply_sister_shield_preserves_physical_dists_and_merges_transitively():
     assert np.isclose(w_dedup[0], 1.0)
 
 
+def test_v9_staged_param_budget_and_zero_outgroup_base_leak():
+    """PhyloAxial v9 (3L Pure Seq -> 6L Phylo-Axial):
+    1) Production 9L x d512 config stays on the ~35.3M budget;
+    2) Stage 1 (syntax_only & return_seq_aux) has EXACT 0.0 sensitivity to K80 D_4
+       outgroup base permutations and S_4 conserved-column flips (0% Mismatch-Panic);
+    3) Own-clade sister perturbations cause EXACT 0.0 shift in both Stage 1 & Stage 2.
+    """
+    m_prod = CladeAxialMSA(
+        dim=512, heads=8, cross_heads=4, seq_layers=3, layers=6, ffn=1152,
+        d_src=256, src_conv_blocks=2, tgt_conv_blocks=1, clade_row_layers=3, pool_heads=4,
+        stats_dim=18, evo_ctx_version=3, fels_logit_residual=True,
+        phylobayes=True, rich_evo_ctx=True, neutral_head=True,
+    )
+    n_params = sum(p.numel() for p in m_prod.parameters())
+    assert 35_000_000 <= n_params <= 35_600_000, f"Unexpected v9 param count: {n_params:,}"
+
+    torch.manual_seed(901)
+    pw = _make_clustered_tree([4, 4, 4, 4], intra=0.05, inter=0.80)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    model = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=3, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=2, pool_heads=2,
+        stats_dim=8, evo_ctx_version=3, fels_logit_residual=True,
+        phylobayes=True, rich_evo_ctx=True, neutral_head=True,
+    ).eval()
+
+    b, l, n = 2, 32, 16
+    src_a = torch.randint(1, 5, (b, l, n))
+    # Make column 10 conserved A across all outgroups (species 4..15)
+    src_a[:, 10, 4:] = 1
+    tgt = src_a[:, :, 0:1].clone()
+    tgt[:, 10, 0] = MASK_ID
+    tgt[:, 20, 0] = MASK_ID
+    tgt_sp = torch.zeros((b, 1), dtype=torch.long)
+    tgt_st = torch.randn(b, 1, 8)
+    mpos = (tgt == MASK_ID)
+
+    # K80 D_4 automorphism on ALL outgroup bases: A<->G (1<->3), C<->T (2<->4)
+    # Preserves transition/transversion K80 likelihoods (rate_post & log_l_tree) while flipping EVERY outgroup base!
+    d4_lut = torch.tensor([0, 3, 4, 1, 2, 5], dtype=torch.long)
+    src_d4 = src_a.clone()
+    src_d4[:, :, 4:] = d4_lut[src_a[:, :, 4:]]
+    # Also test S_4 conserved-column flip (all A -> all C at col 10)
+    src_s4 = src_a.clone()
+    src_s4[:, 10, 4:] = 2
+    # Sister perturbation: flip ALL sister bases across ALL 32 columns
+    src_sis = src_a.clone()
+    src_sis[:, :, 1:4] = (src_a[:, :, 1:4] % 4) + 1
+
+    with torch.no_grad():
+        main_a, _, _, seq_a = model(
+            tgt, src_a, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, return_neutral=True, return_fels_lrt=True, return_seq_aux=True,
+        )
+        main_d4, _, _, seq_d4 = model(
+            tgt, src_d4, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, return_neutral=True, return_fels_lrt=True, return_seq_aux=True,
+        )
+        main_s4, _, _, seq_s4 = model(
+            tgt, src_s4, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, return_neutral=True, return_fels_lrt=True, return_seq_aux=True,
+        )
+        main_sis, _, _, seq_sis = model(
+            tgt, src_sis, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, return_neutral=True, return_fels_lrt=True, return_seq_aux=True,
+        )
+        syn_a = model(
+            tgt, src_a, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, syntax_only=True,
+        )
+        syn_d4 = model(
+            tgt, src_d4, tgt_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+            target_mask_pos=mpos, target_stats=tgt_st, syntax_only=True,
+        )
+
+    assert float((seq_a - syn_a).abs().max()) < 1e-6
+    assert float((seq_a - seq_d4).abs().max()) < 1e-5, "Stage 1 leaked outgroup bases under K80 D4 perm!"
+    assert float((syn_a - syn_d4).abs().max()) < 1e-5
+    assert float((seq_a - seq_s4).abs().max()) < 1e-5, "Stage 1 leaked conserved outgroup base under S4 flip!"
+    assert float((main_a - main_d4).abs().max()) > 0.5, "Stage 2 failed to read outgroup bases!"
+    assert float((main_a - main_sis).abs().max()) == 0.0, "Stage 2 leaked own-clade sisters!"
+    assert float((seq_a - seq_sis).abs().max()) == 0.0, "Stage 1 leaked own-clade sisters!"
+
+
+def test_v9_phylobayes_zero_init_and_rate_dynamic_range():
+    """Zero-init PhyloBayes matches uniform Felsenstein; shifting rate prior slow vs fast moves LLR sharply."""
+    torch.manual_seed(902)
+    pw = _make_clustered_tree([3, 3, 3, 3], intra=0.05, inter=1.20)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+
+    m_pb = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=2, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=1, pool_heads=2,
+        evo_ctx_version=3, fels_logit_residual=True, phylobayes=True, rich_evo_ctx=True,
+    ).eval()
+    m_unif = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=2, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=1, pool_heads=2,
+        evo_ctx_version=3, fels_logit_residual=True, phylobayes=False, rich_evo_ctx=True,
+    ).eval()
+    sd = {k: v for k, v in m_pb.state_dict().items() if not k.startswith("rate_prior_proj.")}
+    m_unif.load_state_dict(sd)
+
+    src = torch.randint(1, 5, (1, 24, 12))
+    src[:, 12, 3:] = 1  # deeply conserved A across 3 divergent outgroup clades (d=1.20)
+    tgt = src[:, :, 0:1].clone()
+    tgt[:, 12, 0] = MASK_ID
+    tsp = torch.zeros((1, 1), dtype=torch.long)
+
+    with torch.no_grad():
+        l_pb0 = m_pb(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"], target_mask_pos=(tgt == MASK_ID))
+        l_unif = m_unif(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"], target_mask_pos=(tgt == MASK_ID))
+        assert float((l_pb0 - l_unif).abs().max()) < 1e-5
+
+        # Shift contextual prior to ultra-slow (k=0) vs neutral (k=6)
+        m_pb.rate_prior_proj.bias.zero_()
+        m_pb.rate_prior_proj.bias[0] = 10.0
+        l_slow = m_pb(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"], target_mask_pos=(tgt == MASK_ID))
+        m_pb.rate_prior_proj.bias.zero_()
+        m_pb.rate_prior_proj.bias[6] = 10.0
+        l_fast = m_pb(tgt, src, tsp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], phylo_pack=ct["phylo_pack"], target_mask_pos=(tgt == MASK_ID))
+
+    # Conserved A vs C LLR must be MUCH stronger under slow prior than neutral prior
+    llr_slow = float(l_slow[0, 12, 0, 1] - l_slow[0, 12, 0, 2])
+    llr_fast = float(l_fast[0, 12, 0, 1] - l_fast[0, 12, 0, 2])
+    assert llr_slow - llr_fast > 2.0, f"Expected strong PhyloBayes dynamic range, got slow={llr_slow:.2f}, fast={llr_fast:.2f}"
+
+
+def test_v9_source_cache_gap_free_and_msa_drop_exact():
+    """Verify v9 source_cache (B_mut=1 & B_mut=4 Shared-KV), target_gap_free, and msa_drop == N=1."""
+    torch.manual_seed(903)
+    pw16 = _make_clustered_tree([4, 4, 4, 4], intra=0.05, inter=0.80)
+    cs16 = build_clade_structure(pw16, clade_thres=0.20, auto_ratio=0.0)
+    ct16 = pack_clade_tensors(cs16, torch.device("cpu"), pairwise=pw16)
+    pw1 = np.zeros((1, 1), dtype=np.float32)
+    ct1 = pack_clade_tensors(build_clade_structure(pw1, clade_thres=0.20, auto_ratio=0.0), torch.device("cpu"), pairwise=pw1)
+
+    model = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=2, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=2, pool_heads=2,
+        stats_dim=6, evo_ctx_version=3, fels_logit_residual=True,
+        phylobayes=True, rich_evo_ctx=True, neutral_head=True,
+    ).eval()
+
+    l = 32
+    src1 = torch.randint(1, 5, (1, l, 16))
+    src1[:, 3, 4:8] = GAP  # exercise clade_is_gap in Shared-KV path!
+    tgt4 = src1[:, :, 0:1].expand(4, -1, -1).clone()
+    for bi in range(4):
+        tgt4[bi, 10 + bi, 0] = MASK_ID
+    tsp4 = torch.zeros((4, 1), dtype=torch.long)
+    st4 = torch.randn(4, 1, 6)
+    qpos4 = torch.tensor([10, 11, 12, 13], dtype=torch.long)
+
+    with torch.no_grad():
+        cache = model.encode_source_context(
+            src1, ct16["clade_id"], ct16["clade_onehot"], ct16["in_clade_dist"], ct16["clade_dist"],
+            in_clade_min_dist=ct16["in_clade_min_dist"], phylo_pack=ct16["phylo_pack"], query_species=0,
+        )
+        # Full forward vs source_cache (B_mut=4 Shared-KV) & target_gap_free
+        l_full = model(
+            tgt4, src1.expand(4, -1, -1), tsp4, ct16["clade_id"], ct16["clade_onehot"],
+            ct16["in_clade_dist"], ct16["clade_dist"], in_clade_min_dist=ct16["in_clade_min_dist"],
+            phylo_pack=ct16["phylo_pack"], target_stats=st4, query_pos=qpos4,
+        )
+        l_cache = model.forward_with_source_cache(tgt4, tsp4, cache, target_stats=st4, query_pos=qpos4)
+        l_gf = model.forward_with_source_cache(tgt4, tsp4, cache, target_stats=st4, query_pos=qpos4, target_gap_free=True)
+        assert float((l_full - l_cache).abs().max()) < 1e-4
+        assert float((l_full - l_gf).abs().max()) < 1e-4
+
+        # syntax_only with source_cache
+        s_full = model(
+            tgt4, src1.expand(4, -1, -1), tsp4, ct16["clade_id"], ct16["clade_onehot"],
+            ct16["in_clade_dist"], ct16["clade_dist"], in_clade_min_dist=ct16["in_clade_min_dist"],
+            phylo_pack=ct16["phylo_pack"], target_stats=st4, query_pos=qpos4, syntax_only=True,
+        )
+        s_cache = model.forward_with_source_cache(tgt4, tsp4, cache, target_stats=st4, query_pos=qpos4, syntax_only=True)
+        assert float((s_full - s_cache).abs().max()) < 1e-4
+
+        # msa_drop_mask=True on N=16 MUST match N=1 bit-for-bit in BOTH full 9L and syntax_only!
+        drop4 = torch.ones(4, dtype=torch.bool)
+        l_drop = model(
+            tgt4, src1.expand(4, -1, -1), tsp4, ct16["clade_id"], ct16["clade_onehot"],
+            ct16["in_clade_dist"], ct16["clade_dist"], in_clade_min_dist=ct16["in_clade_min_dist"],
+            phylo_pack=ct16["phylo_pack"], target_stats=st4, msa_drop_mask=drop4,
+        )
+        l_n1 = model(
+            tgt4, tgt4, tsp4, ct1["clade_id"], ct1["clade_onehot"],
+            ct1["in_clade_dist"], ct1["clade_dist"], in_clade_min_dist=ct1["in_clade_min_dist"],
+            phylo_pack=ct1["phylo_pack"], target_stats=st4,
+        )
+        assert float((l_drop - l_n1).abs().max()) < 1e-4
+
+        s_drop = model(
+            tgt4, src1.expand(4, -1, -1), tsp4, ct16["clade_id"], ct16["clade_onehot"],
+            ct16["in_clade_dist"], ct16["clade_dist"], in_clade_min_dist=ct16["in_clade_min_dist"],
+            phylo_pack=ct16["phylo_pack"], target_stats=st4, msa_drop_mask=drop4, syntax_only=True,
+        )
+        s_n1 = model(
+            tgt4, tgt4, tsp4, ct1["clade_id"], ct1["clade_onehot"],
+            ct1["in_clade_dist"], ct1["clade_dist"], in_clade_min_dist=ct1["in_clade_min_dist"],
+            phylo_pack=ct1["phylo_pack"], target_stats=st4, syntax_only=True,
+        )
+        assert float((s_drop - s_n1).abs().max()) < 1e-4
+
+
+def test_v9_ddp_all_params_grad_and_ckpt_roundtrip(tmp_path: pathlib.Path):
+    """Every v9 parameter gets finite non-None grad (DDP find_unused_parameters=False safe) + checkpoint roundtrip."""
+    import json
+    from metazoangpn.models.clade_axial import load_clade_axial
+
+    torch.manual_seed(904)
+    pw = _make_clustered_tree([4, 3, 3, 1], intra=0.05, inter=0.80)  # includes singleton clade!
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, torch.device("cpu"), pairwise=pw)
+    model = CladeAxialMSA(
+        dim=64, heads=4, cross_heads=2, seq_layers=2, layers=2, ffn=128,
+        d_src=32, src_conv_blocks=2, clade_row_layers=2, pool_heads=2,
+        stats_dim=6, evo_ctx_version=3, fels_logit_residual=True,
+        phylobayes=True, rich_evo_ctx=True, neutral_head=True,
+    )
+    b, l, n = 4, 32, 11
+    tokens = torch.randint(1, 5, (b, l, n))
+    tokens[:, 5, 4:7] = GAP
+    mb = make_clade_mlm_batch(tokens, ct["clade_id"], ct["clade_onehot"], num_targets=3, mask_sources=False)
+    m = mb["weight"] > 0
+    tgt_st = torch.randn(b, 3, 6)
+    msa_drop = torch.tensor([True, False, False, False])
+    evo_drop = torch.tensor([False, True, False, False])
+
+    main_m, n_logits, lrt, seq_m = model(
+        mb["target_ids"], mb["source_ids"], mb["target_species"],
+        ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+        in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
+        target_mask_pos=mb["target_mask_pos"], target_stats=tgt_st,
+        msa_drop_mask=msa_drop, evo_ctx_drop_mask=evo_drop,
+        mask_sel=m, return_neutral=True, return_fels_lrt=True, return_seq_aux=True,
+        neutral_seq_ids=mb["raw_targets"],
+    )
+    assert lrt is not None and lrt.shape == (b, l, 3)
+    loss = (
+        torch.nn.functional.cross_entropy(main_m, mb["labels"][m])
+        + 0.25 * torch.nn.functional.cross_entropy(seq_m, mb["labels"][m])
+        + n_logits.pow(2).mean()
+    )
+    loss.backward()
+    missing = [name for name, p in model.named_parameters() if p.grad is None]
+    nonfinite = [name for name, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    assert not missing, f"Unused params in v9 DDP audit: {missing}"
+    assert not nonfinite, f"Non-finite grads in v9 DDP audit: {nonfinite}"
+
+    # Save & reload via load_clade_axial
+    cfg = {
+        "arch": "clade_axial", "dim": 64, "heads": 4, "cross_heads": 2, "seq_layers": 2, "layers": 2,
+        "ffn": 128, "d_src": 32, "src_conv_blocks": 2, "tgt_conv_blocks": 1, "clade_row_layers": 2,
+        "pool_heads": 2, "stats_dim": 6, "multiscale_rope": True, "own_clade_mask_mode": "all_pos",
+        "clade_evo_ctx": True, "evo_ctx_version": 3, "fels_rates": list(ct["phylo_pack"]["rates"].tolist()),
+        "fels_logit_residual": True, "phylobayes": True, "rich_evo_ctx": True, "col_prior": 0.10,
+        "fire_mode": "log", "use_target_gap_proj": False, "neutral_head": True, "neutral_window_comp": True,
+        "row_gate": True, "value_residual": True, "diff_cross": True,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    torch.save(model.state_dict(), tmp_path / "model.pt")
+    loaded, _ = load_clade_axial(tmp_path / "model.pt", torch.device("cpu"))
+    model.eval()
+    with torch.no_grad():
+        o1 = model(mb["target_ids"], mb["source_ids"], mb["target_species"], ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st)
+        o2 = loaded(mb["target_ids"], mb["source_ids"], mb["target_species"], ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"], in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=tgt_st)
+    assert float((o1 - o2).abs().max()) == 0.0
+
+
+
 
 
 

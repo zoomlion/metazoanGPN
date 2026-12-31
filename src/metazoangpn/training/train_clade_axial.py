@@ -413,11 +413,15 @@ def _unpack_model_out(
     return_neutral: bool,
     return_fels_lrt: bool,
     return_aux: bool = False,
+    return_seq_aux: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Unpack model ``forward`` return value into ``(logits, n_logits, fels_lrt, seq_aux, evo_aux)``."""
     if return_aux:
         logits_m, n_logits, fels_lrt, seq_aux, evo_aux = out  # type: ignore[misc]
         return logits_m, n_logits, fels_lrt, seq_aux, evo_aux
+    if return_seq_aux:
+        logits_m, n_logits, fels_lrt, seq_aux = out  # type: ignore[misc]
+        return logits_m, n_logits, fels_lrt, seq_aux, None
     if return_neutral and return_fels_lrt:
         logits_m, n_logits, fels_lrt = out  # type: ignore[misc]
         return logits_m, n_logits, fels_lrt, None, None
@@ -445,6 +449,7 @@ def evaluate_tracks(
     model.eval()
     target = getattr(model, "module", model)
     is_dual = getattr(target, "arch", "clade_axial") == "dual_phylo_axial"
+    has_seq_aux = (not is_dual) and int(getattr(target, "seq_layers", 0)) > 0
     eager_fh = getattr(target, "_eager_forward_hidden", None)
     compiled_fh = target.forward_hidden if eager_fh is not None else None
     if eager_fh is not None:
@@ -457,7 +462,7 @@ def evaluate_tracks(
     uw_loss_sum = uw_cnt_sum = 0.0
     mod_loss_sum = mod_cnt_sum = 0.0
     hi_loss_sum = hi_cnt_sum = 0.0
-    seq_aux_sum = evo_aux_sum = aux_w_sum = 0.0
+    seq_aux_sum = evo_aux_sum = aux_w_sum = evo_w_sum = 0.0
     neut_loss_sum = 0.0
     neut_cnt_sum = 0.0
     try:
@@ -490,7 +495,7 @@ def evaluate_tracks(
                     )
                     m = mb["weight"] > 0
                     tgt_st = stats_gpu[mb["target_species"]] if stats_gpu is not None else None
-                    fwd_kw = {"return_aux": True} if is_dual else {}
+                    fwd_kw = {"return_aux": True} if is_dual else ({"return_seq_aux": True} if has_seq_aux else {})
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         out = model(
                             mb["target_ids"],
@@ -517,6 +522,7 @@ def evaluate_tracks(
                         return_neutral=bool(args.neutral_head),
                         return_fels_lrt=bool(args.col_weight),
                         return_aux=is_dual,
+                        return_seq_aux=has_seq_aux,
                     )
                     if n_logits is not None:
                         nm = mb["neutral_mask"]
@@ -538,12 +544,14 @@ def evaluate_tracks(
                         if hi_sel.any():
                             hi_loss_sum += float((lu[hi_sel] * w_base[hi_sel]).sum().item())
                             hi_cnt_sum += float(w_base[hi_sel].sum().item())
-                    if seq_aux_m is not None and evo_aux_m is not None:
+                    if seq_aux_m is not None:
                         lu_sa = F.cross_entropy(seq_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
-                        lu_ea = F.cross_entropy(evo_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                         seq_aux_sum += float((lu_sa * w_base).sum().item())
-                        evo_aux_sum += float((lu_ea * w_base).sum().item())
                         aux_w_sum += float(w_base.sum().item())
+                    if evo_aux_m is not None:
+                        lu_ea = F.cross_entropy(evo_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                        evo_aux_sum += float((lu_ea * w_base).sum().item())
+                        evo_w_sum += float(w_base.sum().item())
                     uw_loss_sum += float((lu * w_base).sum().item())
                     uw_cnt_sum += float(w_base.sum().item())
                     loss_sum += float((lu * wm).sum().item())
@@ -558,13 +566,13 @@ def evaluate_tracks(
             weight_tot += tr.weight
         if dist.is_initialized():
             sbuf = torch.tensor(
-                [uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum],
+                [uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum, hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum, evo_w_sum],
                 dtype=torch.float64, device=device,
             )
             dist.all_reduce(sbuf, op=dist.ReduceOp.SUM)
             (
                 uw_loss_sum, uw_cnt_sum, mod_loss_sum, mod_cnt_sum,
-                hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum,
+                hi_loss_sum, hi_cnt_sum, seq_aux_sum, evo_aux_sum, aux_w_sum, evo_w_sum,
             ) = [float(x) for x in sbuf.tolist()]
         if uw_cnt_sum > 0.0:
             per_track["uw"] = uw_loss_sum / uw_cnt_sum
@@ -574,7 +582,8 @@ def evaluate_tracks(
             per_track["hiLRT"] = hi_loss_sum / hi_cnt_sum
         if aux_w_sum > 0.0:
             per_track["seq_aux"] = seq_aux_sum / aux_w_sum
-            per_track["evo_aux"] = evo_aux_sum / aux_w_sum
+        if evo_w_sum > 0.0:
+            per_track["evo_aux"] = evo_aux_sum / evo_w_sum
         if args.neutral_head:
             if dist.is_initialized():
                 nbuf = torch.tensor([neut_loss_sum, neut_cnt_sum], dtype=torch.float64, device=device)
@@ -754,10 +763,15 @@ def main() -> None:
     ap.add_argument("--clade-row-layers", type=int, default=None,
                     help="O(C) ungapped per-clade RowAttention blocks (default: 3 for phylobayes_v83, 2 otherwise)")
     ap.add_argument("--pool-heads", type=int, default=4)
-    # Dual-tower v8.3 hyperparameters (used when --arch dual_phylo_axial)
+    # Dual-tower v8.3 / Staged PhyloAxial v9 hyperparameters
     ap.add_argument("--fusion-mode", choices=("phylobayes_v83", "entropy_film", "bilinear", "additive"), default="phylobayes_v83",
                     help="v8.3 PhyloBayes + de-neutralized syntax + 5-scalar g_trim (default), v8.2 entropy_film, v8.1 bilinear, or v8 additive")
-    ap.add_argument("--seq-layers", type=int, default=6)
+    ap.add_argument("--seq-layers", type=int, default=None,
+                    help="pure cis-DNA syntax layers (default: 0 for clade_axial v7, 3 for clade_axial v9, 6 for dual_phylo_axial)")
+    ap.add_argument("--phylobayes", action=argparse.BooleanOptionalAction, default=False,
+                    help="v9 clade_axial: enable learned contextual PhyloBayes rate prior pi_k(h) over K Felsenstein rates")
+    ap.add_argument("--rich-evo-ctx", action=argparse.BooleanOptionalAction, default=False,
+                    help="v9 clade_axial: enable 13-dim phylo_base_ctx + 2-dim clade outgroup quality + per-head gap bias")
     ap.add_argument("--evo-layers", type=int, default=7)
     ap.add_argument("--d-evo", type=int, default=512)
     ap.add_argument("--evo-heads", type=int, default=8)
@@ -964,18 +978,22 @@ def main() -> None:
 
     is_dual = args.arch == "dual_phylo_axial"
     is_v83 = is_dual and (args.fusion_mode == "phylobayes_v83")
+    if args.seq_layers is None:
+        args.seq_layers = 6 if is_dual else 0
+    is_v9_staged = (not is_dual) and (args.seq_layers > 0 or args.phylobayes or args.rich_evo_ctx)
+    has_seq_aux = (not is_dual) and (args.seq_layers > 0)
     if args.dim is None:
         args.dim = 256 if is_dual else 512
     if args.heads is None:
         args.heads = 4 if is_dual else 8
     if args.ffn is None:
-        args.ffn = 768 if is_dual else 1408
+        args.ffn = 768 if is_dual else (1152 if is_v9_staged else 1408)
     if args.d_src is None:
-        args.d_src = 256 if is_v83 else 192
+        args.d_src = 256 if (is_v83 or is_v9_staged) else 192
     if args.src_conv_blocks is None:
-        args.src_conv_blocks = 2 if is_v83 else 1
+        args.src_conv_blocks = 2 if (is_v83 or is_v9_staged) else 1
     if args.clade_row_layers is None:
-        args.clade_row_layers = 3 if is_v83 else 2
+        args.clade_row_layers = 3 if (is_v83 or is_v9_staged) else 2
     if args.evo_ffn is None:
         args.evo_ffn = 1216 if is_v83 else 1024
     if args.msa_drop_prob is None:
@@ -1041,6 +1059,9 @@ def main() -> None:
             row_gate=True,
             value_residual=True,
             diff_cross=True,
+            seq_layers=args.seq_layers,
+            phylobayes=args.phylobayes,
+            rich_evo_ctx=args.rich_evo_ctx,
         ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -1190,14 +1211,25 @@ def main() -> None:
             cfg.update({
                 "layers": args.layers,
                 "cross_heads": raw_mod.cross_heads,
+                "seq_layers": int(args.seq_layers),
+                "phylobayes": bool(args.phylobayes),
+                "rich_evo_ctx": bool(args.rich_evo_ctx),
+                "seq_aux_weight": float(args.seq_aux_weight) if has_seq_aux else 0.0,
             })
         (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
         h_tree = len(ct["phylo_pack"]["levels"]) if "phylo_pack" in ct else 0
-        arch_tag = (
-            f"PhyloAxial-v8.3({args.fusion_mode}) seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}(c{args.src_conv_blocks})+{args.evo_layers}L×{args.d_evo}(ch{raw_mod.evo_cross_heads},ffn{args.evo_ffn}) "
-            f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}/{args.seq_fuse_drop_prob}/zf{args.z_fels_drop_prob if is_v83 else 0.0}"
-            if is_dual else "PhyloAxial"
-        )
+        if is_dual:
+            arch_tag = (
+                f"PhyloAxial-v8.3({args.fusion_mode}) seq={args.seq_layers}L×{args.dim} evo={args.clade_row_layers}L×{args.d_src}(c{args.src_conv_blocks})+{args.evo_layers}L×{args.d_evo}(ch{raw_mod.evo_cross_heads},ffn{args.evo_ffn}) "
+                f"aux={args.seq_aux_weight}/{args.evo_aux_weight} drop={args.msa_drop_prob}/{args.tower2_drop_prob}/{args.seq_fuse_drop_prob}/zf{args.z_fels_drop_prob if is_v83 else 0.0}"
+            )
+        elif is_v9_staged:
+            arch_tag = (
+                f"PhyloAxial-v9(staged) seq={args.seq_layers}L→evo={args.layers}L×{args.dim}(h{args.heads},ch{raw_mod.cross_heads},ffn{args.ffn}) "
+                f"src={args.clade_row_layers}L×{args.d_src}(c{args.src_conv_blocks}) pb={args.phylobayes} rich={args.rich_evo_ctx} aux={args.seq_aux_weight if has_seq_aux else 0.0}"
+            )
+        else:
+            arch_tag = "PhyloAxial"
         print(
             f"[{arch_tag}] params={n_params/1e6:.2f}M | N={cs.n_species} -> C={[(round(x.eff_thres,3), x.n_clades, round(float(w),2)) for x, w in zip(cs_list, cs_probs)]} (H_tree={h_tree}) | "
             f"fels_K={len(fels_rates)} fels_res={args.fels_logit_residual} col_w={'fels_lrt' if args.col_weight else 'none'}"
@@ -1316,7 +1348,7 @@ def main() -> None:
                     "z_fels_drop_mask": z_fels_drop,
                 }
                 if is_dual
-                else {}
+                else ({"return_seq_aux": True} if has_seq_aux else {})
             )
             with sync_ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -1347,6 +1379,7 @@ def main() -> None:
                     return_neutral=bool(args.neutral_head),
                     return_fels_lrt=bool(args.col_weight),
                     return_aux=is_dual,
+                    return_seq_aux=has_seq_aux,
                 )
                 lu = F.cross_entropy(logits_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                 wm = mb["weight"][m].float()
@@ -1365,6 +1398,10 @@ def main() -> None:
                     lu_ea = F.cross_entropy(evo_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
                     evo_aux_loss = (lu_ea * wm_evo).sum() / wm_evo.sum().clamp(min=1e-8) + 0.0 * evo_aux_m.float().sum()
                     loss = loss + float(args.seq_aux_weight) * seq_aux_loss + float(args.evo_aux_weight) * evo_aux_loss
+                elif has_seq_aux and seq_aux_m is not None:
+                    lu_sa = F.cross_entropy(seq_aux_m.float(), mb["labels"][m], reduction="none", ignore_index=-100)
+                    seq_aux_loss = (lu_sa * wm).sum() / wm.sum().clamp(min=1e-8) + 0.0 * seq_aux_m.float().sum()
+                    loss = loss + float(args.seq_aux_weight) * seq_aux_loss
                 if n_logits is not None and args.neutral_loss_weight > 0.0:
                     nm_f = mb["neutral_mask"].float()
                     n_lu = F.cross_entropy(

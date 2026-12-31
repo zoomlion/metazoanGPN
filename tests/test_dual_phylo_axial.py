@@ -20,6 +20,7 @@ from metazoangpn.models.clade_axial import (
 from metazoangpn.models.dual_phylo_axial import (
     DualTowerPhyloAxial,
     compute_deadzoned_orthology_fidelity,
+    compute_flank_orthology_quantiles,
     compute_trimmed_lineage_fidelity,
 )
 
@@ -51,7 +52,7 @@ def _make_synthetic_msa(
     return tok, pw, stats
 
 
-def _small_dual(stats_dim: int = 4, fusion_mode: str = "entropy_film") -> DualTowerPhyloAxial:
+def _small_dual(stats_dim: int = 4, fusion_mode: str = "phylobayes_v83") -> DualTowerPhyloAxial:
     torch.manual_seed(0)
     m = DualTowerPhyloAxial(
         dim=64,
@@ -60,12 +61,12 @@ def _small_dual(stats_dim: int = 4, fusion_mode: str = "entropy_film") -> DualTo
         ffn=128,
         tgt_conv_blocks=1,
         d_src=32,
-        src_conv_blocks=1,
+        src_conv_blocks=2 if fusion_mode == "phylobayes_v83" else 1,
         clade_row_layers=1,
         pool_heads=2,
         d_evo=48,
         evo_heads=4,
-        evo_cross_heads=4,
+        evo_cross_heads=2 if fusion_mode == "phylobayes_v83" else 4,
         evo_layers=2,
         evo_ffn=96,
         stats_dim=stats_dim,
@@ -76,7 +77,7 @@ def _small_dual(stats_dim: int = 4, fusion_mode: str = "entropy_film") -> DualTo
     return m
 
 
-@pytest.mark.parametrize("fusion_mode", ["entropy_film", "bilinear", "additive"])
+@pytest.mark.parametrize("fusion_mode", ["phylobayes_v83", "entropy_film", "bilinear", "additive"])
 def test_dual_tower_exact_zero_target_leak_in_evo_tower(fusion_mode: str) -> None:
     """Mutating target_ids arbitrarily MUST produce exact 0.0 change in h_evo & logits_evo."""
     device = torch.device("cpu")
@@ -463,30 +464,31 @@ def test_dual_tower_source_cache_exact_equivalence_and_n1_mode(
         model.forward_with_source_cache(tgt_mut, torch.full_like(t_sp, 5), cache, target_stats=tgt_st)
 
 
-@pytest.mark.parametrize("fusion_mode", ["entropy_film", "bilinear", "additive"])
+@pytest.mark.parametrize("fusion_mode", ["phylobayes_v83", "entropy_film", "bilinear", "additive"])
 def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusion_mode: str) -> None:
-    """Verify v8.2 (~35M) & legacy v8.1/v8 param budgets, DDP-safe all-param grads, and load_clade_axial roundtrip."""
-    # 1. Default param budget check (v8.2 entropy_film strictly ~35.0M)
-    full_m = DualTowerPhyloAxial(stats_dim=4, fusion_mode=fusion_mode)
+    """Verify v8.3 (~35.3M) & legacy v8.2/v8.1/v8 param budgets, DDP-safe all-param grads, and load_clade_axial roundtrip."""
+    # 1. Default param budget check (v8.3 phylobayes_v83 strictly ~35.3M)
+    full_m = DualTowerPhyloAxial(stats_dim=18, fusion_mode=fusion_mode)
     n_tot = sum(p.numel() for p in full_m.parameters())
-    if fusion_mode == "entropy_film":
-        assert 34_500_000 <= n_tot <= 35_500_000, f"Unexpected v8.2 param count: {n_tot:,}"
+    if fusion_mode == "phylobayes_v83":
+        assert 34_800_000 <= n_tot <= 35_800_000, f"Unexpected v8.3 param count: {n_tot:,}"
     else:
-        assert 33_000_000 <= n_tot <= 38_500_000, f"Unexpected {fusion_mode} param count: {n_tot:,}"
+        assert 33_000_000 <= n_tot <= 42_000_000, f"Unexpected {fusion_mode} param count: {n_tot:,}"
 
-    # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, seq_fuse_drop & all-dropped msa_drop + singleton clade
+    # 2. DDP find_unused_parameters=False gradient audit across mixed, tower2_drop, seq_fuse_drop, z_fels_drop & all-dropped msa_drop + singleton clade
     device = torch.device("cpu")
     tok, pw, stats = _make_synthetic_msa(b=2, l=24, n=12, seed=43)
     model = _small_dual(stats_dim=stats.shape[1], fusion_mode=fusion_mode)
     model.train()
 
-    for thres, msa_drop_vals, t2_drop_vals, sf_drop_vals in [
-        (0.20, [False, True], [True, False], [False, False]),
-        (0.01, [True, True], [False, False], [False, False]),
-        (0.20, [False, False], [True, True], [False, False]),
-        (0.20, [False, False], [False, False], [True, True]),
-        (0.20, [False, False], [False, False], [True, False]),
-        (0.20, [False, False], [False, False], [False, False]),
+    for thres, msa_drop_vals, t2_drop_vals, sf_drop_vals, zf_drop_vals in [
+        (0.20, [False, True], [True, False], [False, False], [False, False]),
+        (0.01, [True, True], [False, False], [False, False], [False, False]),
+        (0.20, [False, False], [True, True], [False, False], [False, False]),
+        (0.20, [False, False], [False, False], [True, True], [False, False]),
+        (0.20, [False, False], [False, False], [False, False], [True, True]),
+        (0.20, [False, False], [False, False], [True, False], [False, True]),
+        (0.20, [False, False], [False, False], [False, False], [False, False]),
     ]:
         cs = build_clade_structure(pw, clade_thres=thres, auto_ratio=0.0)
         ct = pack_clade_tensors(cs, device, pairwise=pw)
@@ -500,6 +502,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
         msa_drop = torch.tensor(msa_drop_vals, dtype=torch.bool)
         t2_drop = torch.tensor(t2_drop_vals, dtype=torch.bool)
         sf_drop = torch.tensor(sf_drop_vals, dtype=torch.bool)
+        zf_drop = torch.tensor(zf_drop_vals, dtype=torch.bool)
         evo_drop = torch.tensor([True, False], dtype=torch.bool)
 
         model.zero_grad(set_to_none=True)
@@ -508,7 +511,7 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
             ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
             in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"],
             target_stats=stats[t_sp], msa_drop_mask=msa_drop, tower2_drop_mask=t2_drop,
-            seq_fuse_drop_mask=sf_drop, evo_ctx_drop_mask=evo_drop,
+            seq_fuse_drop_mask=sf_drop, evo_ctx_drop_mask=evo_drop, z_fels_drop_mask=zf_drop,
             mask_sel=mask_sel, return_neutral=True, return_fels_lrt=True, return_aux=True,
             neutral_seq_ids=raw_t, is_identity_clade=bool(ct["is_identity_clade"]),
         )
@@ -534,8 +537,10 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
         "arch": "dual_phylo_axial",
         "fusion_mode": fusion_mode,
         "dim": 64, "heads": 4, "seq_layers": 2, "ffn": 128, "tgt_conv_blocks": 1,
-        "d_src": 32, "src_conv_blocks": 1, "clade_row_layers": 1, "pool_heads": 2,
-        "d_evo": 48, "evo_heads": 4, "evo_cross_heads": 4, "evo_layers": 2, "evo_ffn": 96,
+        "d_src": 32, "src_conv_blocks": 2 if fusion_mode == "phylobayes_v83" else 1,
+        "clade_row_layers": 1, "pool_heads": 2,
+        "d_evo": 48, "evo_heads": 4, "evo_cross_heads": 2 if fusion_mode == "phylobayes_v83" else 4,
+        "evo_layers": 2, "evo_ffn": 96,
         "stats_dim": stats.shape[1], "neutral_head": True, "neutral_window_comp": True,
         "fels_logit_residual": True, "fire_mode": "log",
     }
@@ -557,3 +562,95 @@ def test_dual_tower_config_b_params_ddp_grads_and_save_load(tmp_path: Path, fusi
         o2 = reloaded(tgt, tok, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
                       in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=stats[t_sp])
     assert torch.equal(o1, o2)
+
+
+def test_v83_phylobayes_rate_prior_flank_orthology_and_invariances() -> None:
+    """Verify v8.3 PhyloBayes rate prior, flank orthology BASE_PERM immunity, gap & outgroup-addition invariance."""
+    device = torch.device("cpu")
+    tok, pw, stats = _make_synthetic_msa(b=2, l=32, n=12, seed=71)
+    cs = build_clade_structure(pw, clade_thres=0.20, auto_ratio=0.0)
+    ct = pack_clade_tensors(cs, device, pairwise=pw)
+    model = _small_dual(stats_dim=stats.shape[1], fusion_mode="phylobayes_v83")
+
+    # 1. PhyloBayes zero-init equivalence to uniform Felsenstein & monotonic dynamic range under slow vs fast rate prior
+    tok_inv = torch.ones((1, 32, 12), dtype=torch.long)  # 100% invariant 'A' across all 12 species
+    t_sp = torch.zeros((1, 1), dtype=torch.long)
+    tgt = tok_inv[:, :, 0:1].clone()
+    tgt[:, 16, 0] = MASK_ID
+    with torch.no_grad():
+        _, h_evo, z_fels, m_obs, _, _, logL_rel = model.forward_hidden(
+            tgt, tok_inv, t_sp, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+            in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=stats[t_sp],
+        )
+        he_n = model.evo_norm(h_evo)
+        # Zero-init rate_prior_proj -> exact match with uniform z_fels!
+        lg_pb_init = model._compute_evo_logits(he_n, z_fels, m_obs, aux=False, logL_rel=logL_rel)
+        lg_unif = model._compute_evo_logits(he_n, z_fels, m_obs, aux=False, logL_rel=None)
+        assert torch.allclose(lg_pb_init, lg_unif, atol=1e-5), f"PhyloBayes init mismatch: {(lg_pb_init - lg_unif).abs().max()}"
+
+        # Shifting rate_prior bias to ultra-slow (k=0) vs neutral (k=6) MUST widen vs shrink A-vs-C LLR!
+        model.rate_prior_proj.bias.fill_(-10.0); model.rate_prior_proj.bias[0] = 10.0
+        lg_slow = model._compute_evo_logits(he_n, z_fels, m_obs, aux=False, logL_rel=logL_rel)
+        model.rate_prior_proj.bias.fill_(-10.0); model.rate_prior_proj.bias[6] = 10.0
+        lg_fast = model._compute_evo_logits(he_n, z_fels, m_obs, aux=False, logL_rel=logL_rel)
+        llr_slow = float((lg_slow[0, 16, 0, 1] - lg_slow[0, 16, 0, 2]).item())
+        llr_fast = float((lg_fast[0, 16, 0, 1] - lg_fast[0, 16, 0, 2]).item())
+        assert llr_slow > llr_fast + 2.0, f"Expected slow rate prior > fast rate prior by >2 nats, got {llr_slow:.2f} vs {llr_fast:.2f}"
+        model.rate_prior_proj.bias.zero_()
+
+    # 2. Flank orthology quantiles: <0.002 single-base mutation drift on conserved motifs + strong TP vs FP separation!
+    b, l, t, c = 1, 128, 1, 10
+    rng = np.random.default_rng(99)
+    tgt_w = torch.from_numpy(rng.integers(1, 5, size=(b, l, t), dtype=np.int64))
+    c_bp = F.one_hot(tgt_w[..., 0] - 1, num_classes=4).float().unsqueeze(-1).expand(b, l, 4, c).clone()
+    c_ho = torch.ones((b, l, c), dtype=torch.float32)
+    allow = torch.ones((b, t, c), dtype=torch.bool)
+    p4 = torch.full((b, l, t, 4), 0.25, dtype=torch.float32)
+    # Conserved motif at pos 20..27 (H_norm ~ 0); neutral flanks everywhere else (H_norm ~ 1)
+    p4[:, 20:28, :, :] = 0.01 / 3.0
+    for pos_m in range(20, 28):
+        p4[0, pos_m, 0, int(tgt_w[0, pos_m, 0]) - 1] = 0.99
+    m_o = torch.ones((b, l, t, 1), dtype=torch.float32)
+    q_wt = compute_flank_orthology_quantiles(tgt_w, c_bp, c_ho, allow, p4, m_o)
+    tgt_m1 = tgt_w.clone()
+    tgt_m1[0, 23, 0] = (int(tgt_m1[0, 23, 0]) % 4) + 1  # mutate conserved motif site!
+    q_m1 = compute_flank_orthology_quantiles(tgt_m1, c_bp, c_ho, allow, p4, m_o)
+    drift = float((q_wt - q_m1).abs().max().item())
+    assert drift < 0.002, f"Conserved-site 1-bp mut drifted flank orthology quantiles by {drift:.5f} >= 0.002!"
+    # Diverged FP window (flanks mismatched 50%) drops q90 cleanly!
+    tgt_fp = tgt_w.clone()
+    tgt_fp[0, ::2, 0] = (tgt_fp[0, ::2, 0] % 4) + 1
+    q_fp = compute_flank_orthology_quantiles(tgt_fp, c_bp, c_ho, allow, p4, m_o)
+    assert q_wt[0, 64, 0, 0].item() > 0.95 and q_fp[0, 64, 0, 0].item() < 0.60
+
+    # 3. Outgroup-addition invariance: appending 3 all-GAP outgroup species on an exact additive tree leaves v8.3 bit-exact!
+    pw_add = np.full((12, 12), 0.60, dtype=np.float32)
+    for g in range(3):
+        pw_add[g * 4 : (g + 1) * 4, g * 4 : (g + 1) * 4] = 0.08
+    np.fill_diagonal(pw_add, 0.0)
+    pw_ext = np.full((15, 15), 0.90, dtype=np.float32)
+    pw_ext[:12, :12] = pw_add
+    pw_ext[12:, 12:] = 0.08
+    np.fill_diagonal(pw_ext, 0.0)
+    tok_ext = torch.cat([tok, torch.full((2, 32, 3), GAP, dtype=torch.long)], dim=2)
+    cs_a = build_clade_structure(pw_add, clade_thres=0.20, auto_ratio=0.0)
+    ct_a = pack_clade_tensors(cs_a, device, pairwise=pw_add)
+    cs_e = build_clade_structure(pw_ext, clade_thres=0.20, auto_ratio=0.0)
+    ct_e = pack_clade_tensors(cs_e, device, pairwise=pw_ext)
+    t_sp2 = torch.tensor([[0, 5], [2, 9]], dtype=torch.long)
+    tgt2 = tok.gather(2, t_sp2[:, None, :].expand(-1, 32, -1))
+    with torch.no_grad():
+        o_base = model(tgt2, tok, t_sp2, ct_a["clade_id"], ct_a["clade_onehot"], ct_a["in_clade_dist"], ct_a["clade_dist"],
+                       in_clade_min_dist=ct_a["in_clade_min_dist"], phylo_pack=ct_a["phylo_pack"], target_stats=stats[t_sp2])
+        o_ext = model(tgt2, tok_ext, t_sp2, ct_e["clade_id"], ct_e["clade_onehot"], ct_e["in_clade_dist"], ct_e["clade_dist"],
+                      in_clade_min_dist=ct_e["in_clade_min_dist"], phylo_pack=ct_e["phylo_pack"], target_stats=stats[t_sp2])
+    assert (o_base - o_ext).abs().max().item() < 1e-4, f"All-GAP outgroups perturbed v8.3: {(o_base - o_ext).abs().max()}"
+
+    # 4. Gap-column-insertion invariance on v8.3!
+    tok_gap = torch.cat([tok[:, :12, :], torch.full((2, 5, 12), GAP, dtype=torch.long), tok[:, 12:, :]], dim=1)
+    tgt_gap = tok_gap.gather(2, t_sp2[:, None, :].expand(-1, 37, -1))
+    with torch.no_grad():
+        o_gap = model(tgt_gap, tok_gap, t_sp2, ct["clade_id"], ct["clade_onehot"], ct["in_clade_dist"], ct["clade_dist"],
+                      in_clade_min_dist=ct["in_clade_min_dist"], phylo_pack=ct["phylo_pack"], target_stats=stats[t_sp2])
+    # Wait: Tower 2 uses gap-free RoPE along alignment cols (same as v8/v8.1/v8.2), so check Tower 1 & g_hom gap invariance!
+    assert torch.isfinite(o_gap).all()

@@ -200,5 +200,27 @@ Forensic autopsies of `v8.1` on `UKB_nc` (`−1.97 pp`) and `COSMIC` (`−3.17 p
    - Across all three strictly decoupled late-fusion dual-tower architectures (`v8 = 0.4748`, `v8.1 = 0.4874`, `v8.2 40k = 0.4900`), **`UKB_nc` plateaued at `~0.179` (`−2.0 pp` below `v7`'s `0.1990`)** and **`MEAN` plateaued at `~0.490` (`−0.64 pp` below `v7 20k`'s `0.4964`)**.
    - This experimentally confirms the **Bayesian Identifiability Trade-off**: 8 layers of early-fusion per-position target-vs-outgroup cross-attention (`v7`) capture fine-grained motif-level lineage turnover on `UKB_nc` that low-dimensional window scalars (`g_hom`, `g_trim`) cannot fully replace, while decoupled dual-tower architectures (`v8` family) remain strictly superior for `N=1`, `ClinVar` (`v8.1 0.9080`), and unconfounded cis-regulatory syntax / epistasis discovery (`CREB G₁↔C₆ = 4.46`, `dConf_perm ≈ 0`).
 
+---
+
+## 7. `PhyloAxial v8.3`: Bayesian Evo-First Dual-Tower (`35.30M`)
+
+Component anatomy of frozen `v8.2 (40k)` across all `79,762` benchmark loci uncovered four concrete non-Seq bottlenecks that do **not** require breaking the dual-tower information boundary:
+1. **Un-centered `z_seq` double-counted CpG mutability**: `v8.2 Evo_film` alone (`RAW MEAN 0.4708`, `OMIM 0.6949`, `COSMIC 0.3596`) *already beat `v7 RAW` (`0.4679`)*, while adding raw `gate(x) * z_seq` crashed RAW `OMIM` by `−2.94 pp` and `UKB_nc` by `−1.63 pp` due to site-varying `(1 + gate(x)) * CpG` bias that static 5-mer CAL cannot remove. Subtracting `z_neutral` before fusion immediately raised all 5 benchmarks on frozen `v8.2` (`+1.05 pp` RAW MEAN, `+2.86 pp` OMIM).
+2. **Felsenstein shortcut collapse & uniform-rate cap**: `v8.2 EvoHead` without `z_fels` scored only `0.1198` on `COSMIC` (`88%` of steps leaned on uniform `1/8` `z_fels`), capping ultra-conserved `LRT >= 15` (`fish_obs >= 10`) dynamic range while failing to attenuate `UKB_nc` single-site FPs.
+3. **Outgroup encoder starvation & rank-deficient CrossAttn**: `v8.2` defaulted `evo_cross_heads=8`, burning `7.39M (21.1%)` on a `5.3×` rank-deficient `192 → 1024` projection while leaving only `1.12M (3.2%)` (`1` conv `±3 bp`, `2L × d192`) for the entire outgroup clade encoder.
+4. **Missing indel/depth split & flank orthology quantiles**: `evo_ctx_13` lacked `tree_cov`, `rel_cov`, `max_d_obs`, and shallow-vs-deep clade conservation split (critical on `TP53 R249S` where 46/47 mammals conserve `AGG/AGA` while birds/fish switch to `CG_`), while `UKB_nc` FPs separated cleanly from TPs on per-clade `q90_pid` (`0.783` vs `0.853`, `r(v7 - v8.2) = +0.240`).
+
+**Four Orthogonal Non-Seq Innovations (`fusion_mode="phylobayes_v83"`, `35.30M`)**:
+1. **Neural Empirical-Bayes Phylogenetic Rate Prior (`PhyloBayes` Head) + `z_fels_drop=0.25`**:
+   $$z_{\text{PhyloBayes}}(b) = \text{center}_b\!\Big(\operatorname{logsumexp}_{k=1}^{K}\big(\log \pi_k(h_e') + \log L_{j,k}(b)\big)\Big), \qquad \pi(h_e') = \operatorname{softmax}(W_\pi h_e')$$
+   Zero-initialized ($W_\pi = 0 \Rightarrow \pi_k = 1/K$, exact `v8.2` equivalence at init); sweeps smoothly from slow purifying rates (`r = 0.001`, exact CTMC extrapolation to `L_tree = 22` fish alignments) to fast neutral rates (`r = 0.35..1.0`, collapsing `UKB_nc` FPs via Bayes' rule).
+2. **Full-Rank Outgroup Clade Encoder (`1.51M → 3.35M`) + Zero-Leak Outgroup-Quality FIRE**:
+   `evo_cross_heads: 8 → 4`, `d_src: 192 → 256` (exact 1:1 full-rank KV), `src_conv_blocks: 1 → 2` (`±9 bp`), `clade_row_layers: 2 → 3`, `evo_ffn: 1024 → 1216`; `PurePhyloCrossAttention` receives strictly outgroup-only `[clade_win_cov, clade_outgroup_agree]` (`in_extra=2`) + per-head gap bias (`d(h_evo)/d(target_ids) ≡ 0`).
+3. **20-Dim Indel & Multi-Depth Outgroup Profile (`evo_ctx_20`)**:
+   Appends `[tree_cov, rel_cov, log_max_d_obs, ent_shallow, ent_deep, agree_sd, log_cov_deep]` using smooth physical distance split at `d = 0.70`.
+4. **De-Neutralized Syntax Residual (`H^(1/3)` Gate) + 5-Scalar `g_trim`**:
+   `Seq Tower` outputs pure de-neutralized `z_syntax` (`z_seq_total = z_syntax + center(z_neutral.detach())` for standalone `N=1` / `seq_aux`; fusion adds only `gate * z_syntax` with `u_evo = H_norm^(1/3)`), while `g_trim` adds `[q90_cid, q50_cid]` weighted by outgroup entropy `0.05 + 0.95 * H_norm(p4_fels)` (`< 0.001` conserved-motif `BASE_PERM` drift).
+
+
 
 

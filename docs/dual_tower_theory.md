@@ -1,4 +1,4 @@
-# Causally Factorized Dual-Tower PhyloAxial (`v8` / `v8.1`): Theory & Empirical Anatomy
+# Causally Factorized Dual-Tower PhyloAxial (`v8`–`v8.3`): Theory & Empirical Anatomy
 
 This document records the first-principles probabilistic derivation, causal theorems,
 and empirical ablation history motivating `DualTowerPhyloAxial`
@@ -204,22 +204,126 @@ Forensic autopsies of `v8.1` on `UKB_nc` (`−1.97 pp`) and `COSMIC` (`−3.17 p
 
 ## 7. `PhyloAxial v8.3`: Bayesian Evo-First Dual-Tower (`35.30M`)
 
-Component anatomy of frozen `v8.2 (40k)` across all `79,762` benchmark loci uncovered four concrete non-Seq bottlenecks that do **not** require breaking the dual-tower information boundary:
-1. **Un-centered `z_seq` double-counted CpG mutability**: `v8.2 Evo_film` alone (`RAW MEAN 0.4708`, `OMIM 0.6949`, `COSMIC 0.3596`) *already beat `v7 RAW` (`0.4679`)*, while adding raw `gate(x) * z_seq` crashed RAW `OMIM` by `−2.94 pp` and `UKB_nc` by `−1.63 pp` due to site-varying `(1 + gate(x)) * CpG` bias that static 5-mer CAL cannot remove. Subtracting `z_neutral` before fusion immediately raised all 5 benchmarks on frozen `v8.2` (`+1.05 pp` RAW MEAN, `+2.86 pp` OMIM).
-2. **Felsenstein shortcut collapse & uniform-rate cap**: `v8.2 EvoHead` without `z_fels` scored only `0.1198` on `COSMIC` (`88%` of steps leaned on uniform `1/8` `z_fels`), capping ultra-conserved `LRT >= 15` (`fish_obs >= 10`) dynamic range while failing to attenuate `UKB_nc` single-site FPs.
-3. **Outgroup encoder starvation & rank-deficient CrossAttn**: `v8.2` defaulted `evo_cross_heads=8`, burning `7.39M (21.1%)` on a `5.3×` rank-deficient `192 → 1024` projection while leaving only `1.12M (3.2%)` (`1` conv `±3 bp`, `2L × d192`) for the entire outgroup clade encoder.
-4. **Missing indel/depth split & flank orthology quantiles**: `evo_ctx_13` lacked `tree_cov`, `rel_cov`, `max_d_obs`, and shallow-vs-deep clade conservation split (critical on `TP53 R249S` where 46/47 mammals conserve `AGG/AGA` while birds/fish switch to `CG_`), while `UKB_nc` FPs separated cleanly from TPs on per-clade `q90_pid` (`0.783` vs `0.853`, `r(v7 - v8.2) = +0.240`).
+### 7.1 Frozen Component Anatomy of `v8.2 (40k)` (`79,762` Benchmark Loci)
 
-**Four Orthogonal Non-Seq Innovations (`fusion_mode="phylobayes_v83"`, `35.30M`)**:
-1. **Neural Empirical-Bayes Phylogenetic Rate Prior (`PhyloBayes` Head) + `z_fels_drop=0.25`**:
-   $$z_{\text{PhyloBayes}}(b) = \text{center}_b\!\Big(\operatorname{logsumexp}_{k=1}^{K}\big(\log \pi_k(h_e') + \log L_{j,k}(b)\big)\Big), \qquad \pi(h_e') = \operatorname{softmax}(W_\pi h_e')$$
-   Zero-initialized ($W_\pi = 0 \Rightarrow \pi_k = 1/K$, exact `v8.2` equivalence at init); sweeps smoothly from slow purifying rates (`r = 0.001`, exact CTMC extrapolation to `L_tree = 22` fish alignments) to fast neutral rates (`r = 0.35..1.0`, collapsing `UKB_nc` FPs via Bayes' rule).
-2. **Full-Rank Outgroup Clade Encoder (`1.51M → 3.35M`) + Zero-Leak Outgroup-Quality FIRE**:
-   `evo_cross_heads: 8 → 4`, `d_src: 192 → 256` (exact 1:1 full-rank KV), `src_conv_blocks: 1 → 2` (`±9 bp`), `clade_row_layers: 2 → 3`, `evo_ffn: 1024 → 1216`; `PurePhyloCrossAttention` receives strictly outgroup-only `[clade_win_cov, clade_outgroup_agree]` (`in_extra=2`) + per-head gap bias (`d(h_evo)/d(target_ids) ≡ 0`).
-3. **20-Dim Indel & Multi-Depth Outgroup Profile (`evo_ctx_20`)**:
-   Appends `[tree_cov, rel_cov, log_max_d_obs, ent_shallow, ent_deep, agree_sd, log_cov_deep]` using smooth physical distance split at `d = 0.70`.
-4. **De-Neutralized Syntax Residual (`H^(1/3)` Gate) + 5-Scalar `g_trim`**:
-   `Seq Tower` outputs pure de-neutralized `z_syntax` (`z_seq_total = z_syntax + center(z_neutral.detach())` for standalone `N=1` / `seq_aux`; fusion adds only `gate * z_syntax` with `u_evo = H_norm^(1/3)`), while `g_trim` adds `[q90_cid, q50_cid]` weighted by outgroup entropy `0.05 + 0.95 * H_norm(p4_fels)` (`< 0.001` conserved-motif `BASE_PERM` drift).
+Decomposing the frozen `v8.2 (40k)` checkpoint across all five human benchmarks revealed that the dual-tower information boundary was **not** the primary bottleneck—four concrete non-Seq and fusion defects were:
+
+| Frozen `v8.2 (40k)` Component (RAW, zero CAL) | MEAN | AUROC | `ClinVar` | `COSMIC` | `UKB_cod` | `OMIM` | `UKB_nc` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pure analytical `Fels_K80` (no neural net) | 0.3683 | 0.7505 | 0.8236 | 0.1455 | 0.1562 | 0.5723 | 0.1439 |
+| `v8.2 EvoHead` alone (`z_fels` removed) | 0.3899 | 0.7661 | 0.8221 | **0.1198** | 0.2204 | 0.6392 | 0.1478 |
+| **`v8.2 Evo_film` (Evo + `g_trim`, NO `z_seq`)** | **0.4708** | **0.7833** | 0.8919 | **0.3596** | **0.2275** | **0.6949** | 0.1799 |
+| `v8.2 Fused` (`+ gate · z_seq`, raw) | 0.4613 | 0.7770 | 0.8970 | 0.3530 | 0.2276 | **0.6655 (−2.94)** | **0.1636 (−1.63)** |
+| **`v8.2 Evo_film + gate · (z_seq − z_neu)` (zero retrain)** | **0.4718** | **0.7853** | **0.8988** | **0.3581** | **0.2354** | **0.6941 (+2.86)** | **0.1724 (+0.88)** |
+| Reference: `v7 RAW` (early-fusion, 20k) | 0.4679 | 0.7796 | 0.8953 | 0.3497 | 0.2235 | 0.6863 | 0.1849 |
+
+Four root causes followed directly from this anatomy:
+1. **Site-varying CpG double-counting**: `Evo_film` *alone* already beat `v7 RAW` (`0.4708` vs `0.4679`), while adding raw `gate(x) · z_seq` crashed `OMIM` (`−2.94 pp`) and `UKB_nc` (`−1.63 pp`).
+2. **Felsenstein shortcut collapse & uniform-rate cap**: `EvoHead` without `z_fels` dropped to `0.1198` on `COSMIC` because `88%` of steps leaned on a uniform `1/8` rate-averaged `z_fels`.
+3. **Outgroup encoder starvation & `5.3×` rank-deficient CrossAttn**: `v8.2` defaulted `evo_cross_heads = 8` (`7.39M`, `21.1%` of params projecting `d_src = 192 → 1024`), leaving only `1.12M` (`3.2%`) for `SourceLocalEncoder (1 conv, ±3 bp) + CladePool + CladeRow (2L × 192)`.
+4. **Missing indel/depth cues & flank orthology quantiles**: `evo_ctx_13` omitted `tree_cov`, `rel_cov`, `max_d_obs`, and shallow-vs-deep clade conservation (causing `TP53 R249S` `17:7674216 C>A` to drop to `+3.78` vs `v7 +8.45` / `GPN-Star +8.23`), while `UKB_nc` top-10% FPs separated cleanly from TPs on non-primate `q90_pid` (`0.783` vs `0.853`, $r(q_{90}, v_7 - v_{8.2}) = +0.240$).
+
+---
+
+### 7.2 Theorem 1: Neural Empirical-Bayes Phylogenetic Rate Prior (`PhyloBayes`)
+
+Let $r \in \{r_1, \dots, r_K\}$ ($K = 8$, $r_k \in [0.001, 3.0]$) denote the latent local substitution-rate multiplier at column $j$, and let
+$$\log L_{j,k}(b) = \log P\bigl(X_{j}^{(-\text{clade}(t))} \mid X_{j}^{(t)} = b,\; r = r_k\bigr)$$
+be the exact multi-rate Felsenstein Inside-Outside conditional log-likelihood on tree $\mathcal{T}$.
+
+**Limitation of uniform averaging (`v7`–`v8.2`):** Marginalizing with a fixed uniform prior $\pi_k \equiv 1/K$ mixes fast compatible rates ($r = 0.04$) with ultra-slow rates ($r = 0.001$) on 100%-invariant sites, capping deep-vertebrate `COSMIC` LLR at `~6.7 nats` instead of `~10.3 nats`, while failing to shift rate mass toward $r \in [0.35, 1.0]$ on diverged non-coding flanks (`UKB_nc` FPs) where a single column matches by chance.
+
+**Exact Empirical-Bayes Derivation:** Conditioning the rate prior on the 128-bp contextual evolutionary state $h_e'(j)$ yields the exact Bayesian marginal likelihood over rate regimes:
+$$P_{\text{PhyloBayes}}\bigl(X_j^{(t)} = b \mid X^{(-\text{clade}(t))},\; h_e'(j)\bigr)
+  \;\propto\; \sum_{k=1}^{K} \pi_k\bigl(h_e'(j)\bigr) \cdot \exp\bigl(\log L_{j,k}(b)\bigr),
+  \qquad \pi\bigl(h_e'(j)\bigr) = \operatorname{softmax}\bigl(W_\pi h_e'(j) + b_\pi\bigr).$$
+
+Define the stabilized relative log-likelihood $\log L_{j,k}^{\text{rel}}(b) = \operatorname{clip}\bigl(\log L_{j,k}(b) - C_j,\; -35,\; 0\bigr)$ where $C_j = \max_{k', b'} \log L_{j,k'}(b')$, and the zero-mean ACGT log-odds residual:
+$$z_{\text{PB}}(j, b) = \log \tilde{p}_j(b) - \frac{1}{4}\sum_{b'=1}^{4}\log \tilde{p}_j(b'),
+  \qquad \log \tilde{p}_j(b) = \operatorname{clip}\!\Bigl(\operatorname{log\_softmax}_b\!\bigl(\operatorname{logsumexp}_{k=1}^{K}[\log \pi_k(h_e'(j)) + \log L_{j,k}^{\text{rel}}(b)]\bigr),\; -25,\; 0\Bigr).$$
+
+**Exact Properties:**
+1. **Shift invariance**: Subtracting any site-constant $C_j$ leaves $\operatorname{log\_softmax}_b(\operatorname{logsumexp}_k[\log \pi_k + \log L_{j,k} - C_j])$ bit-exact unchanged while guaranteeing float32/bf16 numerical stability.
+2. **Exact initialization equivalence**: Initializing $W_\pi = 0, b_\pi = 0 \implies \pi_k = 1/K$ recovers `v8.2`'s uniform Felsenstein residual $z_{\text{fels}}$ identically at step 0 (`+4,104` parameters, `0 ms` extra tree pruning).
+3. **Exact physical tree-depth extrapolation**: Because branch lengths enter solely through the exact CTMC likelihood $\log L_{j,k}(b)$, moving from `Amniota50` ($L_{\text{tree}} \approx 7$) to `multiz100way` ($L_{\text{tree}} \approx 22$, incl. 18 fish) scales automatically without neural extrapolation saturation.
+4. **Shortcut-collapse cure**: Applying an independent Felsenstein output-residual dropout $z_{\text{fels\_drop}} = 0.25$ (zeroing only $m_{\text{eff}}$ in $\beta \cdot m_{\text{eff}} \cdot z_{\text{PB}}$ while keeping `CladeCrossAttention` active) forces `CladeRow + EvoAxial` to extract multi-codon/domain co-evolution directly rather than coasting on single-column Felsenstein.
+
+---
+
+### 7.3 Theorem 2: Full-Rank Outgroup Encoder & Zero-Leak Outgroup Quality FIRE
+
+#### Rank-Aligned Capacity Allocation
+In `v8.2`, `CladeKVBank` projected $d_{\text{src}} = 192 \to 2 \cdot (h_{\text{cross}} d_h) = 2 \cdot 512 = 1024$ (rank $\le 192$, a $5.3\times$ bottleneck). Setting $h_{\text{cross}} = 4$ (still $8$ DIFF V2 query heads) and raising $d_{\text{src}} = 256$ achieves **exact $1{:}1$ full-rank alignment** ($d_{\text{src}} = h_{\text{cross}} d_h = 4 \times 64 = 256$) while freeing `3.6M` parameters to expand the outgroup encoder (`src_conv_blocks: 1 → 2` covering `±9 bp` = 3 full codons / complete TFBS motifs; `clade_row_layers: 2 → 3`; `evo_ffn: 1024 → 1216`) at an unchanged `35.30M` total budget.
+
+#### Strictly Target-Free Per-Clade Quality Bias (`in_extra = 2`) & Gap Bias
+Let $p(l, a, c) \in [0,1]$ be clade $c$'s empirical ACGT distribution at column $l$, $h(l, c) \in \{0,1\}$ its observation indicator, and $\mathcal{A}(t) = \{c : c \neq \text{clade}(t) \land \text{present}(c)\}$ the allowed outgroup clades for target $t$. Define:
+$$S(l, t, a) = \sum_{c' \in \mathcal{A}(t)} p(l, a, c'), \qquad N_{\text{out}}(l, t) = \sum_{c' \in \mathcal{A}(t)} h(l, c').$$
+For every $(t, c)$ pair simultaneously in $O(BLTC)$ via one matrix product:
+$$\text{cov}_{\text{win}}(t, c) = \frac{\sum_l h(l, c)}{\sum_l \mathbb{I}[N_{\text{out}}(l, t) > 0]},
+  \qquad
+  \text{agree}_{-t,-c}(t, c) = \frac{1}{|\mathcal{V}_{t,c}|}\sum_{l \in \mathcal{V}_{t,c}} \frac{\sum_{a=1}^{4} p(l,a,c)\bigl(S(l,t,a) - \mathbb{I}[c \in \mathcal{A}(t)]\,p(l,a,c)\bigr)}{N_{\text{out}}(l,t) - \mathbb{I}[c \in \mathcal{A}(t)]\,h(l,c)}$$
+where $\mathcal{V}_{t,c} = \{l : h(l,c)=1 \land N_{\text{out}}(l,t) - h(l,c) > 0\}$.
+
+**Invariance Proof:**
+1. **Zero target leakage**: Neither $\text{cov}_{\text{win}}$ nor $\text{agree}_{-t,-c}$ references `target_ids`, preserving $\partial h_{\text{evo}} / \partial x^{(\text{tgt})} \equiv \mathbf{0}$ bit-for-bit.
+2. **Zero own-clade / 2-hop leakage**: $\mathcal{A}(t)$ strictly excludes $\text{clade}(t)$, and subtracting $p(l,a,c)$ excludes self-agreement of clade $c$.
+3. **Bit-exact gap-column-insertion & unaligned-outgroup-addition invariance**: All-GAP columns have $h(l,c) = 0$ and $N_{\text{out}}(l,t) = 0$ (zero contribution to both numerator and denominator); all-GAP outgroup species have $h(l,c') = 0$ everywhere.
+4. **Per-column indel resolution**: Adding a learnable per-head bias $w_{\text{gap}, h} \cdot (1 - \mathbb{I}[\text{has\_base}(l,c)])$ lets cross-attention heads explicitly separate aligned ortholog bases from local indels.
+
+#### 20-Dim Indel & Multi-Depth Outgroup Profile (`evo_ctx_20`)
+Appending 7 strictly outgroup-only channels to `evo_ctx_13`:
+- **Indel & coverage structure (3 dims)**: $\text{tree\_cov}(l,t) = L_{\text{obs}}(l,t) / \max_{l'} L_{\text{obs}}(l',t)$, $\text{rel\_cov}(l,t) = N_{\text{out}}(l,t) / |\mathcal{A}(t)|$, and $\log(1 + \max_{c \in \mathcal{A}(t),\, h(l,c)=1} \tilde{d}_{t,c})$.
+- **Smooth shallow vs. deep phylogenetic split (4 dims)**: With physical distance threshold $d_0 = 0.70$ and weights $\omega_{\text{deep}}(t,c) = \sigma((\tilde{d}_{t,c} - 0.70)/0.15)$, $\omega_{\text{shal}}(t,c) = 1 - \omega_{\text{deep}}(t,c)$, we compute Dirichlet-smoothed shallow/deep profiles $p_{\text{shal}}, p_{\text{deep}}$ and append $[H_{\text{norm}}(p_{\text{shal}}),\, H_{\text{norm}}(p_{\text{deep}}),\, \langle p_{\text{shal}}, p_{\text{deep}}\rangle,\, \log(1 + c_{\text{deep}})]$.
+  - On split-codon sites such as `TP53 R249S` (`AGG/AGA` in 46/47 mammals vs `CGN` in birds/fish), $H_{\text{norm}}(p_{\text{shal}})$ stays sharp while $\langle p_{\text{shal}}, p_{\text{deep}}\rangle$ flags the deep codon-family switch without leaking any target bases.
+
+---
+
+### 7.4 Theorem 3: Exact Elimination of Non-Cancellable Site-Varying Mutability Bias
+
+Decompose both towers' log-odds into functional constraint plus shared local 7-mer neutral mutability $z_{\text{mut}}(j)$ (CpG deamination, dinucleotide/GC composition):
+$$z_{\text{evo}}(j) = z_{\text{phylo}}(j) + z_{\text{mut}}(j), \qquad z_{\text{seq}}(j) = z_{\text{syntax}}(j) + z_{\text{mut}}(j).$$
+
+**Why naive `v8.2` fusion cannot be fixed by 5-mer CAL:** Under `v8.2` fusion $z_{\text{fused}}(j) = z_{\text{evo}}(j) + g(j)\,z_{\text{seq}}(j)$ with site-varying gate $g(j) = \sigma(\alpha(h_e'))\,\sqrt{H_{\text{norm}}(p_{\text{evo}})} \in [0.10, 0.85]$,
+$$z_{\text{fused}}(j) = z_{\text{phylo}}(j) + g(j)\,z_{\text{syntax}}(j) + \bigl(1 + g(j)\bigr)\,z_{\text{mut}}(j).$$
+Subtracting any static 5-mer neutral calibration table $\hat{T}_5(k_5) = (1 + \bar{g})\,z_{\text{mut}}(k_5)$ leaves a **non-cancellable site-varying mutability residual**:
+$$\Delta_{\text{mut}}(j) = \bigl(g(j) - \bar{g}\bigr)\,z_{\text{mut}}(j) \neq 0,$$
+which inflates neutral/weakly-conserved CpG sites (`g(j) ≈ 0.70`, `OMIM`/`UKB_nc` FPs) relative to conserved CpG sites (`g(j) ≈ 0.13`), directly explaining the `−2.94 pp` RAW `OMIM` and `−1.63 pp` RAW `UKB_nc` drop observed when adding raw `z_seq` to `Evo_film`.
+
+**De-Neutralized Syntax Factorization (`v8.3`):** Using the built-in hollow 7-mer `NeutralLocalHead` (supervised strictly on putatively neutral columns, zero center leak), define centered detached neutral log-odds $\tilde{z}_{\text{neu}}(j) = z_{\text{neu}}^{\text{detach}}(j) - \overline{z_{\text{neu}}^{\text{detach}}}(j)$ on ACGT channels `1:5`. Parameterize Tower 1 directly in residual syntax space:
+$$z_{\text{seq}}^{\text{tot}}(j) = z_{\text{syntax}}(j) + \tilde{z}_{\text{neu}}(j) \quad (\text{used for } N=1 \text{ and } \mathcal{L}_{\text{seq\_aux}}),$$
+$$z_{\text{fused}}(j) = z_{\text{evo}}(j) + \sigma\bigl(\alpha(h_e'(j))\bigr) \cdot H_{\text{norm}}\bigl(p_{\text{evo}}(j)\bigr)^{\frac{1}{3},\,\text{detach}} \cdot z_{\text{syntax}}(j).$$
+
+**Exact Consequences:**
+1. **Zero site-varying mutability bias**: $z_{\text{fused}}(j) = z_{\text{phylo}}(j) + g(j)\,z_{\text{syntax}}(j) + 1 \cdot z_{\text{mut}}(j)$, so `z_mut` enters with constant coefficient `1` across all conservation regimes and cancels cleanly under both `NeutralLocalHead` cLLR and 5-mer CAL.
+2. **Relaxed cube-root gate ($H^{1/3}$)**: With CpG noise removed from $z_{\text{syntax}}$, relaxing $H^{1/2} \to H^{1/3}$ restores `~1.8×` stronger cis-regulatory and coding grammar on moderate-conservation sites (`ClinVar`, `OMIM`, *TH* CREB) while keeping saturated ultra-conserved `COSMIC` sites (`H ≈ 10^{-3}`) tightly guarded.
+3. **Zero long-range Jacobian distortion**: Because `NeutralLocalHead` has strictly hollow `±3 bp` receptive field, $\partial \tilde{z}_{\text{neu}}(j) / \partial x_i^{(\text{tgt})} \equiv 0$ for all $|i - j| > 3$ (`CRE↔TATA`, `CRE↔ATG`, `TATA↔ATG`, and `CREB G₁↔C₆` at spacing 5 bp).
+
+---
+
+### 7.5 Theorem 4: Entropy-Weighted Flank Orthology Quantiles (`< 0.001` Conserved-Motif Drift)
+
+To give `evo_film` (and thus `PhyloBayes` $\pi_k(h_e')$) direct visibility into whether **at least one non-primate clade** shares clean flanking orthology (`UKB_nc` TP `q90_pid = 0.853` vs FP `0.783`) without re-introducing conserved-motif `BASE_PERM` leakage, define per-site flank weights from outgroup Felsenstein entropy:
+$$w_l(t) = \mathbb{I}\bigl[x_l^{(t)} \in \text{ACGT} \land \neg\text{mask}_l\bigr] \cdot \Bigl(0.05 + 0.95 \cdot H_{\text{norm}}\bigl(p_{4,\text{fels}}(l, t)\bigr)\Bigr).$$
+For every allowed outgroup clade $c \in \mathcal{A}(t)$ with $\ge 8$ co-observed bases, compute its entropy-weighted flanking identity:
+$$\text{cid}(t, c) = \frac{\sum_l w_l(t)\, p(l, x_l^{(t)}, c)}{\sum_l w_l(t)\, h(l, c)},$$
+and append the 90th and 50th percentiles across valid outgroup clades $[q_{90}(\text{cid}),\, q_{50}(\text{cid})]$ to $g_{\text{trim}}$ (`3 → 5` scalars).
+
+**Single-Mutation Drift Bound on Conserved Motifs:** On a 128-bp regulatory locus containing conserved motifs ($H_{\text{norm}} \approx 0 \implies w_i \approx 0.05$) embedded in ~100 flanking bases ($H_{\text{norm}} \approx 0.7 \implies \sum_l w_l \approx 70$), mutating any single conserved motif base $i$ shifts $\text{cid}(t, c)$ (and hence $q_{90}, q_{50}$) by at most:
+$$|\Delta \text{cid}(t, c)| \;\le\; \frac{w_i}{\sum_l w_l} \;\approx\; \frac{0.05}{70} \;\approx\; 7 \times 10^{-4} \;<\; 10^{-3},$$
+preserving near-zero `BASE_PERM` Jacobian sensitivity while cleanly separating diverged non-coding false positives (`q90 < 0.78`) from true orthologous regulatory loci (`q90 > 0.85`).
+
+---
+
+### 7.6 `PhyloAxial v8.3` Architecture & Parameter Summary (`35.30M`)
+
+| Component | Configuration (`v8.3`) | Params | Share | Key Upgrade vs. `v8.2 (35.07M)` |
+|---|---|---:|---:|---|
+| **Outgroup Clade Encoder** | `d_src=256`, `2 convs (±9 bp)`, `3L CladeRow`, `2 KVBanks` | `3.35M` | `9.5%` | **`2.2×` capacity**, exact `1:1` full-rank match to `ch=4 × 64` |
+| **Tower 2 (Main Evo)** | `7L × d512`, `8` row heads, **`4` DIFF cross heads**, `ffn=1216` | `26.10M` | `74.0%` | Freed `3.6M` rank-waste → bigger FFN + `evo_ctx_20` + outgroup-quality FIRE + `PhyloBayes` $\pi_k$ |
+| **Tower 1 (Seq Helper)** | `1 conv (±3 bp)`, `6L × d256`, `4` heads, `ffn=768` | `5.76M` | `16.3%` | Outputs pure de-neutralized `z_syntax` (`z_seq_tot = z_syntax + z_neu.detach()`) |
+| **Neutral + Fusion** | Hollow 7-mer `NeutralLocalHead` + 5-scalar FiLM + `H^(1/3)` gate | `0.09M` | `0.2%` | Zero site-varying CpG bias + `q90/q50` flank orthology |
+| **Total** | `fusion_mode="phylobayes_v83"` | **`35.30M`** | `100%` | Verified `77/77` CPU unit tests (`0.0` target leak, `0.0` own-clade leak, `<0.001` motif drift) |
+
 
 
 
